@@ -26,6 +26,21 @@ def fix_strings(src):
         return u
     return STR.sub(rep, src), n
 
+# RefPanel(JSX) 의 글: 태그 사이 글자 마디("...값 은" → "...값은")와 "</code> 를" 처럼 코드 태그 바로 뒤에 띄운 조사
+TEXT_NODE = re.compile(r"(?<=>)([^<>{}]+)(?=[<{])")
+AFTER_CODE = re.compile(r"(</(?:code|b|strong|em|kbd)>)\s(" + J + r")(?=[\s,.!?;:·)\]'\"`<]|$)")
+
+def fix_refpanel(src):
+    m = re.search(r"\n(\s*)function RefPanel\b", src)
+    if not m:
+        return src
+    ind = m.group(1)
+    end = re.search(r"\n" + re.escape(ind) + r"(?:function |const |class )|</script>", src[m.end():])
+    a, b = m.start(), (m.end() + end.start()) if end else len(src)
+    body = TEXT_NODE.sub(lambda t: fix_str(t.group(1)), src[a:b])
+    body = AFTER_CODE.sub(lambda t: t.group(1) + t.group(2), body)
+    return src[:a] + body + src[b:]
+
 dry = "--dry" in sys.argv
 for f in [a for a in sys.argv[1:] if a != "--dry"]:
     p = pathlib.Path(f); s = p.read_text(encoding="utf-8"); total = 0
@@ -34,10 +49,11 @@ for f in [a for a in sys.argv[1:] if a != "--dry"]:
         s2, total = fix_strings(s)
     else:
         s2 = s
-        for key in ("caption", "desc", "keyPoint", "label", "title", "alert", "text", "note"):
+        for key in ("caption", "desc", "keyPoint", "label", "title", "alert", "text", "note", "legend"):
             # caption: '…' 꼴과 "caption":"…"(JSON) 꼴 모두
             s2, k = re.subn(r"(\"?\b" + key + r"\"?\s*:\s*)(" + STR.pattern + ")", lambda m: m.group(1) + fix_strings(m.group(2))[0], s2)
-        s2, _ = re.subn(r'("wrap": )("(?:[^"\\]|\\.)*")', lambda m: m.group(1) + fix_strings(m.group(2))[0], s2)
+        s2, _ = re.subn(r'("(?:wrap|sub)": )("(?:[^"\\]|\\.)*")', lambda m: m.group(1) + fix_strings(m.group(2))[0], s2)
+        s2 = fix_refpanel(s2)
         total = sum(1 for a, b in zip(s.splitlines(), s2.splitlines()) if a != b)
     if s2 != s:
         print(f"{f}: {total}곳")

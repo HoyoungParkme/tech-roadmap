@@ -274,6 +274,11 @@
     @keyframes trn-pop { from { transform: translateY(3px); opacity: 0; } to { transform: none; opacity: 1; } }
     .trn-mark { animation: trn-pop .2s ease-out both; }
   </style>
+  <link rel="stylesheet" href="../../anim/anim.css">
+  <link rel="stylesheet" href="../../anim/platform.css">
+  <script src="../../anim/engine.js"></script>
+  <script src="./III-2-1.anim.js"></script>
+  <script>window.LESSON = {"topic": "jaeger", "topicName": "Jaeger", "topicHref": "../index.html", "id": "III-2-1", "title": "Cassandra 스토리지", "sub": "대규모 트레이스를 저장하는 Cassandra 백엔드 — trace_id 파티셔닝·스키마·쓰기/읽기 경로·TTL 보존과 실무 함정을 익힌다.", "path": "part3/III-2-1.html", "prev": {"id": "III-1-2", "title": "Adaptive / Tail-based 샘플링", "href": "../part3/III-1-2.html"}, "next": {"id": "III-2-2", "title": "Elasticsearch + Badger", "href": "../part3/III-2-2.html"}, "wrap": "Cassandra는 trace_id를 파티션 키로 써서 한 trace를 한 파티션에 모은다. 조인이 없으니 검색용 인덱스 테이블을 쓰기 때 함께 채우고, 읽기는 인덱스에서 trace_id를 얻은 뒤 본문을 읽는다. 보존은 테이블 TTL 2일이 맡고, 고유값 태그 인덱싱과 넓은 시간 검색은 피한다."};</script>
 </head>
 <body>
   <div id="root" data-trn-native-beats="1"></div>
@@ -283,10 +288,10 @@
     핵심 비유: "trace_id로 사물함 번호를 정하고, 여러 사물함에 복제해서 나눠 넣는다"
     구조: 5단계 — 클러스터/파티션 → 스키마 → 쓰기 → 읽기 → TTL/함정
   -->
+  <script type="text/babel" data-presets="env,react" src="../../anim/stage.jsx"></script>
+  <script type="text/babel" data-presets="env,react" src="../../anim/lesson.jsx"></script>
   <script type="text/babel">
     const { useState, useEffect, useRef } = React;
-    const BRAND = '#67CFE9';
-    const DEEP = '#0E7B91';
 
     // beat 마다 무엇이 바뀌었는지 표시한다
     const MARK = {
@@ -323,22 +328,22 @@
         '#  3) trace_id 파티셔닝: 한 trace = 한 파티션 조회',
         '#  4) rack/dc 인지 복제로 장애·지역 분산 대응',
       ] },
-      schema: { lang: 'sql', filename: 'jaeger_v1_dc1.cql — Jaeger 코어 스키마 (요약)', lines: [
+      schema: { lang: 'sql', filename: 'jaeger_v1_dc1.cql — Jaeger 코어 스키마 (v004 요약)', lines: [
         '-- 1) span 본문: trace_id 로 파티셔닝, span_id 로 정렬',
         'CREATE TABLE traces (',
         '  trace_id     blob,',
         '  span_id      bigint,',
-        '  span         blob,       -- 직렬화된 span (Thrift/Proto)',
-        '  PRIMARY KEY (trace_id, span_id)',
-        ') WITH default_time_to_live = 172800;   -- 2일 TTL',
+        '  span_hash    bigint,     -- 그 밖에 operation_name·start_time·duration·tags·process 열',
+        '  PRIMARY KEY (trace_id, span_id, span_hash)',
+        ') WITH default_time_to_live = 172800;   -- 2일 TTL (TRACE_TTL 기본값)',
         '',
         '-- 2) 검색 드롭다운 채우기용',
         'CREATE TABLE service_names (service_name text PRIMARY KEY);',
-        '',
-        'CREATE TABLE operation_names (',
+        'CREATE TABLE operation_names_v2 (',
         '  service_name   text,',
+        '  span_kind      text,',
         '  operation_name text,',
-        '  PRIMARY KEY (service_name, operation_name)',
+        '  PRIMARY KEY ((service_name), span_kind, operation_name)',
         ');',
         '',
         '-- 3) 태그로 trace 찾기용 역인덱스 (카디널리티 주의)',
@@ -347,33 +352,33 @@
         '  tag_key      text,',
         '  tag_value    text,',
         '  start_time   bigint,',
-        '  trace_id     blob,',
-        '  PRIMARY KEY ((service_name, tag_key, tag_value), start_time)',
+        '  trace_id blob, span_id bigint,',
+        '  PRIMARY KEY ((service_name, tag_key, tag_value), start_time, trace_id, span_id)',
         ') WITH CLUSTERING ORDER BY (start_time DESC);',
       ] },
       write: { lang: 'sql', filename: 'write-path.cql — collector 가 실행하는 삽입', lines: [
         '-- collector 는 span 하나당 여러 테이블에 나눠 쓴다',
         '-- (1) 본문',
-        'INSERT INTO traces (trace_id, span_id, span)',
-        'VALUES (0x9f2a..e1, 4823019283, 0x0a12..)',
-        'USING TTL 172800;',
+        'INSERT INTO traces (trace_id, span_id, span_hash, operation_name, …)',
+        'VALUES (0x9f2a..e1, 4823019283, …);',
+        '-- USING TTL 없음: 테이블 default_time_to_live(2일)가 만료시킨다',
         '',
-        '-- (2) 검색 인덱스 갱신 (idempotent upsert)',
+        '-- (2) 검색 목록 갱신 (upsert, 12h 캐시로 반복 쓰기는 건너뜀)',
         'INSERT INTO service_names (service_name)',
         'VALUES (\'checkout-api\');',
         '',
-        'INSERT INTO operation_names (service_name, operation_name)',
-        'VALUES (\'checkout-api\', \'POST /checkout\');',
+        'INSERT INTO operation_names_v2 (service_name, span_kind, operation_name)',
+        'VALUES (\'checkout-api\', \'server\', \'POST /checkout\');',
         '',
-        '-- (3) 태그 역인덱스 (조회 조건마다 한 row)',
+        '-- (3) 태그 역인덱스 (태그 하나마다 한 row) + service_name_index 등',
         'INSERT INTO tag_index',
-        '  (service_name, tag_key, tag_value, start_time, trace_id)',
-        'VALUES (\'checkout-api\', \'http.status_code\', \'500\',',
-        '        1691740800000000, 0x9f2a..e1);',
+        '  (trace_id, span_id, service_name, start_time, tag_key, tag_value)',
+        'VALUES (0x9f2a..e1, 4823019283, \'checkout-api\',',
+        '        1691740800000000, \'http.status_code\', \'500\');',
         '',
         '-- 쓰기 일관성 ──────────────────────────────',
-        '--  CONSISTENCY LOCAL_QUORUM;   -- RF=3 이면 2 ack',
-        '--  coordinator 가 3개 복제본에 병렬 전송',
+        '--  --cassandra.consistency=LOCAL_QUORUM   (기본 LOCAL_ONE)',
+        '--  RF=3 keyspace 면 coordinator 가 3개 복제본에 병렬 전송',
         '--  2개가 commitlog 기록하면 클라이언트에 성공 응답',
       ] },
       read: { lang: 'sql', filename: 'read-path.cql — query 서비스의 2단계 조회', lines: [
@@ -388,7 +393,7 @@
         '',
         '-- 2단계: 각 trace_id 로 본문 파티션을 직접 조회',
         '--        (파티션 키 조회라 매우 빠름)',
-        'SELECT span_id, span',
+        'SELECT span_id, operation_name, start_time, duration, tags, …',
         'FROM traces',
         'WHERE trace_id = 0x9f2a..e1;',
         '',
@@ -396,15 +401,15 @@
         '--  ✓ 파티션 키(trace_id) 로는 즉시 조회',
         '--  ✓ 인덱스 테이블에 있는 조건만 검색 가능',
         '--  ✗ 임의 컬럼 WHERE = ALLOW FILTERING 필요 → 위험',
-        '--  ✗ 넓은 시간 범위 = 여러 파티션 fan-out → 느림',
+        '--  ✗ 넓은 시간 범위 = 후보 trace 가 늘어 traces 조회 fan-out',
       ] },
       ttl: { lang: 'yaml', filename: 'ttl-and-pitfalls.yaml — 보존·운영 체크리스트', lines: [
         '# TTL 설정 (없으면 디스크 무한 증가)',
         'storage:',
         '  cassandra:',
-        '    # span 본문 보존 기간 (초). 2일 = 172800',
+        '    # 서비스·operation 이름을 다시 쓰기까지의 간격 (보존 기간 아님)',
         '    span-store-write-cache-ttl: 12h',
-        '  # 스키마 CREATE 시 default_time_to_live 로 자동 만료',
+        '  # 보존 기간은 스키마 default_time_to_live (TRACE_TTL 기본 172800초 = 2일)',
         '',
         '# 함정 체크리스트 ───────────────────────────',
         '#  1) TTL 미설정',
@@ -414,14 +419,14 @@
         '#  2) 태그 인덱스 카디널리티 폭탄',
         '#     - user_id / request_id 같은 유니크 값을 태그로',
         '#     - tag_index row 수 폭증 → 인덱스가 본문보다 큼',
-        '#     - 처방: 인덱싱할 태그를 allowlist 로 제한',
+        '#     - 처방: --cassandra.index.tag-whitelist 로 인덱싱 태그 제한',
         '#',
         '#  3) 파티션 핫스팟',
         '#     - 한 서비스에 트래픽 집중 → 한 파티션만 과열',
-        '#     - 처방: bucket 컬럼 추가로 파티션 분산',
+        '#     - Jaeger 의 service_name_index 는 (service, bucket 0~9) 로 이미 나눈다',
         '#',
         '#  4) 넓은 시간 범위 쿼리',
-        '#     - 며칠치 조회 = 수백 파티션 fan-out → 타임아웃',
+        '#     - 며칠치 조회 = 후보·버킷이 늘어 fan-out (duration_index 는 1시간 버킷)',
         '#     - 처방: 조회 창을 좁히고 LIMIT 강제',
       ] },
     };
@@ -434,7 +439,7 @@
     const S2 = {
       key: 'schema',
       title: 'Step 2. 스키마 — traces + 조회용 인덱스 테이블들',
-      desc: 'Cassandra는 조인이 없어서 "조회하는 방식대로" 테이블을 미리 나눠 설계한다. 실제 span 본문은 traces 테이블에 trace_id 파티션으로 저장한다. UI의 검색 드롭다운을 채우려고 service_names, operation_names를 따로 둔다. 태그로 trace를 찾으려면 tag_index 같은 역인덱스가 필요한데, 여기가 카디널리티 폭탄이 터지는 지점이다. 즉 저장 스키마가 곧 가능한 쿼리의 한계를 규정한다.',
+      desc: 'Cassandra는 조인이 없어서 "조회하는 방식대로" 테이블을 미리 나눠 설계한다. 실제 span 본문은 traces 테이블에 trace_id 파티션으로 저장한다. UI의 검색 드롭다운을 채우려고 service_names, operation_names_v2를 따로 둔다. 실제 스키마에는 service_name_index·service_operation_index·duration_index도 있다. 태그로 trace를 찾으려면 tag_index 같은 역인덱스가 필요한데, 여기가 카디널리티 폭탄이 터지는 지점이다. 즉 저장 스키마가 곧 가능한 쿼리의 한계를 규정한다.',
     };
     const S3 = {
       key: 'write',
@@ -449,7 +454,7 @@
     const S5 = {
       key: 'ttl',
       title: 'Step 5. TTL과 함정 — 안 지우면 무한히 커지고, 핫스팟이 터진다',
-      desc: 'Cassandra는 UPDATE로 오래된 데이터를 지우지 않는다. 각 row에 TTL을 걸어 자동 만료시키는 것이 유일한 정상 보존 전략이다. TTL을 안 걸면 디스크가 무한히 차오르고, tombstone이 쌓여 읽기까지 느려진다. 또 태그 값의 카디널리티가 높으면(예: user_id를 태그로) tag_index 파티션이 폭증하고, 특정 서비스에 트래픽이 몰리면 그 파티션만 뜨거워지는 핫스팟이 생긴다. 넓은 시간 쿼리는 수많은 파티션을 fan-out해 클러스터를 압박한다.',
+      desc: 'Cassandra는 UPDATE로 오래된 데이터를 지우지 않는다. 각 row에 TTL을 걸어 자동 만료시키는 것이 유일한 정상 보존 전략이다. TTL을 안 걸면 디스크가 무한히 차오르고, 나중에 DELETE로 지우면 tombstone이 쌓여 읽기까지 느려진다. Jaeger 스키마는 TTL에 TimeWindowCompactionStrategy를 함께 걸어 만료된 SSTable을 통째로 버린다. 또 태그 값의 카디널리티가 높으면(예: user_id를 태그로) tag_index 파티션이 폭증하고, 특정 서비스에 트래픽이 몰리면 그 파티션만 뜨거워지는 핫스팟이 생긴다. 넓은 시간 쿼리는 수많은 파티션을 fan-out해 클러스터를 압박한다.',
     };
 
     const STEPS = [
@@ -458,20 +463,20 @@
         beat: {
           label: 'Jaeger 리소스를 연다',
           at: 'jaeger-cassandra.yaml L2–6',
-          caption: 'collector·query 가 함께 바라볼 Jaeger CR 을 만든다. 아직 어떤 스토리지를 쓸지는 정해지지 않았다.',
+          caption: 'collector·query가 함께 바라볼 Jaeger CR을 만든다. 아직 어떤 스토리지를 쓸지는 정해지지 않았다.',
           changes: [
             { mark: 'new',  text: 'Jaeger CR jaeger-prod' },
             { mark: 'read', text: 'spec 블록 시작' },
           ],
         },
-        legend: 'CR 골격 — collector·query 가 같은 스토리지 설정을 공유한다',
+        legend: 'CR 골격 — collector·query가 같은 스토리지 설정을 공유한다',
         code: { ...CODE.cluster, highlight: [2, 3, 4, 5, 6] },
       },
       { ...S1,
         beat: {
-          label: '백엔드를 cassandra 로',
+          label: '백엔드를 cassandra로',
           at: 'jaeger-cassandra.yaml L7–9',
-          caption: 'production 전략에 storage.type 을 cassandra 로 지정한다. 이 한 줄이 스키마·쓰기 경로·조회 한계를 모두 결정한다.',
+          caption: 'production 전략에 storage.type을 cassandra로 지정한다. 이 한 줄이 스키마·쓰기 경로·조회 한계를 모두 결정한다.',
           changes: [
             { mark: 'read',    text: 'strategy: production' },
             { mark: 'changed', text: 'storage.type → cassandra' },
@@ -484,7 +489,7 @@
         beat: {
           label: '링에 접속한다',
           at: 'jaeger-cassandra.yaml L10–14',
-          caption: '시드 노드 3개와 keyspace, local-dc 를 준다. 시드는 링 진입점일 뿐이고 실제 저장 노드는 trace_id 해시가 정한다.',
+          caption: '시드 노드 3개와 keyspace, local-dc를 준다. 시드는 링 진입점일 뿐이고 실제 저장 노드는 trace_id 해시가 정한다.',
           changes: [
             { mark: 'new',  text: 'servers: cass-0,1,2 (시드)' },
             { mark: 'new',  text: 'keyspace jaeger_v1_dc1' },
@@ -498,7 +503,7 @@
         beat: {
           label: '커넥션과 일관성',
           at: 'jaeger-cassandra.yaml L15–17',
-          caption: '호스트당 커넥션 수와 쓰기 일관성 레벨을 정한다. LOCAL_QUORUM 은 같은 DC 안에서 과반 ack 만 기다린다.',
+          caption: '호스트당 커넥션 수와 쓰기 일관성 레벨을 정한다. LOCAL_QUORUM은 같은 DC 안에서 과반 ack만 기다린다.',
           changes: [
             { mark: 'new', text: 'connections-per-host: 4' },
             { mark: 'new', text: 'consistency: LOCAL_QUORUM' },
@@ -526,10 +531,10 @@
         beat: {
           label: 'traces 본문 테이블',
           at: 'jaeger_v1_dc1.cql L2–6',
-          caption: 'trace_id 를 파티션 키, span_id 를 클러스터링 키로 잡는다. 같은 trace 의 span 이 한 파티션에 정렬돼 모인다.',
+          caption: 'trace_id를 파티션 키, span_id·span_hash를 클러스터링 키로 잡는다. 같은 trace의 span이 한 파티션에 정렬돼 모인다.',
           changes: [
             { mark: 'new',  text: 'CREATE TABLE traces' },
-            { mark: 'read', text: 'PRIMARY KEY (trace_id, span_id)' },
+            { mark: 'read', text: 'PRIMARY KEY (trace_id, span_id, span_hash)' },
           ],
         },
         legend: 'trace_id 파티션 + span_id 정렬 — 한 번의 조회로 trace 전체를 긁는다',
@@ -537,9 +542,9 @@
       },
       { ...S2,
         beat: {
-          label: '테이블에 TTL 을 건다',
+          label: '테이블에 TTL을 건다',
           at: 'jaeger_v1_dc1.cql L7',
-          caption: 'default_time_to_live 로 2일 뒤 자동 만료시킨다. Cassandra 에서 보존을 관리하는 정상적인 유일한 방법이다.',
+          caption: 'default_time_to_live로 2일 뒤 자동 만료시킨다. Cassandra에서 보존을 관리하는 정상적인 유일한 방법이다.',
           changes: [
             { mark: 'new', text: 'default_time_to_live = 172800' },
           ],
@@ -562,22 +567,22 @@
       },
       { ...S2,
         beat: {
-          label: 'operation_names 2단 키',
+          label: 'operation_names_v2 2단 키',
           at: 'jaeger_v1_dc1.cql L12–16',
-          caption: '서비스를 고르면 그 서비스의 operation 만 보여야 하므로, service_name 파티션 안에 operation_name 을 정렬해 둔다.',
+          caption: '서비스를 고르면 그 서비스의 operation만 보여야 하므로, service_name 파티션 안에 span_kind, operation_name 순으로 정렬해 둔다.',
           changes: [
-            { mark: 'new',  text: 'CREATE TABLE operation_names' },
-            { mark: 'read', text: 'PRIMARY KEY (service_name, operation_name)' },
+            { mark: 'new',  text: 'CREATE TABLE operation_names_v2' },
+            { mark: 'read', text: 'PRIMARY KEY ((service_name), span_kind, operation_name)' },
           ],
         },
         legend: '서비스 파티션 안에 operation 정렬 — UI 2단 드롭다운 그대로',
-        code: { ...CODE.schema, highlight: [12, 13, 14, 15, 16] },
+        code: { ...CODE.schema, highlight: [11, 12, 13, 14, 15, 16] },
       },
       { ...S2,
         beat: {
           label: 'tag_index 역인덱스',
           at: 'jaeger_v1_dc1.cql L18–24',
-          caption: '태그로 trace 를 찾으려면 태그 → trace_id 방향의 테이블이 필요하다. 여기에 담는 태그 종류가 곧 검색 가능한 조건이다.',
+          caption: '태그로 trace를 찾으려면 태그 → trace_id 방향의 테이블이 필요하다. 여기에 담는 태그 종류가 곧 검색 가능한 조건이다.',
           changes: [
             { mark: 'new',  text: 'CREATE TABLE tag_index' },
             { mark: 'read', text: 'tag_key / tag_value 컬럼' },
@@ -590,7 +595,7 @@
         beat: {
           label: '복합 파티션 키의 값',
           at: 'jaeger_v1_dc1.cql L25–26',
-          caption: '(service_name, tag_key, tag_value) 를 묶어 파티션 키로 쓰고 start_time 내림차순으로 정렬한다. 고유값 태그를 넣으면 파티션이 폭증한다.',
+          caption: '(service_name, tag_key, tag_value)를 묶어 파티션 키로 쓰고 start_time 내림차순으로 정렬한다. 고유값 태그를 넣으면 파티션이 폭증한다.',
           changes: [
             { mark: 'new',     text: '복합 파티션 키 3개 컬럼' },
             { mark: 'read',    text: 'start_time DESC 정렬' },
@@ -604,25 +609,25 @@
       // ── Step 3. 쓰기 경로 ──────────────────────────────────────
       { ...S3,
         beat: {
-          label: '본문을 traces 에 넣는다',
+          label: '본문을 traces에 넣는다',
           at: 'write-path.cql L2–5',
-          caption: 'span 직렬화 본문을 trace_id 파티션에 INSERT 하고 TTL 을 함께 건다. 이 한 건이 코디네이터를 통해 복제본으로 퍼진다.',
+          caption: 'span의 열들을 trace_id 파티션에 INSERT 한다. USING TTL은 없고 테이블 기본 TTL 2일이 만료를 맡는다. 이 한 건이 코디네이터를 통해 복제본으로 퍼진다.',
           changes: [
             { mark: 'new',  text: 'INSERT INTO traces' },
-            { mark: 'read', text: 'USING TTL 172800' },
+            { mark: 'read', text: '테이블 기본 TTL 172800초' },
           ],
         },
-        legend: 'span 본문 1건 — trace_id 로 토큰을 계산해 담당 노드로 보낸다',
+        legend: 'span 본문 1건 — trace_id로 토큰을 계산해 담당 노드로 보낸다',
         code: { ...CODE.write, highlight: [2, 3, 4, 5] },
       },
       { ...S3,
         beat: {
           label: '서비스 이름을 upsert',
           at: 'write-path.cql L7–9',
-          caption: '같은 서비스가 몇 번 들어와도 같은 row 를 덮어쓴다. Cassandra 의 INSERT 는 upsert 라 중복 검사가 필요 없다.',
+          caption: 'INSERT는 upsert라 같은 서비스 이름은 같은 row를 덮어쓴다. Jaeger는 쓴 이름을 12시간(span-store-write-cache-ttl) 기억해 그동안 다시 쓰지 않는다.',
           changes: [
             { mark: 'new',  text: 'service_names 갱신' },
-            { mark: 'read', text: 'idempotent upsert' },
+            { mark: 'read', text: 'upsert + 12h 쓰기 캐시' },
           ],
         },
         legend: 'INSERT = upsert — 중복 확인 없이 계속 덮어쓴다',
@@ -630,11 +635,11 @@
       },
       { ...S3,
         beat: {
-          label: 'operation 도 함께',
+          label: 'operation도 함께',
           at: 'write-path.cql L11–12',
-          caption: '서비스와 operation 쌍도 매번 다시 써 넣는다. 조회용 테이블은 이렇게 쓰기 시점에 유지된다.',
+          caption: '서비스·span kind·operation 묶음도 operation_names_v2에 같은 방식으로 써 둔다. 조회용 테이블은 이렇게 쓰기 시점에 유지된다.',
           changes: [
-            { mark: 'new', text: 'operation_names 갱신' },
+            { mark: 'new', text: 'operation_names_v2 갱신' },
           ],
         },
         legend: '조회용 테이블은 쓰기 때 같이 채운다 — 나중에 만들 방법이 없다',
@@ -644,7 +649,7 @@
         beat: {
           label: '태그마다 인덱스 row',
           at: 'write-path.cql L14–18',
-          caption: '검색하고 싶은 태그 조건 하나마다 tag_index 에 row 가 하나씩 생긴다. 태그가 늘수록 쓰기 증폭이 커진다.',
+          caption: '태그 하나마다 tag_index에 row가 하나씩 생기고, service_name_index·service_operation_index·duration_index에도 한 row 씩 더 쓴다. 태그가 늘수록 쓰기 증폭이 커진다.',
           changes: [
             { mark: 'new',     text: 'tag_index row 추가' },
             { mark: 'changed', text: '태그 수만큼 쓰기 증폭' },
@@ -657,9 +662,9 @@
         beat: {
           label: '일관성 레벨을 고른다',
           at: 'write-path.cql L20–21',
-          caption: 'LOCAL_QUORUM 은 RF=3 에서 2개의 ack 만 기다린다. ALL 보다 빠르고 ONE 보다 안전한 지점이다.',
+          caption: 'LOCAL_QUORUM은 RF=3에서 2개의 ack만 기다린다. ALL보다 빠르고 ONE보다 안전한 지점이다. Jaeger의 기본값은 LOCAL_ONE이다.',
           changes: [
-            { mark: 'read', text: 'CONSISTENCY LOCAL_QUORUM' },
+            { mark: 'read', text: 'consistency=LOCAL_QUORUM (기본 LOCAL_ONE)' },
             { mark: 'read', text: 'RF=3 → 필요한 ack 2' },
           ],
         },
@@ -670,7 +675,7 @@
         beat: {
           label: '코디네이터가 병렬 전송',
           at: 'write-path.cql L22–23',
-          caption: '코디네이터가 3개 복제본에 동시에 보내고, 2개가 commitlog 에 기록하는 순간 클라이언트에 성공을 돌려준다.',
+          caption: '코디네이터가 3개 복제본에 동시에 보내고, 2개가 commitlog에 기록하는 순간 클라이언트에 성공을 돌려준다.',
           changes: [
             { mark: 'new',     text: '3개 복제본 병렬 전송' },
             { mark: 'changed', text: '2 ack 시점에 성공 응답' },
@@ -685,7 +690,7 @@
         beat: {
           label: '인덱스부터 읽는다',
           at: 'read-path.cql L2–3',
-          caption: '본문 테이블이 아니라 tag_index 에서 시작한다. 조건에 맞는 trace_id 후보를 먼저 얻어야 하기 때문이다.',
+          caption: '본문 테이블이 아니라 tag_index에서 시작한다. 조건에 맞는 trace_id 후보를 먼저 얻어야 하기 때문이다.',
           changes: [
             { mark: 'read', text: 'FROM tag_index' },
             { mark: 'new',  text: 'trace_id 후보 목록 획득' },
@@ -698,7 +703,7 @@
         beat: {
           label: '파티션 키 3개를 다 준다',
           at: 'read-path.cql L4–6',
-          caption: 'service_name·tag_key·tag_value 는 복합 파티션 키라서 셋 다 지정해야 조회가 성립한다. 하나라도 빠지면 쿼리가 거절된다.',
+          caption: 'service_name·tag_key·tag_value는 복합 파티션 키라서 셋 다 지정해야 조회가 성립한다. 하나라도 빠지면 쿼리가 거절된다.',
           changes: [
             { mark: 'read', text: 'service_name = checkout-api' },
             { mark: 'read', text: 'tag_key / tag_value = 500' },
@@ -712,21 +717,21 @@
         beat: {
           label: '시간으로 자르고 끊는다',
           at: 'read-path.cql L7–8',
-          caption: 'start_time 은 클러스터링 키라 범위 조건을 걸 수 있다. LIMIT 으로 후보 수를 20건에서 끊는다.',
+          caption: 'start_time은 클러스터링 키라 범위 조건을 걸 수 있다. LIMIT으로 후보 수를 20건에서 끊는다.',
           changes: [
             { mark: 'new',  text: 'start_time 범위 조건' },
             { mark: 'new',  text: 'LIMIT 20' },
             { mark: 'read', text: '후보 trace_id 20건' },
           ],
         },
-        legend: '클러스터링 키(start_time)만 범위 조건 가능 — LIMIT 으로 fan-out 을 막는다',
+        legend: '클러스터링 키(start_time)만 범위 조건 가능 — LIMIT으로 fan-out을 막는다',
         code: { ...CODE.read, highlight: [7, 8] },
       },
       { ...S4,
         beat: {
           label: '본문을 파티션째 긁는다',
           at: 'read-path.cql L10–14',
-          caption: '얻은 trace_id 로 traces 를 조회한다. 파티션 키 단일 조회라서 노드 한 곳에서 span 전체가 한 번에 나온다.',
+          caption: '얻은 trace_id로 traces를 조회한다. 파티션 키 단일 조회라서 노드 한 곳에서 span 전체가 한 번에 나온다.',
           changes: [
             { mark: 'changed', text: '조회 대상 tag_index → traces' },
             { mark: 'read',    text: 'WHERE trace_id = ... (파티션 키)' },
@@ -753,10 +758,10 @@
         beat: {
           label: '불가능한 조회',
           at: 'read-path.cql L19–20',
-          caption: '임의 컬럼 WHERE 는 ALLOW FILTERING 이 필요해 위험하고, 넓은 시간 범위는 여러 파티션 fan-out 으로 느려진다.',
+          caption: '임의 컬럼 WHERE는 ALLOW FILTERING이 필요해 위험하고, 넓은 시간 범위는 후보 trace_id가 늘어 traces 파티션 조회가 그만큼 여러 노드로 퍼진다.',
           changes: [
             { mark: 'gone', text: '임의 컬럼 WHERE 사실상 불가' },
-            { mark: 'gone', text: '넓은 시간 범위 = fan-out' },
+            { mark: 'gone', text: '넓은 범위 = 후보 trace만큼 fan-out' },
           ],
         },
         legend: '1) tag_index로 trace_id 후보 → 2) trace_id로 traces 단일 파티션 조회. 인덱스 없는 검색은 불가',
@@ -766,38 +771,38 @@
       // ── Step 5. TTL 과 함정 ────────────────────────────────────
       { ...S5,
         beat: {
-          label: 'TTL 을 설정한다',
+          label: 'TTL을 설정한다',
           at: 'ttl-and-pitfalls.yaml L2–6',
-          caption: 'Jaeger 쪽 캐시 TTL 과 스키마의 default_time_to_live 를 함께 건다. 만료가 곧 유일한 삭제 수단이다.',
+          caption: '보존 기간은 스키마의 default_time_to_live(기본 2일)가 정한다. span-store-write-cache-ttl 12h는 이름 재기록 간격일 뿐 보존 기간이 아니다.',
           changes: [
-            { mark: 'new',  text: 'span-store-write-cache-ttl 12h' },
-            { mark: 'read', text: 'default_time_to_live 로 자동 만료' },
+            { mark: 'read', text: 'write-cache-ttl 12h = 이름 재기록 간격' },
+            { mark: 'read', text: 'default_time_to_live로 자동 만료' },
           ],
         },
-        legend: 'TTL 이 유일한 정상 보존 전략 — 지우는 게 아니라 만료시킨다',
+        legend: 'TTL이 유일한 정상 보존 전략 — 지우는 게 아니라 만료시킨다',
         code: { ...CODE.ttl, highlight: [2, 3, 4, 5, 6] },
       },
       { ...S5,
         beat: {
           label: '함정 1: TTL 미설정',
           at: 'ttl-and-pitfalls.yaml L9–11',
-          caption: '디스크가 우상향하며 줄지 않는다. 모든 테이블에 default_time_to_live 를 지정하는 것이 처방이다.',
+          caption: '디스크가 우상향하며 줄지 않는다. 모든 테이블에 default_time_to_live를 지정하는 것이 처방이다.',
           changes: [
             { mark: 'gone',    text: 'TTL 없음 → 만료 안 됨' },
             { mark: 'changed', text: 'disk 사용량 우상향' },
           ],
         },
-        legend: '함정 1 — TTL 이 없으면 디스크는 절대 줄지 않는다',
+        legend: '함정 1 — TTL이 없으면 디스크는 절대 줄지 않는다',
         code: { ...CODE.ttl, highlight: [9, 10, 11] },
       },
       { ...S5,
         beat: {
           label: '함정 2: 카디널리티 폭탄',
           at: 'ttl-and-pitfalls.yaml L13–16',
-          caption: 'user_id 처럼 값이 거의 유일한 태그를 인덱싱하면 tag_index row 가 폭증해 인덱스가 본문보다 커진다.',
+          caption: 'user_id처럼 값이 거의 유일한 태그를 인덱싱하면 tag_index row가 폭증해 인덱스가 본문보다 커진다. --cassandra.index.tag-whitelist로 인덱싱할 태그만 고른다.',
           changes: [
             { mark: 'changed', text: 'tag_index row 폭증' },
-            { mark: 'new',     text: '인덱싱 태그 allowlist' },
+            { mark: 'new',     text: 'tag-whitelist로 제한' },
           ],
         },
         legend: '함정 2 — 고유값 태그를 인덱싱하면 인덱스가 본문을 추월한다',
@@ -807,10 +812,10 @@
         beat: {
           label: '함정 3: 파티션 핫스팟',
           at: 'ttl-and-pitfalls.yaml L18–20',
-          caption: '한 서비스에 트래픽이 몰리면 그 파티션을 맡은 노드만 과열된다. bucket 컬럼을 파티션 키에 더해 분산한다.',
+          caption: '한 서비스에 트래픽이 몰리면 그 파티션을 맡은 노드만 과열된다. 그래서 Jaeger의 service_name_index는 파티션 키에 bucket(0~9)을 더해 한 서비스를 10개 파티션으로 나눈다.',
           changes: [
             { mark: 'changed', text: '한 파티션만 과열' },
-            { mark: 'new',     text: 'bucket 컬럼으로 분산' },
+            { mark: 'new',     text: 'bucket 0~9로 10갈래 분산' },
           ],
         },
         legend: '함정 3 — 파티션 키가 치우치면 노드 하나만 뜨거워진다',
@@ -820,9 +825,9 @@
         beat: {
           label: '함정 4: 넓은 시간 쿼리',
           at: 'ttl-and-pitfalls.yaml L22–24',
-          caption: '며칠치를 한 번에 조회하면 수백 파티션으로 fan-out 되어 타임아웃이 난다. 조회 창을 좁히고 LIMIT 을 강제한다.',
+          caption: 'duration_index는 1시간 버킷이라 3일치를 찾으면 72개 파티션을 읽는다. 후보 trace도 그만큼 늘어 타임아웃이 난다. 조회 창을 좁히고 LIMIT을 강제한다.',
           changes: [
-            { mark: 'changed', text: '수백 파티션 fan-out' },
+            { mark: 'changed', text: '3일 = 72개 시간 버킷' },
             { mark: 'gone',    text: '넓은 범위 조회 → 타임아웃' },
           ],
         },
@@ -832,240 +837,81 @@
     ];
 
     // ─────────────────────────────────────────────────────────
-    // 좌측 시각화 — 단계별 컴포넌트
+    // 표·정리 보기 (그림 아래 접는 상자) — 옛 패널의 비교표·설정값
     // ─────────────────────────────────────────────────────────
-
-    // Step 1: 링 클러스터 — trace_id 해시가 담당 노드로
-    function ClusterRing() {
-      const nodes = Array.from({ length: 6 }, (_, i) => {
-        const angle = (i / 6) * Math.PI * 2 - Math.PI / 2;
-        return {
-          i,
-          x: 50 + 38 * Math.cos(angle),
-          y: 50 + 38 * Math.sin(angle),
-          hot: i === 2,
-        };
-      });
-      return (
-        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
-          <div className="text-white px-4 py-2 flex items-center gap-2" style={{ background: DEEP }}>
-            <span className="text-base">💍</span>
-            <span className="text-xs font-bold">Cassandra 링 — trace_id 해시로 파티션 배치</span>
-            <span className="ml-auto text-[10px] font-mono opacity-80">RF=3</span>
-          </div>
-          <div className="p-3">
-            <div className="relative w-full" style={{ paddingTop: '72%' }}>
-              <svg viewBox="0 0 100 100" className="absolute inset-0 w-full h-full">
-                <circle cx="50" cy="50" r="38" fill="none" stroke="#e2e8f0" strokeWidth="1.5" />
-                {nodes.map((n) => (
-                  <g key={n.i} className="fade-in" style={{ animationDelay: `${n.i * 90}ms` }}>
-                    <circle cx={n.x} cy={n.y} r="7"
-                      fill={n.hot ? BRAND : '#fff'}
-                      stroke={DEEP} strokeWidth="1.5" />
-                    <text x={n.x} y={n.y + 2.4} textAnchor="middle" fontSize="5" fontFamily="monospace" fill={DEEP}>
-                      n{n.i}
-                    </text>
-                  </g>
-                ))}
-                <text x="50" y="49" textAnchor="middle" fontSize="5.5" fontFamily="monospace" fill="#334155">trace_id</text>
-                <text x="50" y="56" textAnchor="middle" fontSize="4.5" fontFamily="monospace" fill="#94a3b8">0x9f2a..e1</text>
-              </svg>
-            </div>
-            <div className="mt-2 p-2 rounded text-[11px]" style={{ background: '#E6F8FC', color: DEEP, border: '1px solid #B7EAF5' }}>
-              <span className="font-bold">hash(trace_id) → token → n2.</span> 복제본은 n3, n4 에도 저장. 같은 trace 의 모든 span 은 한 파티션에.
-            </div>
-          </div>
+    function RefPanel({ step }) {
+      if (step.key === 'cluster') return (
+        <div>
+          <h4>Cassandra 접속 설정 (v1 collector 플래그 기본값)</h4>
+          <table><thead><tr><th>플래그</th><th>이 페이지</th><th>기본값</th></tr></thead><tbody>
+            <tr><td>--cassandra.servers</td><td>cass-0,cass-1,cass-2</td><td>127.0.0.1</td></tr>
+            <tr><td>--cassandra.keyspace</td><td>jaeger_v1_dc1</td><td>jaeger_dc1 (스키마 스크립트는 jaeger_v1_&#123;datacenter&#125;)</td></tr>
+            <tr><td>--cassandra.connections-per-host</td><td>4</td><td>2</td></tr>
+            <tr><td>--cassandra.consistency</td><td>LOCAL_QUORUM</td><td>LOCAL_ONE</td></tr>
+          </tbody></table>
+          <p className="mt-2">Jaeger 문서 기준 지원 버전은 Cassandra 4.x·5.x다. v2에서는 같은 값을 <code>extensions.jaeger_storage.backends.&lt;이름&gt;.cassandra</code> 아래에 쓴다. 장면의 노드 6대와 토큰 위치는 예시다.</p>
         </div>
       );
-    }
-
-    // Step 2: 스키마 테이블 카드들
-    function SchemaTables() {
-      const tables = [
-        { name: 'traces', pk: '(trace_id, span_id)', role: 'span 본문 저장', cols: ['trace_id', 'span_id', 'span'] },
-        { name: 'service_names', pk: '(service_name)', role: '검색 드롭다운', cols: ['service_name'] },
-        { name: 'operation_names', pk: '(service_name, op)', role: '오퍼레이션 목록', cols: ['service_name', 'operation_name'] },
-        { name: 'tag_index', pk: '((svc,key,val), time)', role: '태그 역인덱스', cols: ['tag_key', 'tag_value', 'trace_id'] },
-      ];
-      return (
-        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
-          <div className="text-white px-4 py-2 flex items-center gap-2" style={{ background: DEEP }}>
-            <span className="text-base">🗂️</span>
-            <span className="text-xs font-bold">Jaeger 스키마 — 쿼리 패턴대로 나눈 테이블</span>
-          </div>
-          <div className="p-3 grid grid-cols-2 gap-2">
-            {tables.map((t, i) => (
-              <div key={t.name} className="fade-in rounded-lg border p-2"
-                   style={{ animationDelay: `${i * 110}ms`, borderColor: '#B7EAF5', background: '#E6F8FC' }}>
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-bold font-mono" style={{ color: DEEP }}>{t.name}</span>
-                  <span className="text-[9px] text-slate-500">{t.role}</span>
-                </div>
-                <div className="text-[9px] font-mono text-slate-500 mt-0.5">PK {t.pk}</div>
-                <div className="flex flex-wrap gap-0.5 mt-1">
-                  {t.cols.map((c) => (
-                    <span key={c} className="px-1 py-0.5 rounded bg-white text-[8px] font-mono text-slate-600 border border-slate-200">{c}</span>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="px-3 pb-3 text-[10px] text-slate-500">조인 없음 — 검색하려는 방식대로 미리 테이블을 나눠 둔다.</div>
+      if (step.key === 'schema') return (
+        <div>
+          <h4>Jaeger 스키마 v004의 테이블 (파티션 키 · 정렬)</h4>
+          <table><thead><tr><th>테이블</th><th>PRIMARY KEY</th><th>용도</th></tr></thead><tbody>
+            <tr><td>traces</td><td>(trace_id, span_id, span_hash)</td><td>span 본문</td></tr>
+            <tr><td>service_names</td><td>(service_name)</td><td>서비스 목록</td></tr>
+            <tr><td>operation_names_v2</td><td>((service_name), span_kind, operation_name)</td><td>operation 목록</td></tr>
+            <tr><td>service_name_index</td><td>((service_name, bucket), start_time)</td><td>서비스만으로 검색 (bucket 0~9)</td></tr>
+            <tr><td>service_operation_index</td><td>((service_name, operation_name), start_time)</td><td>서비스+operation 검색</td></tr>
+            <tr><td>duration_index</td><td>((service_name, operation_name, bucket), duration, start_time, trace_id)</td><td>지연 범위 검색 (1시간 버킷)</td></tr>
+            <tr><td>tag_index</td><td>((service_name, tag_key, tag_value), start_time, trace_id, span_id)</td><td>태그 검색</td></tr>
+          </tbody></table>
+          <p className="mt-2">모든 trace 관련 테이블에 default_time_to_live = TRACE_TTL(기본 172800초, 2일)이 붙는다. adaptive 샘플링을 쓰면 operation_throughput·sampling_probabilities 테이블도 쓰인다.</p>
         </div>
       );
-    }
-
-    // Step 3: 쓰기 경로 — collector → coordinator → 복제본
-    function WritePath() {
-      const replicas = [
-        { n: 'n2', ack: true },
-        { n: 'n3', ack: true },
-        { n: 'n4', ack: false },
-      ];
-      return (
-        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
-          <div className="text-white px-4 py-2 flex items-center gap-2" style={{ background: DEEP }}>
-            <span className="text-base">✍️</span>
-            <span className="text-xs font-bold">쓰기 경로 — collector → 복제 → LOCAL_QUORUM</span>
-          </div>
-          <div className="p-3">
-            <div className="flex items-center gap-2 mb-3">
-              <div className="px-2 py-1.5 rounded text-[10px] font-mono text-white fade-in" style={{ background: DEEP }}>collector</div>
-              <span className="text-slate-400">→</span>
-              <div className="px-2 py-1.5 rounded text-[10px] font-mono fade-in" style={{ background: BRAND, color: '#083344', animationDelay: '120ms' }}>coordinator (n2)</div>
-            </div>
-            <div className="text-[10px] text-slate-500 mb-1">복제 계수 RF=3 병렬 쓰기</div>
-            <div className="space-y-1.5">
-              {replicas.map((r, i) => (
-                <div key={r.n} className="fade-in flex items-center gap-2" style={{ animationDelay: `${200 + i * 130}ms` }}>
-                  <span className="text-[10px] font-mono text-slate-600 w-8">{r.n}</span>
-                  <div className="flex-1 h-3 bg-slate-100 rounded overflow-hidden">
-                    <div className="h-full grow-bar" style={{ '--target-width': r.ack ? '100%' : '55%', background: r.ack ? BRAND : '#cbd5e1', animationDelay: `${200 + i * 130}ms` }} />
-                  </div>
-                  <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${r.ack ? '' : 'text-slate-400 bg-slate-100'}`}
-                        style={r.ack ? { background: '#E6F8FC', color: DEEP } : {}}>
-                    {r.ack ? 'ack' : '…'}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div className="mt-3 p-2 rounded text-[11px]" style={{ background: '#E6F8FC', color: DEEP, border: '1px solid #B7EAF5' }}>
-              <span className="font-bold">2 / 3 ack → 성공 응답.</span> commitlog + memtable 에 먼저 기록해 초당 수십만 span 을 흡수한다.
-            </div>
-          </div>
+      if (step.key === 'write') return (
+        <div>
+          <h4>span 하나가 만드는 쓰기 (태그 3개인 예시)</h4>
+          <table><tbody>
+            <tr><th>traces</th><td>1</td></tr>
+            <tr><th>service_names · operation_names_v2</th><td>각 1 (12시간 안에 같은 이름이면 건너뜀)</td></tr>
+            <tr><th>tag_index</th><td>태그 수만큼 3</td></tr>
+            <tr><th>service_name_index · service_operation_index · duration_index</th><td>각 1</td></tr>
+            <tr><th>합계</th><td>9 (이름 캐시가 맞으면 7)</td></tr>
+          </tbody></table>
+          <p className="mt-2">스키마 스크립트의 prod 모드 기본 복제 계수는 2다. 이 페이지는 RF=3으로 만든 keyspace를 가정한다.</p>
         </div>
       );
-    }
-
-    // Step 4: 읽기 경로 — 인덱스로 좁힌 뒤 본문 조회
-    function ReadPath() {
-      const candidates = ['0x9f2a..e1', '0x71c4..a0', '0x33be..5d'];
-      return (
-        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
-          <div className="text-white px-4 py-2 flex items-center gap-2" style={{ background: DEEP }}>
-            <span className="text-base">🔎</span>
-            <span className="text-xs font-bold">읽기 경로 — tag_index → traces 2단계</span>
-          </div>
-          <div className="p-3">
-            <div className="rounded-lg border p-2 fade-in" style={{ borderColor: '#B7EAF5', background: '#E6F8FC' }}>
-              <div className="text-[10px] font-bold" style={{ color: DEEP }}>1단계 · tag_index 조회</div>
-              <div className="text-[9px] font-mono text-slate-500 mt-0.5">svc=checkout-api · status=500</div>
-            </div>
-            <div className="text-center text-slate-400 text-xs my-1">↓ trace_id 후보</div>
-            <div className="grid grid-cols-3 gap-1 mb-2">
-              {candidates.map((c, i) => (
-                <div key={c} className="fade-in text-center px-1 py-1 rounded bg-white border text-[9px] font-mono text-slate-600"
-                     style={{ animationDelay: `${150 + i * 120}ms`, borderColor: '#B7EAF5' }}>{c}</div>
-              ))}
-            </div>
-            <div className="text-center text-slate-400 text-xs my-1">↓ 각 trace_id 로 단일 파티션 조회</div>
-            <div className="rounded-lg border p-2 fade-in" style={{ animationDelay: '520ms', borderColor: '#B7EAF5', background: '#E6F8FC' }}>
-              <div className="text-[10px] font-bold" style={{ color: DEEP }}>2단계 · traces 파티션</div>
-              <div className="flex gap-0.5 mt-1">
-                {Array.from({ length: 12 }, (_, i) => (
-                  <div key={i} className="h-4 flex-1 rounded-sm fade-in" style={{ background: BRAND, opacity: 0.5 + (i % 3) * 0.2, animationDelay: `${560 + i * 25}ms` }} />
-                ))}
-              </div>
-              <div className="text-[9px] text-slate-500 mt-1">span 12개 = 완성된 trace</div>
-            </div>
-          </div>
+      if (step.key === 'read') return (
+        <div>
+          <h4>조회 가능 / 불가능</h4>
+          <table><tbody>
+            <tr><th>✓</th><td>trace_id로 traces 파티션 조회</td></tr>
+            <tr><th>✓</th><td>인덱스 테이블에 있는 조건 (서비스, operation, 태그, 지연 범위)</td></tr>
+            <tr><th>✕</th><td>임의 열 WHERE — ALLOW FILTERING이 필요해 전체를 훑는다</td></tr>
+            <tr><th>✕</th><td>파티션 키 일부만 준 검색</td></tr>
+            <tr><th>△</th><td>넓은 시간 범위 — 후보 trace가 늘어 traces 조회가 많은 노드로 퍼진다</td></tr>
+          </tbody></table>
+          <p className="mt-2">Jaeger UI 검색 결과의 기본 개수는 20이다. 장면의 시각과 trace_id는 예시다.</p>
         </div>
       );
-    }
-
-    // Step 5: TTL 만료 + 함정
-    function TtlPitfalls() {
-      const rows = Array.from({ length: 8 }, (_, i) => ({ i, expired: i >= 5 }));
-      return (
-        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
-          <div className="text-white px-4 py-2 flex items-center gap-2" style={{ background: DEEP }}>
-            <span className="text-base">⏳</span>
-            <span className="text-xs font-bold">TTL 만료 · 운영 함정</span>
-            <span className="ml-auto text-[10px] font-mono opacity-80">ttl=2d</span>
-          </div>
-          <div className="p-3">
-            <div className="text-[10px] text-slate-500 mb-1">오래된 row 는 TTL 로 자동 만료 (회색)</div>
-            <div className="space-y-1 mb-3">
-              {rows.map((r) => (
-                <div key={r.i} className="fade-in flex items-center gap-2" style={{ animationDelay: `${r.i * 60}ms` }}>
-                  <span className="text-[9px] font-mono text-slate-400 w-14">day-{r.i}</span>
-                  <div className="flex-1 h-2.5 rounded overflow-hidden bg-slate-100">
-                    <div className="h-full" style={{ width: '100%', background: r.expired ? '#e2e8f0' : BRAND }} />
-                  </div>
-                  <span className="text-[9px] font-mono w-14 text-right" style={{ color: r.expired ? '#94a3b8' : DEEP }}>
-                    {r.expired ? 'expired' : 'live'}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div className="space-y-1 text-[10px]">
-              <div className="p-1.5 rounded bg-red-50 border border-red-200 text-red-700"><span className="font-bold">TTL 미설정</span> → disk 무한 증가</div>
-              <div className="p-1.5 rounded bg-red-50 border border-red-200 text-red-700"><span className="font-bold">고카디널리티 태그</span> → tag_index 폭발</div>
-              <div className="p-1.5 rounded bg-red-50 border border-red-200 text-red-700"><span className="font-bold">핫스팟 / 넓은 시간 쿼리</span> → 타임아웃</div>
-            </div>
-          </div>
+      if (step.key === 'ttl') return (
+        <div>
+          <h4>보존 관련 값</h4>
+          <table><tbody>
+            <tr><th>TRACE_TTL</th><td>172800초(2일). 스키마 생성 때 테이블 기본 TTL로 들어간다</td></tr>
+            <tr><th>TWCS 창</th><td>(TTL 분 + 29) ÷ 30 → 기본 96분, 2일 동안 30개 창</td></tr>
+            <tr><th>span-store-write-cache-ttl</th><td>12h — 서비스·operation 이름을 다시 쓰기까지의 간격</td></tr>
+            <tr><th>DEPENDENCIES_TTL</th><td>기본 0 (TTL 없음)</td></tr>
+          </tbody></table>
+          <h4 className="mt-3">운영 함정</h4>
+          <ul>
+            <li>TTL 없이 쌓고 DELETE로 지우면 tombstone이 쌓여 읽기가 느려진다</li>
+            <li>user_id·request_id 같은 고유값 태그 인덱싱 → tag_index 파티션 폭증 (tag-whitelist로 제한)</li>
+            <li>한 서비스에 쓰기가 몰리면 한 파티션이 뜨거워진다 — service_name_index는 bucket 10개로 나눈다</li>
+            <li>며칠치 검색 → 시간 버킷과 후보 trace가 늘어 타임아웃</li>
+          </ul>
         </div>
       );
-    }
-
-    function LiveDataPane({ beat, step }) {
-      let inner = null;
-      if (step.key === 'cluster') inner = <ClusterRing />;
-      else if (step.key === 'schema') inner = <SchemaTables />;
-      else if (step.key === 'write') inner = <WritePath />;
-      else if (step.key === 'read') inner = <ReadPath />;
-      else if (step.key === 'ttl') inner = <TtlPitfalls />;
-      return (
-        <div className="space-y-2">
-          {beat && (
-            <div className="mb-3">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs font-bold text-zinc-900">{beat.label}</span>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border border-zinc-300 bg-zinc-50 text-zinc-700">↔ {beat.at}</span>
-              </div>
-              <p className="text-[11px] mt-1 text-zinc-600">{beat.caption}</p>
-              {beat.changes && (
-                <div className="flex flex-wrap gap-1 mt-1.5">
-                  {beat.changes.map((c, i) => {
-                    const m = MARK[c.mark] || MARK.changed;
-                    return (
-                      <span key={i} className="trn-mark text-[10px] px-1.5 py-0.5 rounded border"
-                            style={{ background: m.bg, borderColor: m.bd, color: m.color }}>
-                        <b>{m.sign}</b> {c.text}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
-          {inner}
-          <div className="px-3 py-2 bg-slate-50 rounded-lg border border-slate-200 text-[10px] text-slate-500 leading-snug">
-            {step.legend}
-          </div>
-        </div>
-      );
+      return null;
     }
 
     // ─────────────────────────────────────────────────────────
@@ -1120,141 +966,7 @@
     // ─────────────────────────────────────────────────────────
     // App
     // ─────────────────────────────────────────────────────────
-    function App() {
-      const [stepIdx, setStepIdx] = useState(0);
-      const [isPlaying, setIsPlaying] = useState(false);
-      const intervalRef = useRef(null);
-
-      const handleNext = () => setStepIdx((i) => (i < STEPS.length - 1 ? i + 1 : i));
-      const handlePrev = () => setStepIdx((i) => Math.max(0, i - 1));
-      const handleNextRef = useRef(handleNext);
-      const handlePrevRef = useRef(handlePrev);
-      handleNextRef.current = handleNext;
-      handlePrevRef.current = handlePrev;
-
-      useEffect(() => {
-        if (!isPlaying) return;
-        intervalRef.current = setInterval(() => {
-          setStepIdx((i) => {
-            if (i >= STEPS.length - 1) {
-              setIsPlaying(false);
-              return i;
-            }
-            return i + 1;
-          });
-        }, 3000);
-        return () => clearInterval(intervalRef.current);
-      }, [isPlaying]);
-
-      useEffect(() => {
-        const onKey = (e) => {
-          if (e.key === 'ArrowRight') { e.preventDefault(); handleNextRef.current(); }
-          if (e.key === 'ArrowLeft')  { e.preventDefault(); handlePrevRef.current(); }
-        };
-        window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
-      }, []);
-
-      const togglePlay = () => {
-        if (stepIdx >= STEPS.length - 1) setStepIdx(0);
-        setIsPlaying((p) => !p);
-      };
-
-      const step = STEPS[stepIdx];
-
-      return (
-        <div className="min-h-screen bg-slate-50 font-sans p-4 md:p-6 text-slate-800">
-          <style>{`
-            @keyframes fadeIn {
-              from { opacity: 0; transform: translateY(4px); }
-              to   { opacity: 1; transform: translateY(0); }
-            }
-            .fade-in { opacity: 0; animation: fadeIn 360ms ease-out forwards; }
-            @keyframes growBar {
-              from { width: 0; }
-              to   { width: var(--target-width); }
-            }
-            .grow-bar { width: 0; animation: growBar 700ms cubic-bezier(.2,.7,.3,1) forwards; }
-          `}</style>
-
-          <div className="max-w-6xl mx-auto space-y-5">
-
-            <nav className="flex items-center justify-between text-sm">
-              <a href="../index.html" className="font-medium" style={{ color: DEEP }}>&larr; 허브로</a>
-              <span className="font-mono bg-slate-100 px-2 py-1 rounded border border-slate-200 text-xs">curriculum III-2-1</span>
-            </nav>
-
-            <header className="bg-white p-5 rounded-xl shadow-sm border border-slate-200">
-              <div className="flex items-center gap-3 mb-2">
-                <div className="w-9 h-9 text-white flex items-center justify-center rounded-full font-bold text-sm"
-                     style={{ background: DEEP }}>III</div>
-                <div>
-                  <div className="text-xs text-slate-500 font-medium">Part III. 샘플링 · 스토리지 &gt; Chapter 2. 스토리지 백엔드</div>
-                  <h1 className="text-xl md:text-2xl font-bold text-slate-800">Cassandra 스토리지</h1>
-                </div>
-              </div>
-              <p className="text-slate-600 text-sm leading-relaxed">
-                대규모 트레이스를 저장하는 <strong>Cassandra 백엔드</strong> — trace_id 파티셔닝·스키마·쓰기/읽기 경로·TTL 보존과
-                실무 함정을 익힌다.
-              </p>
-            </header>
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              <LiveDataPane beat={step.beat} step={step} />
-              <CodeViewer code={step.code} stepIdx={stepIdx} />
-            </div>
-
-            <div className="p-4 rounded-xl text-white shadow-sm" style={{ background: DEEP }}>
-              <div className="flex items-center justify-between mb-2">
-                <h3 className="text-xs font-bold uppercase tracking-wider" style={{ color: '#B7EAF5' }}>세부 {stepIdx + 1} / {STEPS.length} — {step.title}</h3>
-                <span className="text-xs" style={{ color: '#B7EAF5' }}>키보드 &larr;/&rarr;</span>
-              </div>
-              <p className="text-sm leading-relaxed">{step.desc}</p>
-            </div>
-
-            <div className="h-1.5 rounded-full bg-slate-200 overflow-hidden">
-              <div className="h-full transition-all duration-300" style={{ width: `${((stepIdx + 1) / STEPS.length) * 100}%`, background: BRAND }} />
-            </div>
-
-            {stepIdx === STEPS.length - 1 && (
-              <div className="p-3 rounded-xl border-2 text-sm" style={{ background: '#E6F8FC', borderColor: '#B7EAF5', color: DEEP }}>
-                💡 다음(III-2-2)에서는 <strong>Elasticsearch 스토리지</strong> — 풍부한 태그 검색과 인덱싱 트레이드오프를 비교한다.
-              </div>
-            )}
-
-            <div className="flex items-center justify-center gap-3">
-              <button onClick={() => { setStepIdx(0); setIsPlaying(false); }} disabled={stepIdx === 0}
-                aria-label="처음으로"
-                className="px-3 py-1.5 rounded-lg text-sm font-medium bg-slate-200 text-slate-700 hover:bg-slate-300 disabled:opacity-40 disabled:cursor-not-allowed transition">
-                처음
-              </button>
-              <button onClick={handlePrev} disabled={stepIdx === 0}
-                aria-label="이전 단계"
-                className="px-3 py-1.5 rounded-lg text-sm font-medium bg-slate-200 text-slate-700 hover:bg-slate-300 disabled:opacity-40 disabled:cursor-not-allowed transition">
-                &larr; 이전
-              </button>
-              <button onClick={togglePlay}
-                aria-label="자동 재생 시작/정지" aria-pressed={isPlaying}
-                className="px-4 py-1.5 rounded-lg text-sm font-bold text-white transition min-w-[96px]"
-                style={{ background: DEEP }}>
-                {isPlaying ? '⏸ 일시정지' : (stepIdx >= STEPS.length - 1 ? '↻ 다시보기' : '▶ 자동재생')}
-              </button>
-              <button onClick={handleNext} disabled={stepIdx >= STEPS.length - 1}
-                aria-label="다음 단계"
-                className="px-3 py-1.5 rounded-lg text-sm font-medium bg-slate-200 text-slate-700 hover:bg-slate-300 disabled:opacity-40 disabled:cursor-not-allowed transition">
-                다음 &rarr;
-              </button>
-            </div>
-
-            <nav className="flex justify-between text-sm pt-2">
-              <a href="../index.html" className="text-slate-500 hover:text-slate-700">&larr; 허브</a>
-              <a href="./III-2-2.html" className="font-medium" style={{ color: DEEP }}>III-2-2 Elasticsearch 스토리지 &rarr;</a>
-            </nav>
-
-          </div>
-        </div>
-      );
-    }
+    function App() { return <LessonApp />; }   // 화면은 ../../anim/lesson.jsx (A형 레슨)
 
     ReactDOM.createRoot(document.getElementById('root')).render(<App />);
   </script>
