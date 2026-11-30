@@ -6,6 +6,8 @@
  *   window.LESSON = { topic, topicName, topicHref, id, title, sub, prev, next, wrap }  (scripts/to_lesson.py 가 넣는다)
  *   RA.page({ ..., quiz: [{ q, o:[…], a, why }] })  — 장면(Step)마다 확인 문제 하나 (없으면 문제 없이 진행)
  *   RA.page({ ..., summary: ['짧은 문장', …], review: [{ q, o, a, why }] }) — 완료 화면의 정리(3~4줄)와 복습 문제(3개)
+ *   step.code: 한 파일 { filename, lang, lines, highlight } 또는 여러 파일 { files|tabs: [{ filename, lang, lines, highlight }] | { 이름: {…} }, active }
+ *              (여러 파일이면 lines 를 두지 않는다. 활성 파일 = code.active · code.activeTab · step.activeTab → 없으면 강조 줄이 있는 첫 파일)
  * 화면: 위(✕·위치·장면별 진행·n/N) → 장면 이름·단계 제목 → 그림 → 설명·변화 → 메모·핵심 → 코드 두세 줄(전체는 접기) → 표·정리 보기
  *       장면 끝마다 확인 문제, 마지막에 완료 화면. 아래 고정: 이전 · 계속
  */
@@ -22,6 +24,35 @@ function lsItems() {
   groups.forEach((idx, g) => { idx.forEach((i) => items.push({ i, g })); if (quiz[g]) items.push({ quiz: g, g }); });
   items.push({ done: true, g: groups.length - 1 });
   return { items, groups, quiz };
+}
+
+// 여러 파일 코드: code.files 또는 code.tabs 가 [{ filename, lang, lines, highlight }] 배열이거나 { 파일이름: { lang, lines, highlight } } 맵이면 파일 목록으로 읽는다.
+// (code.files·code.tabs 가 파일 이름 문자열 배열이면 페이지의 CodeViewer 가 탭을 그리는 꼴이라 목록으로 쓰지 않는다)
+function lsFiles(code) {
+  if (!code) return null;
+  const obj = (a) => Array.isArray(a) && a.length && a.every((f) => f && typeof f === 'object');
+  const src = obj(code.files) ? code.files : obj(code.tabs) ? code.tabs
+    : code.tabs && typeof code.tabs === 'object' && !Array.isArray(code.tabs) ? Object.entries(code.tabs).map(([k, v]) => ({ filename: k, ...v })) : null;
+  const files = src && src.filter((f) => Array.isArray(f.lines));
+  return files && files.length ? files : null;
+}
+
+// 이 단계에서 보일 코드 한 파일 { filename, lang, lines, highlight } 와 파일 수(count), 파일 목록(files: 공용 틀이 탭을 그려야 할 때만)
+//  - code.lines 가 있으면 그대로 (페이지가 활성 파일을 이미 펼쳐 둔 꼴. 탭은 페이지 CodeViewer 가 그린다)
+//  - 없으면 files/tabs 에서 활성 파일을 고른다: code.active · code.activeTab · step.activeTab (번호나 파일 이름) → 없으면 강조 줄이 있는 첫 파일
+function lsCode(code, step) {
+  if (!code) return null;
+  const files = lsFiles(code);
+  const names = files ? files.map((f) => f.filename) : [].concat(code.files || code.tabs || []).filter((n) => typeof n === 'string');
+  // 파일 수는 이 단계의 파일 이름이 목록에 있을 때만 센다 (filename 이 "a.h / b.h" 같은 묶음 이름이거나 설명이면 1)
+  const count = names.includes(code.filename) || !Array.isArray(code.lines) ? Math.max(1, new Set(names).size) : 1;
+  if (Array.isArray(code.lines)) return { code, count, files: null };
+  if (!files) return null;
+  const a = [code.active, code.activeTab, step && step.activeTab].find((v) => v != null);
+  let i = typeof a === 'number' ? a : typeof a === 'string' ? files.findIndex((f) => f.filename === a) : -1;
+  if (!files[i]) i = Math.max(0, files.findIndex((f) => (f.highlight || []).length));
+  const f = files[i];
+  return { code: { filename: f.filename, lang: f.lang || code.lang, lines: f.lines, highlight: f.highlight || code.highlight || [] }, count, files, active: i };
 }
 
 function lsSnippet(code) {
@@ -80,6 +111,7 @@ function LessonApp() {
   const [at, setAt] = React.useState(start);
   const [solved, setSolved] = React.useState({});
   const [codeOpen, setCodeOpen] = React.useState(false);
+  const [fileSel, setFileSel] = React.useState(null);   // 여러 파일 코드: 전체 보기에서 고른 파일 번호 (null = 이 단계의 활성 파일)
   const [refOpen, setRefOpen] = React.useState(false);
   const [pick, setPick] = React.useState(null);
   const [res, setRes] = React.useState(null);   // 확인 문제: null | 'ok' | 'no'
@@ -89,7 +121,7 @@ function LessonApp() {
 
   React.useEffect(() => { document.body.classList.add('pf', 'pf-white'); }, []);
   React.useEffect(() => {
-    window.scrollTo(0, 0); setCodeOpen(false); setPick(null); setRes(solved[at] ? 'ok' : null);
+    window.scrollTo(0, 0); setCodeOpen(false); setFileSel(null); setPick(null); setRes(solved[at] ? 'ok' : null);
     try { history.replaceState(null, '', '#s=' + at); } catch (e) { /* 무시 */ }
     if (L.topic && L.id) LS_STORE.set('trn-last', { url: `${L.topic}/${L.path || ''}`, label: `${L.topicName || L.topic} · ${L.id} ${L.title || ''}` });
     if (it.done && L.topic && L.id) { const r = LS_STORE.get('trn-read-' + L.topic, {}); r[L.id] = true; LS_STORE.set('trn-read-' + L.topic, r); }
@@ -148,7 +180,11 @@ function LessonApp() {
       {res && (<div className={'pf-fb ' + res}><b>{res === 'ok' ? '맞았어요' : '다시 생각해 봐요'}</b>{res === 'ok' ? q.why : '다른 답을 골라 다시 확인해 보세요.'}</div>)}
     </React.Fragment>);
   } else {
-    const s = STEPS[it.i], b = s.beat || {}, snip = lsSnippet(s.code);
+    const s = STEPS[it.i], b = s.beat || {}, cv = lsCode(s.code, s), snip = cv && lsSnippet(cv.code);
+    // 전체 보기: 공용 틀이 파일 목록을 들고 있으면 탭을 그리고 고른 파일 하나를 CodeViewer 에 준다. 아니면 페이지 코드 그대로
+    const shown = cv && cv.files && fileSel != null && cv.files[fileSel]
+      ? { ...cv.files[fileSel], lang: cv.files[fileSel].lang || cv.code.lang, highlight: fileSel === cv.active ? cv.code.highlight : (cv.files[fileSel].highlight || []) }
+      : cv && cv.code;
     const marks = { new: 'new', changed: 'changed', read: 'read', gone: 'gone' };
     const ref = typeof RefPanel === 'function' ? RefPanel({ step: s, stepIdx: it.i }) : null;
     const alertTone = s.alert && (s.alert.tone || 'info');
@@ -162,8 +198,11 @@ function LessonApp() {
       {b.changes && <div className="pf-chips">{b.changes.map((c, k) => <span key={k} className={'pf-chip ' + (marks[c.mark] || '')}>{c.text}</span>)}</div>}
       {snip && (<div className="pf-code">
         <div className="snip">{snip}</div>
-        <button onClick={() => setCodeOpen((o) => !o)} aria-expanded={codeOpen}>{codeOpen ? '▴ 코드 접기' : '▾ 코드 전체 보기'} · {s.code.filename}</button>
-        {codeOpen && <div className="full"><CodeViewer code={s.code} stepIdx={it.i} total={STEPS.length} /></div>}
+        <button onClick={() => setCodeOpen((o) => !o)} aria-expanded={codeOpen}>{codeOpen ? '▴ 코드 접기' : '▾ 코드 전체 보기'} · {cv.code.filename}{cv.count > 1 ? ` 외 파일 ${cv.count - 1}개` : ''}</button>
+        {codeOpen && cv.files && (<div className="pf-ftabs" role="tablist">{cv.files.map((f, k) => {
+          const on = (fileSel == null ? cv.active : fileSel) === k;
+          return <button key={k} role="tab" aria-selected={on} className={on ? 'on' : ''} onClick={() => setFileSel(k)}>{f.filename}</button>; })}</div>)}
+        {codeOpen && <div className="full"><CodeViewer code={shown} stepIdx={it.i} total={STEPS.length} /></div>}
       </div>)}
       {s.alert && s.alert.text && s.alert.text !== s.keyPoint && <div className={'pf-note ' + alertTone}>{s.alert.text}</div>}
       {typeof SummaryTable === 'function' && s.summary && <SummaryTable summary={s.summary} />}
