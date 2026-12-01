@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>분산 락 · Redis (시안)</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Redis IV-1-1. 분산 락 — SET NX + 만료 + Redlock */
+(() => {
+  const { P, el, server, cyl, link, TONES, mixTone } = ISO;
+
+  // 기존 챕터의 코드 (redis/part4/IV-1-1.html 에서 그대로)
+  const CODE = {
+    "naive-lock.py": ["# Step 1. ❌ 단순 SETNX — 위험한 안티패턴","","import redis","r = redis.Redis()","","# ❌ 안 좋은 예","def naive_lock(key: str) -> bool:","    return r.setnx(key, \"1\") == 1","","def naive_unlock(key: str):","    r.delete(key)","","# 문제 시나리오","# 1) P1 이 lock 획득","naive_lock(\"order:42\")        # True","","# 2) P1 이 작업 중 crash 💥","#    - OOM kill","#    - kubernetes pod evict","#    - 서버 재부팅","","# 3) lock 키는 영원히 남음","#    naive_unlock 호출 못함","","# 4) 다른 프로세스 P2 가 lock 획득 시도","naive_lock(\"order:42\")        # False (영원히 False)","","# 5) 시스템 데드락","#    수동으로 redis-cli DEL order:42 해줘야 함","","# 결론: SETNX 만으론 분산 락 안 됨","# 반드시 만료 시간(TTL) 필요"],
+    "safe-lock.py": ["# Step 2. ✅ SET NX EX — 안전한 락","","import redis, uuid, time","r = redis.Redis(decode_responses=True)","","def acquire_lock(resource: str, ttl: int = 30) -> str | None:","    \"\"\"락 획득. 성공 시 token 반환, 실패 시 None.\"\"\"","    token = str(uuid.uuid4())","    # NX: 없을 때만, EX: TTL 초","    ok = r.set(f\"lock:{resource}\", token, nx=True, ex=ttl)","    return token if ok else None","","def release_lock(resource: str, token: str):","    \"\"\"⚠ owner 확인 후 해제 — Step 3 에서 자세히.\"\"\"","    r.delete(f\"lock:{resource}\")","","# 사용","token = acquire_lock(\"order:42\", ttl=30)","if token:","    try:","        # 임계 영역 작업","        process_order(42)","    finally:","        release_lock(\"order:42\", token)","else:","    print(\"다른 프로세스가 처리 중\")","","# TTL 30초 동안","# - holder 살아있으면: 작업 완료 후 DEL","# - holder 죽으면: 30초 후 자동 해제","","# 다음 문제","# release_lock 이 그냥 DEL 한다","# → 누군가의 락을 잘못 해제할 수 있음 (Step 3)"],
+    "lua-release.py": ["# Step 3. owner 확인 후 안전 해제","","import redis, uuid","r = redis.Redis(decode_responses=True)","","# ❌ 위험 — race condition","def unsafe_release(resource: str, token: str):","    if r.get(f\"lock:{resource}\") == token:","        # 여기서 TTL 만료 + 다른 프로세스가 락 잡으면","        # 그 락을 내가 DEL 해버림!","        r.delete(f\"lock:{resource}\")","","# ✅ Lua 스크립트로 원자 실행","RELEASE_SCRIPT = \"\"\"","if redis.call(\"get\", KEYS[1]) == ARGV[1] then","    return redis.call(\"del\", KEYS[1])","else","    return 0","end","\"\"\"","","def release_lock(resource: str, token: str) -> bool:","    result = r.eval(","        RELEASE_SCRIPT,","        1,                          # KEYS 개수","        f\"lock:{resource}\",         # KEYS[1]","        token,                      # ARGV[1]","    )","    return result == 1","","# 전체 패턴","def with_lock(resource: str, ttl: int = 30):","    \"\"\"컨텍스트 매니저로 자동 해제.\"\"\"","    token = str(uuid.uuid4())","    ok = r.set(f\"lock:{resource}\", token, nx=True, ex=ttl)","    if not ok:","        raise Exception(\"Lock not acquired\")","    try:","        yield token","    finally:","        release_lock(resource, token)","","# Python redis-py 의 Lock 클래스 활용","lock = r.lock(\"order:42\", timeout=30, blocking_timeout=5)","with lock:","    process_order(42)","# 위 두 줄에 이미 SET NX EX + Lua release 다 들어있음"],
+    "redlock.py": ["# Step 4. Redlock — 5개 독립 Redis 노드","","# 라이브러리 사용 (단순)","from redlock import Redlock","","dlm = Redlock([","    {\"host\": \"redis1\", \"port\": 6379},","    {\"host\": \"redis2\", \"port\": 6379},","    {\"host\": \"redis3\", \"port\": 6379},","    {\"host\": \"redis4\", \"port\": 6379},","    {\"host\": \"redis5\", \"port\": 6379},","])","","# 락 획득 — 과반(3/5) 성공해야","lock = dlm.lock(\"resource\", ttl=10000)  # 10초 (ms)","if lock:","    try:","        critical_section()","    finally:","        dlm.unlock(lock)","","# 내부 동작","# 1) 5개 노드에 순차/병렬로 SET NX EX 시도","# 2) 과반(3개) 성공 + 총 소요시간 < TTL 면 락 확보","# 3) 실패 시 모든 노드에서 unlock","","# 언제 Redlock?","# 일반 단일 노드 락의 위험:","#   - Primary 다운 직후 replica 승격","#   - replica 가 lag 으로 락 정보 못 받음","#   - 같은 락을 두 프로세스가 잡을 가능성","","# 그러나 단일 노드도 사실 99% 충분","# - 락 보유 시간 짧음 (수초)","# - failover 빈도 매우 낮음","# - Redlock 자체도 논쟁 있음 (Martin Kleppmann 비판)","","# 현실 가이드","# - 일반 비즈니스: 단일 노드 SET NX EX 로 충분","# - 결제/금융 절대 동시 처리 금지: DB 트랜잭션 + Optimistic Lock","# - 분산 환경 + Redis 만 사용: Redlock 고려"],
+    "fencing-token.md": ["# Fencing Token — Redis 락의 한계","","## 문제 — GC pause 시나리오","```","P1: SET lock 1 NX EX 30 → OK","P1: 작업 시작...","P1: 💥 GC pause 50초 (락 만료)","P2: SET lock 1 NX EX 30 → OK (P1 만료 후 잡음)","P2: 작업 시작","P1: GC 끝남 → 작업 계속 (락 만료된 줄 모름)","P1, P2 동시 작업 ← 사고!","```","","## Fencing Token 해법","```","1) 락 잡을 때마다 단조 증가 token 발급","   P1 → token 33","   P2 → token 34","","2) 외부 자원(DB/storage) 측이 token 검증","   \"최근 본 token > 받은 token 이면 거부\"","","3) 결과","   P2 write (token=34) → OK","   P1 write (token=33) → ❌ stale (33 < 34)","```","","## Redis 만으론 한계","- INCR 로 token 생성 가능","- 그러나 storage 측에서 검증 안 하면 의미 없음","- DB 측에 last_token 컬럼 추가 등 협력 필요","","## 실무 결정","| 시나리오 | 추천 |","|:--|:--|","| 일반 비즈니스 (중복 실행 1~2번 OK) | redis-py Lock |","| 결제/잔고 (절대 동시 금지) | DB 트랜잭션 + Row lock |","| 분산 환경 + 가용성 | Redlock + fencing token |","| Saga / 보상 트랜잭션 | 메시지 큐 (Stream) |","","## 결론","> \"Redis 락은 99% 케이스에 충분.\"","> \"절대 동시성 금지면 DB 트랜잭션 + fencing 결합.\""],
+  };
+
+  // 도우미: 바닥에서 z 만큼 띄운 상자 (락 키, TTL 칸), 색 바꾸기
+  const pts = (a) => a.map((p) => p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ');
+  function slab(par, o) {
+    const g = el('g', { class: 'n ' + (o.cls || '') }, par);
+    const { x, y, w, d, h } = o, z = o.z || 0, t = TONES[o.tone || 'mute'];
+    const Q = (a, b, c) => P(a, b, c + z);
+    const left = el('polygon', { class: 'face', fill: t[1], points: pts([Q(x, y + d, 0), Q(x + w, y + d, 0), Q(x + w, y + d, h), Q(x, y + d, h)]) }, g);
+    const right = el('polygon', { class: 'face', fill: t[2], points: pts([Q(x + w, y, 0), Q(x + w, y + d, 0), Q(x + w, y + d, h), Q(x + w, y, h)]) }, g);
+    const top = el('polygon', { class: 'face', fill: t[0], points: pts([Q(x, y, h), Q(x + w, y, h), Q(x + w, y + d, h), Q(x, y + d, h)]) }, g);
+    g._faces = { top, left, right };
+    return g;
+  }
+  const paint = (g, tone) => { const t = Array.isArray(tone) ? tone : TONES[tone]; g._faces.top.setAttribute('fill', t[0]); g._faces.left.setAttribute('fill', t[1]); g._faces.right.setAttribute('fill', t[2]); };
+
+  // 세계 좌표: P1·P2(왼쪽 위) → 줄기 TX → 위로 Redis 줄, 아래로 저장소(오른쪽 아래)
+  const TX = 110, LY = -130, NY = -190;
+  const NX = [235, 335, 430, 525, 620];          // N1 ~ N5 의 x 중심 (Redlock 에서 N2~N5 등장)
+  const FRONT = [-158, -163, -163, -163, -163];
+  const EXIT = { 1: [[-10, -45], [TX, -45]], 2: [[-10, 75], [TX, 75]] };
+  const R = {
+    toN: (p, k) => [...EXIT[p], [TX, LY], [NX[k], LY], [NX[k], FRONT[k]]],
+    fromN: (p, k) => [[NX[k], FRONT[k]], [NX[k], LY], [TX, LY], ...[...EXIT[p]].reverse()],
+    toRep: (p) => [...EXIT[p], [TX, -300], [203, -300]],
+    toDB: (p) => [...EXIT[p], [TX, 15], [494, 15]],
+    fromDB: (p) => [[494, 15], [TX, 15], ...[...EXIT[p]].reverse()],
+  };
+  const AT = { lock: [235, -190, 80], db: [540, 15, 84], n: (k) => [NX[k], NY, k ? 64 : 80] };
+
+  const Z = { own: 0, ttl: -1, acq: 0, nodes: 1, p1x: 0, p1p: 0, n1x: 0, rown: 0, s2: 0, s3: 0, s4: 0, s5: 0 };
+  const BASE = ['p1', 'p2', 'n1', 'db'];
+  const TTLB = [...BASE, 'battery'];
+  const RL = [...TTLB, 'n2', 'n3', 'n4', 'n5', 'rlLink'];
+  // run 안의 수치 변경은 단계 v 위에 차곡차곡 쌓는다 (단계 트윈이 도는 중에 set 해도 다른 값이 멈추지 않게)
+  const wrap = (S) => S.map((s) => (!s.run ? s : { ...s, run: (api) => { const T = { ...s.v }; api.put = (vals, ms) => api.set(Object.assign(T, vals), ms); return s.run(api); } }));
+  const OWNER = ['없음', 'P1', 'P2'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Redis', topicId: 'redis', part: 'Part IV 분산 패턴', id: 'IV-1-1', kick: 'Part IV · 분산 패턴 · 챕터 1 / 4',
+      title: '분산 락', sub: '여러 프로세스가 같은 주문을 동시에 처리하지 못하게 하려면 락을 어떻게 걸어야 할까.',
+      chips: ['실무'], back: '../index.html', old: '../part4/IV-1-1.html', next: './IV-1-2.html',
+    },
+    hud: [
+      { k: 'ttl', label: '락 TTL', fmt: (v, c) => (c.own < 0.5 ? '—' : v < 0 ? '만료 없음' : Math.round(v) + '<small>s</small>'), tone: (v, c) => (c.own >= 0.5 && v < 0 ? 'bad' : '') },
+      { k: 'own', label: '락 주인', fmt: (v) => OWNER[Math.round(v)] || '없음' },
+      { k: 'acq', label: '락을 준 노드', fmt: (v, c) => Math.round(v) + `<small>/ ${Math.round(c.nodes)}</small>`, tone: (v, c) => (c.nodes > 1 ? (Math.round(v) >= 3 ? 'good' : 'bad') : '') },
+    ],
+    init: { ...Z },
+    viewBox: [-215, -190, 1040, 510],
+    boardPos: 'bl',
+    legend: [['#c2d5f7', 'P1 요청·락'], ['#fde0a8', 'P2 요청·락'], ['#a3e1d5', 'Redis'], ['#c5e9b7', '성공 응답'], ['#f8bdbd', '거절·실패']],
+    code: CODE,
+    learn: [['SETNX만 쓴 락이 데드락이 되는 이유', 1], ['SET NX EX와 Lua로 안전하게 잡고 푸는 법', 4], ['Redlock의 과반 규칙과 한계', 7], ['fencing token이 막는 동시 작업', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 연결선
+      link(L.link, [...EXIT[1]]); link(L.link, [...EXIT[2]]);
+      link(L.link, [[TX, 75], [TX, LY], [NX[0], LY], [NX[0], FRONT[0]]]);
+      link(L.link, [[TX, 15], [494, 15]]);
+      const rlLink = node('rlLink', el('g', {}, L.link));
+      link(rlLink, [[NX[0], LY], [NX[4], LY]]);
+      for (let k = 1; k < 5; k++) link(rlLink, [[NX[k], LY], [NX[k], FRONT[k]]]);
+      const repLink = node('repLink', el('g', {}, L.link));
+      link(repLink, [[TX, LY], [TX, -300], [203, -300]]);
+      link(repLink, [[235, -268], [235, -222]], 'dash');
+      [...L.link.children].forEach((g) => g.classList.add('n'));
+
+      spot('p', [-40, 15], 110); spot('n1', [NX[0], NY], 60); spot('db', [540, 15], 70);
+      spot('rep', [235, -300], 58); spot('rl', [430, NY], 140);
+
+      // 노드 (뒤에서 앞 순서로)
+      const rep = node('rep', el('g', { class: 'n' }, L.node));
+      server(rep, { x: 203, y: -332, w: 64, d: 64, h: 56, tone: 'cache' });
+      const repLock = slab(rep, { x: 213, y: -322, w: 44, d: 44, h: 24, z: 56, tone: 'user' });
+      const p1 = node('p1', server(L.node, { x: -70, y: -75, w: 60, d: 60, h: 64, tone: 'app' }));
+      node('p2', server(L.node, { x: -70, y: 45, w: 60, d: 60, h: 64, tone: 'user' }));
+      const g1 = node('n1', el('g', { class: 'n' }, L.node));
+      const n1 = server(g1, { x: 203, y: -222, w: 64, d: 64, h: 56, tone: 'cache' });
+      const lock = slab(g1, { x: 213, y: -212, w: 44, d: 44, h: 24, z: 56, tone: 'app' });
+
+      // TTL 칸: 한 칸 = 3초, 10칸 = 30초
+      const bat = node('battery', el('g', { class: 'n' }, L.node));
+      slab(bat, { x: 279, y: -219, w: 24, d: 24, h: 4, tone: 'mute' });
+      const cells = [];
+      for (let k = 0; k < 10; k++) cells.push(slab(bat, { x: 282, y: -216, w: 18, d: 18, h: 5, z: 4 + k * 7, tone: 'mute' }));
+
+      // Redlock 노드 N2~N5, 각자 락 키를 하나씩 올린다
+      const mini = [];
+      for (let k = 1; k < 5; k++) {
+        const g = node('n' + (k + 1), el('g', { class: 'n' }, L.node));
+        server(g, { x: NX[k] - 27, y: NY - 27, w: 54, d: 54, h: 46, tone: 'cache' });
+        mini.push(slab(g, { x: NX[k] - 18, y: NY - 18, w: 36, d: 36, h: 18, z: 46, tone: 'app' }));
+      }
+      node('db', cyl(L.node, { x: 540, y: 15, r: 46, h: 84, tone: 'db', bands: [0.34, 0.67] }));
+
+      // 꼬리표
+      tag('P1', { at: [-40, -75, 64], text: 'P1', dx: -40, dy: -24 });
+      tag('P2', { at: [-40, 105, 50], text: 'P2', dx: -50, dy: 12 });
+      tag('redis', { at: [203, -190, 30], text: 'Redis', dx: -64, dy: -26, tone: 'brand' });
+      tag('key', { at: [235, -190, 80], text: 'lock:order:42', dx: -70, dy: -44, tone: 'mono' });
+      tag('db', { at: [586, 15, 50], text: '저장소 · order:42', dx: 76, dy: 30 });
+      tag('r1', { at: [235, -190, 80], text: 'SETNX → 1', dx: 84, dy: -50, tone: 'mono' });
+      tag('r0', { at: [NX[0], FRONT[0], 10], text: 'P2 → 0', dx: -10, dy: 64, tone: 'bad mono' });
+      tag('crash', { at: [-40, -45, 64], text: 'crash', dx: 60, dy: -50, hand: true, tone: 'bad' });
+      tag('noTTL', { at: [235, -190, 80], text: '만료 없음', dx: 84, dy: -50, tone: 'bad' });
+      tag('forever', { at: [NX[0], FRONT[0], 10], text: '영원히 0', dx: -10, dy: 64, tone: 'bad' });
+      tag('cmd', { at: [235, -190, 80], text: 'NX EX 30 · token', dx: 100, dy: -50, tone: 'brand mono' });
+      tag('ttl', { at: [289, -207, 74], text: '1칸 = 3초', dx: 70, dy: -22, tone: 'mute' });
+      tag('p2ok', { at: [NX[0], FRONT[0], 10], text: 'P2 → OK', dx: -10, dy: 64, tone: 'brand mono' });
+      tag('slow', { at: [-40, -45, 64], text: '작업이 30초 넘김', dx: 70, dy: -50, tone: 'bad' });
+      tag('delWrong', { at: [235, -190, 80], text: 'P2의 락이 지워짐', dx: 110, dy: -40, hand: true, tone: 'bad' });
+      tag('lua', { at: [235, -190, 80], text: 'get == token ?', dx: 100, dy: -50, tone: 'brand mono' });
+      tag('lua0', { at: [NX[0], FRONT[0], 10], text: '다름 → 0, 안 지움', dx: -10, dy: 64, tone: 'mono' });
+      tag('ext', { at: [289, -207, 74], text: 'extend(30) → +30s', dx: 100, dy: -24, tone: 'brand mono' });
+      tag('down', { at: [235, -190, 56], text: 'primary 다운', dx: 76, dy: 50, tone: 'bad' });
+      tag('promo', { at: [235, -300, 56], text: 'lag replica 승격 · 락 없음', dx: 150, dy: 6, tone: 'mute' });
+      tag('both', { at: [235, -300, 80], text: '둘 다 락을 쥠', dx: 150, dy: -40, hand: true, tone: 'bad' });
+      tag('q3', { at: [430, NY, 46], text: '3 / 5 → 획득', dx: 40, dy: -100, hand: true, tone: 'brand' });
+      tag('tout', { at: [620, NY, 46], text: 'timeout', dx: 56, dy: -30, tone: 'mute mono' });
+      tag('fail', { at: [525, NY, 46], text: '실패', dx: 40, dy: -44, tone: 'bad' });
+      tag('q2', { at: [430, NY, 46], text: '2 / 5 → 미달', dx: 40, dy: -100, hand: true, tone: 'bad' });
+      tag('unl', { at: [NX[0], FRONT[0], 10], text: '전부 unlock', dx: -10, dy: 64, tone: 'mono' });
+      tag('tok33', { at: [235, -190, 80], text: 'token 33', dx: 84, dy: -50, tone: 'mono' });
+      tag('tok34', { at: [235, -190, 80], text: 'token 34', dx: 84, dy: -50, tone: 'brand mono' });
+      tag('gc', { at: [-40, -45, 64], text: 'GC pause 50s', dx: 70, dy: -50, hand: true, tone: 'bad' });
+      tag('both2', { at: [540, 15, 84], text: '둘이 동시에 씀', dx: 90, dy: -40, hand: true, tone: 'bad' });
+      tag('w34', { at: [540, 15, 84], text: 'write 34 → OK', dx: 100, dy: -46, tone: 'brand mono' });
+      tag('w33', { at: [540, 15, 84], text: '33 < 34 → stale', dx: 104, dy: -6, tone: 'bad mono' });
+      tag('incr', { at: [235, -190, 80], text: 'INCR fence:order', dx: 100, dy: -50, tone: 'mono' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        p2knock: { path: R.toN(2, 0), rate: 0.7, speed: 320, tone: 'user', back: true, backTone: 'bad' },
+        p1write: { path: R.toDB(1), rate: 0.8, speed: 300, tone: 'app', back: true, backTone: 'ok' },
+        p2write: { path: R.toDB(2), rate: 0.8, speed: 300, tone: 'user', back: true, backTone: 'ok' },
+      });
+
+      return {
+        draw(v) {
+          const p1t = v.p1p > 0.01 ? mixTone('app', 'mute', v.p1p) : mixTone('app', 'bad', v.p1x);
+          paint(p1, p1t); p1._led.classList.toggle('hot', v.p1x > 0.5);
+          paint(n1, mixTone('cache', 'bad', v.n1x)); n1._led.classList.toggle('hot', v.n1x > 0.5);
+          lock.classList.toggle('off', v.own < 0.5);
+          if (v.own >= 0.5) paint(lock, v.own > 1.5 ? 'user' : 'app');
+          repLock.classList.toggle('off', v.rown < 0.5);
+          ['s2', 's3', 's4', 's5'].forEach((s, i) => {
+            const st = Math.round(v[s]);
+            mini[i].classList.toggle('off', st < 1);
+            if (st) paint(mini[i], ['', 'app', 'bad', 'mute'][st]);
+          });
+          const lit = v.own >= 0.5 && v.ttl > 0 ? Math.min(10, Math.ceil(v.ttl / 3 - 0.001)) : 0;
+          cells.forEach((c, k) => { const on = k < lit; if (c._on !== on) { paint(c, on ? 'cache' : 'mute'); c._on = on; } });
+        },
+      };
+    },
+
+    steps: wrap([
+      { g: '문제', nm: 'SETNX 락', title: 'SETNX로 먼저 쓴 쪽이 락을 갖는다',
+        body: ['P1과 P2가 같은 주문 order:42를 처리하려 합니다. 동시에 처리하면 안 되니 Redis에 락 키를 하나 둡니다.', '<b>SETNX</b>는 키가 없을 때만 씁니다. 먼저 보낸 P1은 1을 받아 락을 잡고, 늦은 P2는 0을 받습니다. 푸는 방법은 naive_unlock의 DEL 하나뿐입니다.'],
+        code: ['naive-lock.py', 6, 15, [7, 8, 10, 11]],
+        v: { ...Z }, show: BASE, tags: ['P1', 'P2', 'redis', 'key', 'db'], spot: 'n1', flows: [],
+        board: { h: '락 잡기', l: 'P1  SETNX lock 1 → <span class="ok">1 획득</span>\nP2  SETNX lock 1 → <span class="bad">0 실패</span>\n해제  DEL lock' },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: R.toN(1, 0), tone: 'app', speed: 380 }); if (!api.alive()) return;
+          api.put({ own: 1, acq: 1 }, 300); api.show('r1');
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.toN(2, 0), tone: 'user', speed: 380 }); if (!api.alive()) return;
+          api.burst([NX[0], FRONT[0], 10]); api.show('r0');
+          await api.shoot({ path: R.fromN(2, 0), tone: 'bad', speed: 380 });
+        } },
+      { g: '문제', nm: '데드락', title: '락을 쥔 채 P1이 죽는다',
+        body: ['P1이 작업 중에 죽습니다. OOM kill일 수도, pod evict나 서버 재부팅일 수도 있습니다. 죽은 프로세스는 naive_unlock을 부르지 못합니다.', '락 키에는 만료가 없어서 그대로 남습니다. P2는 계속 0을 받고, 누군가 <b>redis-cli로 DEL</b>을 칠 때까지 아무도 이 주문을 처리하지 못합니다.'],
+        call: ['핵심', '락에는 반드시 만료가 있어야 합니다. 그래야 주인이 사라져도 회수됩니다.'],
+        code: ['naive-lock.py', 17, 32, [17, 18, 19, 20, 22, 23, 26, 29, 32]],
+        v: { ...Z, own: 1, acq: 1, p1x: 1 }, show: BASE, tags: ['P2', 'key', 'crash', 'noTTL', 'forever'], spot: 'n1', flows: ['p2knock'],
+        board: { h: '데드락', l: '1) P1 획득\n2) P1 crash → unlock 못 함\n3) P2 SETNX → <span class="bad">0, 영원히</span>\n4) 수동 DEL 전까지 멈춤' } },
+      { g: '해법', nm: 'SET NX EX', title: 'SET NX EX 30, 한 명령에 만료까지',
+        body: ['락을 잡을 때 만료를 같이 겁니다. <b>SET lock:order:42 token NX EX 30</b>은 키가 없을 때만 쓰고, 30초 뒤 Redis가 지웁니다. 값에는 uuid token을 넣어 주인을 표시합니다. SETNX와 EXPIRE를 두 줄로 나누면 그 틈에 죽을 때 다시 데드락이 납니다.', '정상이면 finally에서 바로 반납합니다. P1이 죽으면 30초 뒤 키가 사라지고 P2가 이어받습니다.'],
+        code: ['safe-lock.py', 6, 30, [8, 10, 23, 24, 28, 29, 30]],
+        v: { ...Z, own: 1, acq: 1, ttl: 30 }, show: TTLB, tags: ['P1', 'P2', 'cmd', 'ttl'], spot: 'n1', flows: [],
+        board: { h: 'TTL 30초의 두 갈래', l: '살아 있으면  finally → DEL\n죽으면      30초 뒤 <span class="ok">자동 해제</span>\n→ P2  SET NX EX 30 → OK' },
+        run: async (api) => {
+          await api.wait(700); if (!api.alive()) return;
+          api.put({ p1x: 1 }, 500); api.show('crash');
+          await api.wait(600); if (!api.alive()) return;
+          api.put({ ttl: 0 }, 3600);
+          await api.wait(3700); if (!api.alive()) return;
+          api.put({ own: 0, acq: 0 }, 200); api.burst(AT.lock);
+          await api.wait(400); if (!api.alive()) return;
+          await api.shoot({ path: R.toN(2, 0), tone: 'user', speed: 400 }); if (!api.alive()) return;
+          api.put({ own: 2, acq: 1, ttl: 30 }, 500); api.show('p2ok');
+        } },
+      { g: '주의', nm: '남의 락 삭제', title: '늦게 온 DEL이 P2의 락을 지운다',
+        body: ['P1이 살아 있어도 작업이 30초보다 길어지면 문제가 생깁니다. TTL이 먼저 끝나 락이 풀리고, P2가 새 주인이 됩니다.', '뒤늦게 작업을 마친 P1은 release_lock에서 그냥 DEL합니다. 그런데 지워지는 건 <b>P2의 락</b>입니다. TTL은 데드락을 없앴지만 남의 락을 지우는 새 문제를 만들었습니다.'],
+        code: ['safe-lock.py', 13, 34, [15, 32, 33, 34]],
+        v: { ...Z, own: 1, acq: 1, ttl: 30 }, show: TTLB, tags: ['P1', 'P2', 'key', 'slow'], spot: null, flows: ['p1write'],
+        board: { h: '시간 순서', l: 'P1  SET NX EX 30 → OK\n…   30초 경과 → 자동 해제\nP2  SET NX EX 30 → OK\nP1  DEL → <span class="bad">P2의 락 삭제</span>' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          api.put({ ttl: 0 }, 3000);
+          await api.wait(3100); if (!api.alive()) return;
+          api.put({ own: 0, acq: 0 }, 200);
+          await api.wait(300); if (!api.alive()) return;
+          await api.shoot({ path: R.toN(2, 0), tone: 'user', speed: 420 }); if (!api.alive()) return;
+          api.put({ own: 2, acq: 1, ttl: 30 }, 400);
+          await api.wait(700); if (!api.alive()) return;
+          await api.shoot({ path: R.toN(1, 0), tone: 'app', speed: 420 }); if (!api.alive()) return;
+          api.burst(AT.lock); api.put({ own: 0, acq: 0 }, 200); api.show('delWrong');
+        } },
+      { g: '해법', nm: 'Lua 해제', title: '확인과 삭제를 Lua 하나로',
+        body: ['GET으로 token을 확인하고 DEL하는 방법도 안전하지 않습니다. 두 번의 왕복 사이에 TTL이 끝나고 P2가 락을 잡을 수 있습니다.', '그래서 get, 비교, del을 <b>Lua 스크립트</b> 하나로 보냅니다. Redis는 스크립트를 통째로 실행하므로 중간에 끼어들 틈이 없습니다. token이 다르면 0을 돌려주고 아무것도 지우지 않습니다.'],
+        call: ['핵심', '확인과 실행이 떨어져 있으면 그 사이는 언제나 남의 시간입니다.'],
+        code: ['lua-release.py', 6, 29, [8, 11, 15, 16, 17, 18, 25, 26, 27]],
+        v: { ...Z, own: 2, acq: 1, ttl: 30 }, show: TTLB, tags: ['P1', 'P2', 'key', 'lua'], spot: 'n1', flows: ['p2write'],
+        board: { h: 'RELEASE_SCRIPT', l: 'if get(KEYS[1]) == ARGV[1]\n  then return del(KEYS[1])\nelse return <span class="hi">0</span>\n→ P2의 락은 <span class="ok">그대로</span>' },
+        run: async (api) => {
+          await api.wait(900); if (!api.alive()) return;
+          await api.shoot({ path: R.toN(1, 0), tone: 'app', speed: 380 }); if (!api.alive()) return;
+          api.burst(AT.lock); api.show('lua0');
+          await api.shoot({ path: R.fromN(1, 0), tone: 'mute', speed: 380 });
+        } },
+      { g: '해법', nm: 'Lock 클래스', title: 'redis-py Lock 두 줄과 extend',
+        body: ['지금까지 만든 것은 이미 라이브러리에 있습니다. <b>r.lock("order:42", timeout=30, blocking_timeout=5)</b>를 with로 감싸면 SET NX EX와 Lua 해제가 함께 들어옵니다. token 발급부터 실패 시 예외까지 한 곳에 모읍니다.', '작업이 TTL보다 길어질 것 같으면 lock.extend(30)으로 남은 TTL에 30초를 더합니다. 이것도 token을 확인하는 Lua라서 내 락일 때만 늘어납니다.'],
+        code: ['lua-release.py', 31, 47, [32, 35, 41, 44, 45, 46, 47]],
+        v: { ...Z, own: 1, acq: 1, ttl: 30 }, show: TTLB, tags: ['P1', 'key', 'ttl'], spot: null, flows: ['p1write'],
+        board: { h: '실무에서는', l: 'lock = r.lock("order:42",\n  timeout=30, blocking_timeout=5)\nwith lock:\n    process_order(42)\nlock.extend(30) → <span class="ok">+30초</span>' },
+        run: async (api) => {
+          await api.wait(400); if (!api.alive()) return;
+          api.put({ ttl: 9 }, 2600);
+          await api.wait(2700); if (!api.alive()) return;
+          await api.shoot({ path: R.toN(1, 0), tone: 'app', speed: 400 }); if (!api.alive()) return;
+          api.hide('ttl'); api.show('ext'); api.put({ ttl: 39 }, 700);
+        } },
+      { g: '주의', nm: 'failover', title: 'primary가 죽으면 락도 사라진다',
+        body: ['Redis 한 대에도 구멍이 있습니다. P1이 락을 잡은 직후 primary가 죽고, 복제가 늦은 replica가 승격되면 그 replica에는 락이 없습니다.', 'P2는 새 primary에서 같은 락을 또 잡습니다. <b>두 프로세스가 같은 락</b>을 쥐게 됩니다.'],
+        code: ['redlock.py', 27, 31, [29, 30, 31]],
+        v: { ...Z, own: 1, acq: 1, ttl: 30 }, show: [...TTLB, 'rep', 'repLink'], tags: ['P1', 'P2', 'key'], spot: 'rep', flows: [],
+        board: { h: 'failover', l: 'P1  SET NX EX → primary OK\nprimary 다운 → replica 승격\n(복제 lag: 락 정보 없음)\nP2  SET NX EX → <span class="bad">OK</span>' },
+        run: async (api) => {
+          await api.wait(700); if (!api.alive()) return;
+          api.put({ n1x: 1 }, 500); api.burst([NX[0], NY, 56]); api.show('down');
+          await api.wait(900); if (!api.alive()) return;
+          api.show('promo');
+          await api.wait(700); if (!api.alive()) return;
+          await api.shoot({ path: R.toRep(2), tone: 'user', speed: 400 }); if (!api.alive()) return;
+          api.put({ rown: 1 }, 300); api.show('both');
+        } },
+      { g: '해법', nm: 'Redlock', title: 'Redlock, 독립 노드 5대 중 3대',
+        body: ['Redlock은 서로 복제하지 않는 Redis 5대에 같은 락을 겁니다. 5대에 SET NX EX를 보내고, <b>과반인 3대</b>에서 성공하고 걸린 시간이 TTL보다 짧을 때만 락을 얻었다고 봅니다.', '여기서는 N4가 실패하고 N5는 응답이 없었지만 3대를 얻었으니 진행합니다. 끝나면 unlock도 5대 모두에 보냅니다.'],
+        code: ['redlock.py', 6, 25, [6, 14, 15, 20, 23, 24, 25]],
+        v: { ...Z, ttl: 10, nodes: 5 }, show: RL, tags: ['P1', 'redis'], spot: 'rl', flows: [],
+        board: { h: 'Redlock 판정', l: 'N1 N2 N3  <span class="ok">획득</span>\nN4        <span class="bad">실패</span>\nN5        timeout\n3 / 5 과반 + 소요 < TTL → <span class="ok">락</span>' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          let n = 0;
+          const hit = (k) => api.shoot({ path: R.toN(1, k), tone: 'app', speed: 420 }).then(() => {
+            if (!api.alive()) return;
+            if (k === 0) api.put({ own: 1, acq: ++n }, 250);
+            else if (k < 3) api.put({ ['s' + (k + 1)]: 1, acq: ++n }, 250);
+            else if (k === 3) { api.put({ s4: 2 }, 250); api.burst([NX[3], NY, 46]); api.show('fail'); }
+          });
+          const slow = api.shoot({ path: R.toN(1, 4).slice(0, -1), tone: 'app', speed: 130 }).then(() => { if (api.alive()) { api.put({ s5: 3 }, 250); api.show('tout'); } });
+          await Promise.all([0, 1, 2, 3].map(hit).concat(slow)); if (!api.alive()) return;
+          api.show('q3');
+        } },
+      { g: '주의', nm: '과반 미달', title: '과반이 안 되면 전부 푼다',
+        body: ['2대만 얻었다면 락을 주지 않고, 잡았던 노드까지 모두 unlock합니다. 애매할 때는 진행하지 않는 쪽을 고릅니다.', '그래도 대개는 단일 노드로 충분합니다. 락을 쥐는 시간이 수초로 짧고 failover는 드뭅니다. Redlock 자체에도 Martin Kleppmann의 비판 같은 <b>논쟁</b>이 있습니다.'],
+        call: ['핵심', '결제처럼 절대 동시에 돌면 안 되는 일은 Redis가 아니라 DB 트랜잭션으로 보냅니다.'],
+        code: ['redlock.py', 33, 41, [33, 34, 35, 36, 40]],
+        v: { ...Z, ttl: 10, nodes: 5, own: 1, s2: 1, s3: 2, s4: 2, s5: 3, acq: 2 }, show: RL, tags: ['P1', 'redis'], spot: 'rl', flows: [],
+        board: { h: '현실 가이드', l: '일반 비즈니스   단일 SET NX EX\n결제 · 금융     DB 트랜잭션\n분산 + Redis만  Redlock 고려' },
+        run: async (api) => {
+          await api.wait(1100); if (!api.alive()) return;
+          api.show('q2');
+          await api.wait(1000); if (!api.alive()) return;
+          await Promise.all([0, 1, 2, 3, 4].map((k) => api.shoot({ path: R.toN(1, k), tone: 'mute', speed: 420 }))); if (!api.alive()) return;
+          api.put({ own: 0, s2: 0, s3: 0, s4: 0, s5: 0, acq: 0 }, 300); api.show('unl');
+        } },
+      { g: '문제', nm: 'GC pause', title: 'P1이 멈춘 사이 락이 넘어간다',
+        body: ['P1이 token <b>33</b>으로 락을 잡고 일하다가 GC pause로 50초 멈춥니다. 그사이 TTL 30초가 끝나고, P2가 token 34로 락을 잡아 저장소에 씁니다.', '깨어난 P1은 자기가 멈췄던 줄 모르고 계속 씁니다. 두 프로세스가 동시에 같은 주문을 고칩니다. TTL 락은 만료됐다는 사실을 주인에게 알려 주지 못합니다.'],
+        code: ['fencing-token.md', 3, 12, [5, 7, 8, 10, 11]],
+        v: { ...Z, own: 1, acq: 1, ttl: 30 }, show: TTLB, tags: ['P1', 'P2', 'tok33', 'db'], spot: null, flows: [],
+        board: { h: 'GC pause', l: 'P1  SET NX EX 30 → OK (33)\nP1  <span class="bad">GC pause 50초</span>\nP2  SET NX EX 30 → OK (34)\nP1  깨어나 작업 계속\n→ <span class="bad">P1 · P2 동시 작업</span>' },
+        run: async (api) => {
+          await api.wait(600); if (!api.alive()) return;
+          api.put({ p1p: 1 }, 400); api.show('gc');
+          api.put({ ttl: 0 }, 2800);
+          await api.wait(2900); if (!api.alive()) return;
+          api.put({ own: 0, acq: 0 }, 200); api.hide('tok33');
+          await api.wait(300); if (!api.alive()) return;
+          await api.shoot({ path: R.toN(2, 0), tone: 'user', speed: 440 }); if (!api.alive()) return;
+          api.put({ own: 2, acq: 1, ttl: 30 }, 300); api.show('tok34');
+          await api.shoot({ path: R.toDB(2), tone: 'user', speed: 440 }); if (!api.alive()) return;
+          api.put({ p1p: 0 }, 300); api.hide('gc');
+          await api.shoot({ path: R.toDB(1), tone: 'app', speed: 440 }); if (!api.alive()) return;
+          api.burst(AT.db); api.show('both2');
+        } },
+      { g: '해법', nm: 'fencing token', title: '저장소가 낡은 token을 거부한다',
+        body: ['락을 잡을 때마다 하나씩 커지는 번호를 줍니다. P1은 33, P2는 34입니다. Redis에서는 <b>INCR</b>로 이 번호를 만들 수 있습니다.', '검증은 저장소가 합니다. 최근에 본 token보다 작은 쓰기는 거부합니다. P2의 34는 통과하고, 늦게 온 P1의 33은 stale로 막힙니다. DB에 last_token 컬럼을 두는 식의 협력이 없으면 의미가 없습니다.'],
+        call: ['핵심', '락이 아니라 쓰기 시점에서 막습니다. 그래서 pause가 길어져도 안전합니다.'],
+        code: ['fencing-token.md', 14, 31, [16, 17, 18, 20, 21, 24, 25, 29, 30, 31]],
+        v: { ...Z, own: 2, acq: 1, ttl: 30 }, show: TTLB, tags: ['P1', 'P2', 'incr', 'db'], spot: 'db', flows: [],
+        board: { h: '저장소의 규칙', l: '최근 token > 받은 token → 거부\nP2  write (34) → <span class="ok">OK</span>\nP1  write (33) → <span class="bad">stale</span>' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.toDB(2), tone: 'user', speed: 400 }); if (!api.alive()) return;
+          api.show('w34');
+          await api.shoot({ path: R.fromDB(2), tone: 'ok', speed: 400 }); if (!api.alive()) return;
+          await api.shoot({ path: R.toDB(1), tone: 'app', speed: 400 }); if (!api.alive()) return;
+          api.burst(AT.db); api.show('w33');
+          await api.shoot({ path: R.fromDB(1), tone: 'bad', speed: 400 });
+        } },
+      { g: '정리', nm: '결정표', title: '두 번 실행되면 무슨 일이 나는가',
+        body: ['도구는 이 질문으로 고릅니다. 중복 실행이 한두 번 괜찮은 일반 비즈니스라면 redis-py Lock으로 충분합니다.', '결제나 잔고처럼 절대 동시에 돌면 안 되면 <b>DB 트랜잭션과 row lock</b>으로 갑니다. 분산 환경에서 가용성까지 원하면 Redlock에 fencing token을 더하고, Saga 같은 보상 트랜잭션은 Stream 같은 메시지 큐로 엮습니다.'],
+        call: ['정리', 'Redis 락은 99% 경우에 충분합니다. 절대 동시성 금지에만 DB 트랜잭션과 fencing을 결합합니다.'],
+        code: ['fencing-token.md', 33, 43, [36, 37, 38, 39, 42, 43]],
+        v: { ...Z, own: 1, acq: 1, ttl: 30 }, show: TTLB, tags: ['P1', 'P2', 'key', 'db'], spot: null, flows: ['p1write', 'p2knock'],
+        board: { h: '실무 결정', l: '중복 1~2번 OK  redis-py Lock\n결제 · 잔고     DB 트랜잭션\n분산 + 가용성   Redlock + fencing\nSaga · 보상     Stream' } },
+    ]),
+  });
+})();
+</script>
+</body>
+</html>

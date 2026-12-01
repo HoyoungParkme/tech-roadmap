@@ -1,7 +1,7 @@
 # 사용: PYTHONUTF8=1 python scripts/to_topic.py [<topic> ...]   (인자가 없으면 SECTIONS 를 가진 모든 주제)
 # 주제 페이지(<topic>/index.html)를 A형 학습 경로 페이지로 다시 만든다.
 #  - 예전 페이지에서 TOPIC_ID · TOPIC_NAME · SECTIONS 를 읽고, 설명·분류는 루트 index.html 의 CATS 에서 가져온다.
-#  - 장마다 anim: 그 장 파일이 레슨 화면(anim/lesson.jsx)이면 true
+#  - 장마다 anim: 그 장 파일이 레슨 화면(anim/lesson.jsx 또는 아이소 레슨 anim/iso/lesson.js)이면 true
 #  - 화면은 ../anim/topic.js, 색·부품은 ../anim/platform.css
 # 다시 돌려도 된다: 이미 바뀐 페이지는 그 안의 TOPIC 설정을 다시 읽어 새로 쓴다.
 import json, pathlib, re, sys
@@ -70,7 +70,8 @@ for t in targets:
     for s in old["sections"]:
         for it in s["items"]:
             f = ROOT / t / it["file"]
-            it["anim"] = f.exists() and "anim/lesson.jsx" in f.read_text(encoding="utf-8")
+            src = f.read_text(encoding="utf-8") if f.exists() else ""
+            it["anim"] = "anim/lesson.jsx" in src or "anim/iso/lesson.js" in src  # A형 레슨 또는 아이소 레슨
     topic = {"id": old["id"], "name": old["name"], "desc": meta["desc"], "cat": meta["cat"], "catName": meta["catName"], "sections": old["sections"]}
     p.write_text(PAGE.replace("{name}", old["name"]).replace("{topic}", json.dumps(topic, ensure_ascii=False)), encoding="utf-8", newline="\n")
     print("ok", t, sum(len(s["items"]) for s in old["sections"]), "장 · 애니", sum(it["anim"] for s in old["sections"] for it in s["items"]))
