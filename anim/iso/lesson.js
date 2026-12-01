@@ -1,0 +1,261 @@
+/* 아이소 레슨 틀
+   챕터 페이지는 ISO.Lesson({...}) 하나만 부른다. 틀이 머리·계기판·무대·설명 패널·단계 줄·배울 내용을 그리고
+   단계 이동, 수치 트윈, 패킷 흐름, 꼬리표 등장, 키보드(←/→/Space/R)를 맡는다.
+
+   ISO.Lesson({
+     meta:  { topic, topicId, part, id, title, sub, kick, chips: ['입문', ...], back, old, next },
+            // topicId 를 주면 마지막 단계에 닿을 때 주제 페이지 진도(localStorage trn-read-<topicId>)에 완료로 기록
+     hud:   [{ k: 'rps', label: '초당 요청', fmt: 'int' | 'ms' | 'pct' | (v) => html, tone: (v, cur) => '' | 'bad' | 'good' }],
+     init:  { rps: 1, ... },              // 트윈할 수치의 첫 값 (hud 의 k 와 장면용 수치)
+     viewBox: [x, y, w, h],              // 세계 → 화면 틀 (고정)
+     boardPos: 'bl' | 'tl' | 'tr' | 'br',// 설명 카드 자리: 장면이 비어 있는 구석
+     legend: [['#fde0a8', '요청'], ...],
+     code:  { 'file.py': ['줄', ...] },   // 기존 챕터 코드 그대로
+     learn: [['배울 내용', 이 단계 번호(0부터)부터 체크], ...],
+     build(ctx) { ... return { draw(v) {} } },  // 장면을 세운다. ctx 는 아래
+     steps: [{ g, nm, title, body: ['<p> 내용'], call: ['핵심'|'주의'|'정리', '글'], code: [file, from, to, [강조 줄]],
+               v: {수치}, show: [노드 id], tags: [꼬리표 id], spot: 고리 id | null, flows: [흐름 id],
+               board: { h, l } | { h, cmp: [[이름, 전, 후, 단위]] } | null, run: async (api) => {} }],
+   })
+
+   ctx = { svg, L: { link, spot, pk, node, fx, tag }, N, T, S, FLOW, ISO, P, el, tag(id, o), spot(id, at, r), node(id, g) }
+     - N[id]: 단계의 show 로 켜고 끄는 노드(g). 꺼지면 위에서 내려오며 나타난다. g 에 class 'n' 이 있어야 움직임이 붙는다.
+     - T[id]: 꼬리표. 단계의 tags 에 있으면 차례로 나타난다.
+     - S[id]: 바닥 강조 고리. 단계의 spot 하나만 켜진다.
+     - FLOW[id]: { path, rate, speed, tone, back, backTone, size } 패킷 흐름
+   api (run 안에서) = { alive(), wait(ms), shoot({path, tone, speed}), show(tagId), hide(tagId), burst([x,y,z]), set(vals, ms), node(id, on) }
+     - set 은 넘긴 수치만 바꾸고 나머지는 원래 가던 목표를 이어 간다.
+*/
+(function () {
+  const { P, el, Flows, Tween, grid } = ISO;
+  const FMT = {
+    int: (v) => Math.round(v).toLocaleString('en-US'),
+    ms: (v) => Math.round(v).toLocaleString('en-US') + '<small>ms</small>',
+    pct: (v) => Math.round(v) + '<small>%</small>',
+  };
+  const ICON = {
+    replay: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>',
+    pause: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M9 5v14M15 5v14"/></svg>',
+    play: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5l12 7-12 7z"/></svg>',
+    check: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg>',
+  };
+  const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+
+  ISO.Lesson = function (C) {
+    const M = C.meta;
+    document.title = `${M.title} — ${M.topic} · 개발자 학습 노트`;
+    document.body.classList.add('pf');
+    document.body.innerHTML = `
+<header class="iso-top"><div class="in">
+  <a class="x" href="${M.back || '#'}" aria-label="주제로 돌아가기">✕</a>
+  <div class="crumb"><span>${M.topic} · ${M.part} · </span><b>${M.id}</b></div>
+  <div class="topbar-prog"><b id="prog" style="width:0"></b></div>
+  ${M.old ? `<a class="old" href="${M.old}">이전 형식 · 복습 문제 →</a>` : ''}
+</div></header>
+<main class="iso-main">
+  <section class="iso-left">
+    <div class="pf-card stagecard">
+      <div class="head">
+        <div><div class="kick">${M.kick || M.part}</div><h1>${M.title}</h1><p class="sub">${M.sub || ''}</p></div>
+        <div class="chips">${(M.chips || []).map((c, i) => `<span class="pf-chip ${i ? 'brand' : ''}">${c}</span>`).join('')}<span class="pf-chip brand">${C.steps.length}단계</span></div>
+      </div>
+      <div class="hud" id="hud" style="--hud-n:${(C.hud || []).length}">${(C.hud || []).map((h) => `<div class="hc" data-k="${h.k}"><div class="k">${h.label}</div><div class="v"></div></div>`).join('')}</div>
+      <div class="stage" id="stage">
+        <svg id="svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${esc(M.title)} 장면"></svg>
+        <div class="board off pos-${C.boardPos || 'bl'}" id="board"></div>
+        <div class="tools">
+          <button class="tbtn" id="replay" title="이 단계 다시 보기 (R)" aria-label="이 단계 다시 보기">${ICON.replay}</button>
+          <button class="tbtn" id="pause" title="흐름 멈추기 (Space)" aria-label="흐름 멈추기">${ICON.pause}</button>
+        </div>
+      </div>
+      <div class="legend">${(C.legend || []).map(([c, t]) => `<span><i style="background:${c}"></i>${t}</span>`).join('')}</div>
+    </div>
+    <div class="pf-card rail"><div class="rh"><span>이 챕터에서</span><span id="railCount"></span></div><ol id="rail"></ol></div>
+  </section>
+  <aside>
+    <div class="pf-card narr" id="narr" aria-live="polite"></div>
+    <div class="pf-card learn"><h3>배울 내용</h3><ul id="learn"></ul></div>
+  </aside>
+</main>`;
+
+    /* 무대 */
+    const svg = document.getElementById('svg');
+    const defs = el('defs', {}, svg);
+    const Lgrid = el('g', {}, svg);
+    const L = { link: el('g', {}, svg), spot: el('g', {}, svg), pk: el('g', {}, svg), node: el('g', {}, svg), fx: el('g', {}, svg), tag: el('g', {}, svg) };
+    svg.setAttribute('viewBox', C.viewBox.join(' '));
+    grid(Lgrid, defs, C.viewBox);
+    const N = {}, T = {}, S = {}, FLOW = {};
+    const ctx = {
+      svg, L, N, T, S, FLOW, ISO, P, el,
+      tag: (id, o) => (T[id] = ISO.tag(L.tag, o)),
+      spot: (id, at, r) => (S[id] = ISO.spot(L.spot, at, r)),
+      node: (id, g) => { N[id] = g; return g; },
+    };
+    const scene = C.build(ctx) || {};
+    const F = Flows(L.pk);
+    const V = Tween({ ...C.init });
+
+    /* 계기판 */
+    const hudEl = Object.fromEntries([...document.querySelectorAll('.hc')].map((e) => [e.dataset.k, e]));
+    const hudDef = Object.fromEntries((C.hud || []).map((h) => [h.k, h]));
+    function draw() {
+      const v = V.cur;
+      for (const k in hudEl) {
+        const h = hudDef[k];
+        const t = (typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v);
+        const vEl = hudEl[k].querySelector('.v');
+        if (vEl.innerHTML !== t) vEl.innerHTML = t;
+        const tn = h.tone ? h.tone(v[k], v) : '';
+        hudEl[k].classList.toggle('bad', tn === 'bad'); hudEl[k].classList.toggle('good', tn === 'good');
+      }
+      if (scene.draw) scene.draw(v);
+    }
+
+    /* 설명 카드 */
+    const board = document.getElementById('board');
+    function renderBoard(b) {
+      board.classList.add('off');
+      if (!b) return;
+      setTimeout(() => {
+        let inner = `<div class="bh">${b.h}</div>`;
+        if (b.cmp) {
+          inner += '<div class="cmp">' + b.cmp.map(([m, a, z, u]) => {
+            const mx = Math.max(a, z), f = (n) => (u === '$' ? '$' + n.toLocaleString('en-US') : n.toLocaleString('en-US') + (u || ''));
+            const row = (cls, n) => `<div class="row"><div class="bar ${cls}" style="width:${Math.max(2, (n / mx) * 68)}%"></div><span>${f(n)}</span></div>`;
+            return `<div class="m">${m}</div><div class="bars">${row('b', a)}${row('a', z)}</div>`;
+          }).join('') + '</div>';
+        } else inner += `<div class="bl">${b.l}</div>`;
+        board.innerHTML = inner;
+        board.classList.remove('off');
+      }, 220);
+    }
+
+    /* 설명 패널 */
+    const narr = document.getElementById('narr');
+    let codeOpen = false;
+    function renderNarr(i) {
+      const s = C.steps[i];
+      let codeHtml = '';
+      if (s.code) {
+        const [file, a, z, hl = []] = s.code;
+        const src = (C.code || {})[file] || [];
+        const lines = src.slice(a - 1, z).map((t, k) => `<div class="${hl.includes(a + k) ? 'h' : ''}"><i>${a + k}</i>${esc(t) || ' '}</div>`).join('');
+        codeHtml = `<details class="nr-code" ${codeOpen ? 'open' : ''}><summary><span>코드 보기</span><span class="f">${file} · ${a}–${z}</span></summary><pre>${lines}</pre></details>`;
+      }
+      const next = C.steps[i + 1];
+      narr.innerHTML = `
+        <div class="nr-top"><span class="nr-count">${i + 1} / ${C.steps.length}</span><span class="nr-tag ${s.g}">${s.g}</span></div>
+        <h2>${s.title}</h2>
+        <div class="nr-body">${s.body.map((p) => `<p>${p}</p>`).join('')}</div>
+        ${s.call ? `<div class="nr-call ${s.call[0]}"><b>${s.call[0]}</b>${s.call[1]}</div>` : ''}
+        ${codeHtml}
+        <div class="nr-nav">
+          <button class="pf-btn" id="prev" ${i === 0 ? 'disabled' : ''}>← 이전</button>
+          <button class="pf-btn primary" id="next">${next ? `<span>다음: ${next.nm}</span><span>→</span>` : `<span>${M.next ? '다음 챕터' : '처음으로'}</span><span>→</span>`}</button>
+        </div>
+        <div class="nr-keys"><kbd>←</kbd> <kbd>→</kbd> 단계 · <kbd>R</kbd> 다시 보기 · <kbd>Space</kbd> 흐름 멈춤</div>`;
+      const d = narr.querySelector('details');
+      if (d) d.addEventListener('toggle', (e) => (codeOpen = e.target.open));
+      narr.querySelector('#prev').onclick = () => go(cur - 1);
+      narr.querySelector('#next').onclick = () => (next ? go(cur + 1) : M.next ? location.assign(M.next) : go(0));
+    }
+
+    const rail = document.getElementById('rail');
+    rail.innerHTML = C.steps.map((s, i) => `<li><button aria-label="${i + 1}단계 ${s.nm}">${i + 1}</button><span class="nm">${s.nm}</span></li>`).join('');
+    [...rail.querySelectorAll('button')].forEach((b, i) => (b.onclick = () => go(i)));
+    const learn = document.getElementById('learn');
+    learn.innerHTML = (C.learn || []).map(([t]) => `<li><span class="c">${ICON.check}</span>${t}</li>`).join('');
+
+    /* 단계 적용 */
+    let cur = 0, token = 0, paused = false;
+    const now = () => performance.now();
+    function setScene(s, instant) {
+      svg.classList.toggle('instant', !!instant);
+      for (const id in N) N[id].classList.toggle('off', !(s.show || []).includes(id));
+      let d = 0;
+      for (const id in T) {
+        const on = (s.tags || []).includes(id);
+        if (on && T[id].classList.contains('off')) { T[id].style.transitionDelay = instant ? '0ms' : (350 + d * 140) + 'ms'; d++; }
+        T[id].classList.toggle('off', !on);
+      }
+      for (const id in S) S[id].classList.toggle('off', s.spot !== id);
+      F.clearAll();
+      (s.flows || []).forEach((f) => { if (!FLOW[f]) console.error('없는 흐름', f); else F.set(f, FLOW[f]); });
+      if (instant) V.jump(s.v || {}); else V.go(s.v || {}, 1300, now());
+      if (instant) requestAnimationFrame(() => svg.classList.remove('instant'));
+    }
+    function go(i, opts = {}) {
+      if (i < 0 || i >= C.steps.length) return;
+      const changed = i !== cur || opts.force;
+      cur = i; token++;
+      const s = C.steps[i];
+      setScene(s, !!opts.instant);
+      if (changed && !opts.instant) for (const k in hudEl) {
+        if (s.v && k in s.v && Math.round(V.cur[k]) !== Math.round(s.v[k])) { hudEl[k].classList.remove('flash'); void hudEl[k].offsetWidth; hudEl[k].classList.add('flash'); }
+      }
+      renderBoard(s.board);
+      renderNarr(i);
+      [...rail.children].forEach((li, k) => { li.classList.toggle('on', k === i); li.classList.toggle('done', k < i); });
+      document.getElementById('railCount').textContent = `${C.steps.length}단계 중 ${i + 1}단계`;
+      document.getElementById('prog').style.width = ((i + 1) / C.steps.length) * 100 + '%';
+      [...learn.children].forEach((li, k) => li.classList.toggle('ok', i >= C.learn[k][1]));
+      history.replaceState(null, '', '#s=' + i);
+      if (i === C.steps.length - 1 && M.topicId) {
+        try { const k = 'trn-read-' + M.topicId, r = JSON.parse(localStorage.getItem(k) || '{}'); r[M.id] = true; localStorage.setItem(k, JSON.stringify(r)); } catch (e) { /* 저장 불가 */ }
+      }
+      if (s.run) { const my = token; s.run(api(my)); }
+    }
+    function api(my) {
+      return {
+        alive: () => my === token,
+        wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+        shoot: (o) => (my === token ? F.shoot(o) : Promise.resolve()),
+        show: (id) => { if (my === token) { T[id].style.transitionDelay = '0ms'; T[id].classList.remove('off'); } },
+        hide: (id) => { if (my === token) T[id].classList.add('off'); },
+        burst: (at, cls) => { const [x, y] = P(...at); const c = el('circle', { class: 'burst ' + (cls || ''), cx: x, cy: y, r: 16 }, L.fx); setTimeout(() => c.remove(), 800); },
+        set: (vals, ms = 900) => { if (my === token) V.go(vals, ms, now()); },
+        node: (id, on) => { if (my === token) N[id].classList.toggle('off', !on); },
+      };
+    }
+    function replay() {
+      token++;
+      F.purge();
+      const prev = cur > 0 ? C.steps[cur - 1] : { ...C.steps[0], tags: [], flows: [] };
+      setScene(prev, true);
+      setTimeout(() => go(cur, { force: true }), 80);
+    }
+
+    /* 루프와 조작 */
+    let last = now();
+    function loop(t) {
+      const dt = Math.min(0.05, (t - last) / 1000); last = t;
+      V.tick(t);
+      if (!paused) F.tick(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+    document.getElementById('replay').onclick = replay;
+    const pauseBtn = document.getElementById('pause');
+    function togglePause() {
+      paused = !paused;
+      pauseBtn.innerHTML = paused ? ICON.play : ICON.pause;
+      pauseBtn.setAttribute('aria-label', paused ? '흐름 다시 보기' : '흐름 멈추기');
+    }
+    pauseBtn.onclick = togglePause;
+    document.addEventListener('keydown', (e) => {
+      if (e.target.closest && e.target.closest('summary, input, textarea')) return;
+      if (e.key === 'ArrowRight') { e.preventDefault(); go(cur + 1); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); go(cur - 1); }
+      else if (e.key === ' ') { e.preventDefault(); togglePause(); }
+      else if (e.key === 'r' || e.key === 'R') replay();
+    });
+
+    const start = Math.max(0, Math.min(C.steps.length - 1, +(location.hash.match(/s=(\d+)/) || [])[1] || 0));
+    const fit = () => Object.values(T).forEach((t) => t._fit());
+    document.fonts.ready.then(fit);
+    go(start, { instant: true, force: true });
+    requestAnimationFrame(loop);
+    window.__iso = { go, steps: C.steps, V, N, T, get cur() { return cur; } };
+  };
+})();

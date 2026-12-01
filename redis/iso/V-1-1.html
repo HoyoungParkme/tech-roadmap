@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>캐시 함정 · Redis (시안)</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Redis V-1-1. 캐시 함정 — Stampede / Penetration / Avalanche / Hot Key */
+(() => {
+  const { P, el, box, server, cyl, pawn, link, TONES, mixTone } = ISO;
+
+  // 기존 챕터의 코드 (redis/part5/V-1-1.html 에서 그대로. penetration-defense.py 52줄의 Bloom 메모리만 ~100MB → ~180MB 로 고침)
+  const CODE = {
+    "stampede-defense.py": ["# Step 1. Cache Stampede 방어","","import redis, json, time","r = redis.Redis(decode_responses=True)","","# ❌ 안티패턴 — Stampede 위험","def naive_get(key):","    cached = r.get(key)","    if cached:","        return json.loads(cached)","    # 1000명이 동시에 여기 도달 → DB 1000번 조회","    data = db.query(key)","    r.setex(key, 60, json.dumps(data))","    return data","","# ✅ 방어 1) Mutex (한 명만 DB 가게)","def safe_get_mutex(key):","    cached = r.get(key)","    if cached:","        return json.loads(cached)","","    # 락 시도 — 1명만 성공","    lock_key = f\"lock:rebuild:{key}\"","    token = r.set(lock_key, \"1\", nx=True, ex=30)","    if not token:","        # 다른 사람이 재빌드 중 — 잠시 후 재시도","        time.sleep(0.1)","        return safe_get_mutex(key)","","    try:","        data = db.query(key)            # 1번만 호출","        r.setex(key, 60, json.dumps(data))","        return data","    finally:","        r.delete(lock_key)","","# ✅ 방어 2) Early refresh (확률적)","def safe_get_probabilistic(key):","    cached = r.get(key)","    if cached:","        ttl = r.ttl(key)","        # TTL 10% 이내 + 5% 확률로 미리 재빌드","        if ttl < 6 and random.random() < 0.05:","            threading.Thread(target=rebuild_async, args=(key,)).start()","        return json.loads(cached)","    return rebuild_sync(key)","","# 효과","# stampede 없음 → DB 부하 5% → 응답 시간 정상"],
+    "penetration-defense.py": ["# Step 2. Cache Penetration 방어","","import redis, json","r = redis.Redis(decode_responses=True)","","# ❌ 안티패턴 — 없는 키 반복 조회","def naive_get(user_id):","    cached = r.get(f\"user:{user_id}\")","    if cached:","        return json.loads(cached)","    data = db.get_user(user_id)         # 매번 DB 조회","    if data:","        r.setex(f\"user:{user_id}\", 60, json.dumps(data))","    return data  # None ","","# 같은 user:99999999 1000번 호출 → DB 1000번 (없는 ID)","","# ✅ 방어 1) Null 캐싱","def safe_get_null_cache(user_id):","    key = f\"user:{user_id}\"","    cached = r.get(key)","","    if cached == \"__NULL__\":","        return None                  # 캐시 hit (없는 키)","    if cached:","        return json.loads(cached)","","    data = db.get_user(user_id)","    if data:","        r.setex(key, 60, json.dumps(data))","    else:","        r.setex(key, 60, \"__NULL__\")  # 없음도 캐시 (짧은 TTL)","    return data","","# ✅ 방어 2) Bloom Filter (메모리 효율)","from redis.commands.bf import BFCommands","r.bf().reserve(\"user:exists\", 0.001, 100000000)  # 1억 user, 0.1% 오탐","","# 회원 가입 시","r.bf().add(\"user:exists\", user_id)","","# 조회 시 — 먼저 Bloom 으로 필터링","def safe_get_bloom(user_id):","    if not r.bf().exists(\"user:exists\", user_id):","        return None                  # 확실히 없음. DB 안 감","    # 있을 가능성 있음 — 캐시/DB 조회","    return get_from_cache_or_db(user_id)","","# Bloom filter 특성","# - false positive 가능 (있다고 했지만 실제 없음 — 일부 케이스만)","# - false negative 불가 (없다고 하면 진짜 없음)","# - 메모리: 1억 항목에 ~180MB"],
+    "avalanche-defense.py": ["# Step 3. Cache Avalanche 방어","","import redis, random, json","r = redis.Redis(decode_responses=True)","","# ❌ 안티패턴 — 동일 TTL","def warm_cache_naive():","    # 시작 시 인기 글 10000 개 워밍","    for post_id in top_posts():","        data = db.get_post(post_id)","        r.setex(f\"post:{post_id}\", 60, json.dumps(data))  # 모두 60초","    # → 60초 후 동시 만료 → 10000 동시 미스 → DB 폭발","","# ✅ 방어 — TTL Jitter","def warm_cache_jitter():","    base_ttl = 60","    for post_id in top_posts():","        data = db.get_post(post_id)","        ttl = base_ttl + random.randint(-10, 20)  # 50~80초","        r.setex(f\"post:{post_id}\", ttl, json.dumps(data))","    # → 만료 시점 30초 폭으로 분산","","# 실전 jitter 함수","def with_jitter(base: int, ratio: float = 0.2) -> int:","    \"\"\"base 기준 ± ratio 범위 랜덤.\"\"\"","    delta = int(base * ratio)","    return base + random.randint(-delta, delta)","","r.setex(\"key\", with_jitter(60), data)  # 48~72초","","# 다른 방어 — multi-tier TTL","def tiered_cache(key, value):","    \"\"\"짧은 TTL + 긴 TTL 둘 다.\"\"\"","    r.setex(f\"hot:{key}\", with_jitter(60), value)        # 인기 캐시","    r.setex(f\"warm:{key}\", with_jitter(600), value)      # 백업 캐시","    # hot 만료 후 warm 으로 stale-while-revalidate","","# 효과","# 같은 시점 만료 → 30초 폭 분산","# DB peak 부하 1/100 로 감소","","# Avalanche 의 다른 형태","# Redis 자체 다운/재시작 → 모든 캐시 손실","# 해법: Replica + Sentinel + 캐시 워밍 자동화"],
+    "hotkey-defense.py": ["# Step 4. Hot Key 방어","","import redis, time","from functools import lru_cache","r = redis.Redis(decode_responses=True)","","# ❌ 한 키에 RPS 100K → Redis 노드 CPU 100%","","# ✅ 방어 1) 로컬 캐시 (L1)","# 어플리케이션 메모리에 짧은 TTL 로 캐시","_local_cache = {}","","def get_with_l1(key):","    now = time.time()","    entry = _local_cache.get(key)","    if entry and entry[\"expire\"] > now:","        return entry[\"value\"]    # L1 hit — Redis 안 감","","    # L1 miss → Redis (L2) 조회","    val = r.get(key)","    if val:","        _local_cache[key] = {","            \"value\": val,","            \"expire\": now + 1,    # 1초만 로컬","        }","    return val","","# 효과: RPS 100K 의 99% → L1 처리 → Redis 부하 1/100","","# ✅ 방어 2) 키 분할 (write-heavy 경우)","# 카운터 INCR 이 핫키면 N 개로 분할","def increment_sharded(key, shards=10):","    shard = random.randint(0, shards-1)","    r.incr(f\"{key}:{shard}\")","","def get_sharded(key, shards=10):","    total = 0","    for i in range(shards):","        total += int(r.get(f\"{key}:{i}\") or 0)","    return total","","# ✅ 방어 3) Replica 로 읽기 분산 (read-heavy)","# Sentinel + 여러 replica 에 부하 분산","","# ✅ 방어 4) CDN 캐시","# 인기 상품 페이지면 CDN(Cloudflare) 에서 5초 캐시","# → Redis 까지 안 옴","","# Hot Key 감지","# Redis 7+: redis-cli --hotkeys","# 또는 redis-faina (Twitter 도구) MONITOR 분석"],
+    "integrated-defense.py": ["# Step 5. 종합 방어 패턴","","import redis, json, random, time, threading","r = redis.Redis(decode_responses=True)","","_l1_cache = {}","","def get_resilient(key, fetch_fn, ttl=60):","    \"\"\"4 함정 모두 방어하는 캐시 조회.\"\"\"","    now = time.time()","","    # ① L1 cache (Hot Key 방어)","    entry = _l1_cache.get(key)","    if entry and entry[\"expire\"] > now:","        return entry[\"value\"]","","    # ② Redis (L2)","    cached = r.get(key)","    if cached == \"__NULL__\":","        return None                     # Penetration 방어","    if cached:","        data = json.loads(cached)","        _l1_cache[key] = {\"value\": data, \"expire\": now + 1}","        # Early refresh 확인","        if r.ttl(key) < ttl * 0.1 and random.random() < 0.05:","            threading.Thread(","                target=_rebuild, args=(key, fetch_fn, ttl)","            ).start()","        return data","","    # ③ Cache miss → Mutex (Stampede 방어)","    lock_key = f\"lock:{key}\"","    got_lock = r.set(lock_key, \"1\", nx=True, ex=10)","    if not got_lock:","        time.sleep(0.05)","        return get_resilient(key, fetch_fn, ttl)  # 재시도","","    try:","        data = fetch_fn(key)            # DB 조회","        if data is None:","            r.setex(key, 60, \"__NULL__\")  # Penetration 방어","        else:","            # ④ TTL jitter (Avalanche 방어)","            jittered = ttl + random.randint(-int(ttl*0.2), int(ttl*0.2))","            r.setex(key, jittered, json.dumps(data))","        return data","    finally:","        r.delete(lock_key)","","def _rebuild(key, fetch_fn, ttl):","    \"\"\"백그라운드 재빌드.\"\"\"","    data = fetch_fn(key)","    jittered = ttl + random.randint(-int(ttl*0.2), int(ttl*0.2))","    r.setex(key, jittered, json.dumps(data))","","# 사용","data = get_resilient(","    \"post:42\",","    lambda k: db.query_post(int(k.split(\":\")[1])),","    ttl=60,",")"],
+  };
+
+  // 세계 좌표의 주요 위치와 경로
+  const APP_X = 205, DB_Y = -250, DB_EDGE = 516, K42 = [400, 78];
+  const R = {
+    hit: [[70, 0], [323, 0], [376, 66]],
+    db: [[70, 0], [APP_X, 0], [APP_X, DB_Y], [DB_EDGE, DB_Y]],
+    // 캐시를 먼저 보고(miss) 돌아와 DB 로
+    miss: [[70, 0], [323, 0], [376, 66], [323, 0], [APP_X, 0], [APP_X, DB_Y], [DB_EDGE, DB_Y]],
+    gate: [[70, 0], [312, 0]],
+    hot: [[70, 0], [323, 0], [376, 66]],
+    l1: [[70, 0], [166, 0]],
+    bg: [[APP_X, 0], [APP_X, DB_Y], [DB_EDGE, DB_Y]],
+    set: [[APP_X, 0], [323, 0], [376, 66]],
+  };
+
+  // 키 블록의 높이 = 남은 TTL (80초 = H)
+  const H = 36, SLAB_H = 22;
+  const SLABS = [{ id: 'N3', y: -92 }, { id: 'N2', y: -29 }, { id: 'N1', y: 34 }]; // 뒤 → 앞
+  // 만료 시계: run 이 다시 맞춘다 (시뮬레이션 12초 = 실제 1초 → TTL 60초 = 5초)
+  const clock = { t0: performance.now() };
+  const SIM = 12;
+
+  const OFF = { dbqOn: 0, dbOn: 0, p95On: 0, n1On: 0 };
+  const LIVE = { dbqOn: 1, dbOn: 1, p95On: 1, n1On: 0, cyc: 0, jit: 0, split: 0 };
+  const CALM = { ...LIVE, dbq: 0, db: 8, p95: 1, t42: 20, n1: 30 };
+  const MUTEX = { ...LIVE, dbq: 1, db: 10, p95: 2, t42: 60 };
+  const EARLY = { ...LIVE, dbq: 1, db: 5, p95: 1, t42: 0 };
+  const AVA = { ...LIVE, ...{ dbqOn: 1, dbOn: 0, p95On: 0, n1On: 0 }, dbq: 0, t42: 0, cyc: 1, jit: 0 };
+  const HOT = { ...LIVE, ...{ dbqOn: 0, dbOn: 0, p95On: 0, n1On: 1 }, n1: 95, t42: 0 };
+  // run 안의 api.set 은 다른 수치의 트윈을 멈추므로 단계 수치 전체를 함께 넘긴다
+  const setv = (api, base, extra, ms) => api.set({ ...base, ...extra }, ms);
+  const BASE = ['crowd', 'app', 'db', 'redis'];
+  const dash = '<span style="color:var(--pf-ink3)">—</span>';
+  const onOff = (flag, f) => (x, v) => (v[flag] > 0.5 ? f(x) : dash);
+  const int = (x) => Math.round(x).toLocaleString('en-US');
+
+  // 바닥에서 z 만큼 띄운 상자 (높이를 나중에 바꿀 수 있다)
+  const pts = (a) => a.map((p) => p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ');
+  function bar(par, o) {
+    const g = el('g', { class: o.cls || '' }, par);
+    const { x, y, w, d } = o, z = o.z || 0;
+    if (o.shadow !== false) el('polygon', { class: 'shadow', points: pts([P(x + 5, y + 5, z), P(x + w + 5, y + 5, z), P(x + w + 5, y + d + 5, z), P(x + 5, y + d + 5, z)]) }, g);
+    const st = o.dash ? { class: 'face dash', fill: 'none' } : { class: 'face' };
+    const left = el('polygon', st, g), right = el('polygon', st, g), top = el('polygon', st, g);
+    g.setH = (h) => {
+      if (g._h === h) return; g._h = h;
+      left.setAttribute('points', pts([P(x, y + d, z), P(x + w, y + d, z), P(x + w, y + d, z + h), P(x, y + d, z + h)]));
+      right.setAttribute('points', pts([P(x + w, y, z), P(x + w, y + d, z), P(x + w, y + d, z + h), P(x + w, y, z + h)]));
+      top.setAttribute('points', pts([P(x, y, z + h), P(x + w, y, z + h), P(x + w, y + d, z + h), P(x, y + d, z + h)]));
+    };
+    g.paint = (t) => {
+      if (o.dash || g._t === t.join()) return; g._t = t.join();
+      top.setAttribute('fill', t[0]); left.setAttribute('fill', t[1]); right.setAttribute('fill', t[2]);
+    };
+    g.setH(o.h); g.paint(TONES[o.tone || 'mute']);
+    return g;
+  }
+
+  // 자물쇠: 몸통 상자 + 고리
+  function padlock(par, at) {
+    const g = el('g', { class: 'n' }, par);
+    const [x, y, z] = at;
+    const [cx, cy] = P(x, y, z + 14);
+    el('path', { d: `M${cx - 7},${cy} L${cx - 7},${cy - 8} A7,7 0 0 1 ${cx + 7},${cy - 8} L${cx + 7},${cy}`, fill: 'none', stroke: '#262a31', 'stroke-width': 3, 'stroke-linecap': 'round' }, g);
+    bar(g, { x: x - 8, y: y - 8, z, w: 16, d: 16, h: 14, tone: 'user', shadow: false });
+    return g;
+  }
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Redis', topicId: 'redis', part: 'Part V 보안과 운영', id: 'V-1-1', kick: 'Part V · 보안과 운영 · 챕터 1 / 4',
+      title: '캐시 함정', sub: '만료 순간, 없는 키, 한꺼번에 만료, 한 키 집중. 캐시가 DB를 지키지 못하는 네 순간.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-1-1.html', next: './V-1-2.html',
+    },
+    hud: [
+      { k: 'dbq', label: '한 순간 DB 조회', fmt: onOff('dbqOn', int), tone: (x, v) => (v.dbqOn < 0.5 ? '' : x >= 500 ? 'bad' : x <= 1 ? 'good' : '') },
+      { k: 'db', label: 'DB 부하', fmt: onOff('dbOn', (x) => Math.round(x) + '<small>%</small>'), tone: (x, v) => (v.dbOn < 0.5 ? '' : x >= 70 ? 'bad' : x <= 10 ? 'good' : '') },
+      { k: 'p95', label: 'p95 응답', fmt: onOff('p95On', (x) => int(x) + '<small>ms</small>'), tone: (x, v) => (v.p95On < 0.5 ? '' : x >= 200 ? 'bad' : x <= 2 ? 'good' : '') },
+      { k: 'n1', label: 'Redis N1 CPU', fmt: onOff('n1On', (x) => Math.round(x) + '<small>%</small>'), tone: (x, v) => (v.n1On < 0.5 ? '' : x >= 70 ? 'bad' : x <= 25 ? 'good' : '') },
+    ],
+    init: CALM,
+    viewBox: [-150, -64, 950, 456],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '요청'], ['#a3e1d5', 'Redis 응답 · 키'], ['#c5e9b7', 'DB 응답'], ['#e6e6e1', 'None (없음)'], ['#f8bdbd', '만료 · 차단']],
+    code: CODE,
+    learn: [['Stampede를 락과 조기 갱신으로 막는 법', 3], ['없는 키를 __NULL__과 Bloom filter로 자르는 법', 6], ['TTL jitter로 동시 만료를 흩는 법', 8], ['Hot Key를 L1으로 막고 네 방어를 묶는 법', 11]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 연결선
+      link(L.link, [[70, 0], [380, 0]]);
+      link(L.link, [[APP_X, -35], [APP_X, DB_Y], [DB_EDGE, DB_Y]]);
+      [...L.link.children].forEach((g) => g.classList.add('n'));
+
+      // 바닥 강조 고리
+      spot('crowd', [20, 0], 62); spot('app', [APP_X, 0], 62); spot('db', [560, DB_Y], 66);
+      spot('k42', K42, 34); spot('gate', [323, 0], 56); spot('null', [519, 77], 30);
+      spot('redis', [470, 0], 128); spot('n1', [470, 63], 96);
+
+      // CDN (유령) — 사람들 바로 앞
+      node('cdn', box(L.node, { x: 96, y: -34, w: 28, d: 68, h: 50, dash: true, cls: 'ghost' }));
+
+      // 사람들: 6×6
+      const gCrowd = node('crowd', el('g', { class: 'n' }, L.node));
+      const crowd = [];
+      for (let i = 0; i < 6; i++) for (let j = 0; j < 6; j++) crowd.push({ x: -22 + i * 17, y: -42 + j * 17 });
+      crowd.sort((a, b) => a.x + a.y - (b.x + b.y)).forEach((c) => pawn(gCrowd, c));
+
+      // DB 와 Replica(유령)
+      const db = node('db', cyl(L.node, { x: 560, y: DB_Y, r: 44, h: 90, tone: 'db', bands: [0.34, 0.67] }));
+      node('replica', cyl(L.node, { x: 470, y: -192, r: 28, h: 52, dash: true, cls: 'ghost' }));
+
+      // 앱 서버와 L1
+      node('app', server(L.node, { x: 170, y: -35, w: 70, d: 70, h: 84, tone: 'app' }));
+      const l1 = node('l1', el('g', { class: 'n' }, L.node));
+      bar(l1, { x: 180, y: -25, z: 84, w: 50, d: 50, h: 14, tone: 'cache', shadow: false });
+
+      // Bloom filter 문: 기둥 둘 + 상인방
+      const gate = node('bloom', el('g', { class: 'n' }, L.node));
+      bar(gate, { x: 318, y: -44, w: 10, d: 32, h: 46, tone: 'cache' });
+      bar(gate, { x: 318, y: 12, w: 10, d: 32, h: 46, tone: 'cache' });
+      bar(gate, { x: 318, y: -44, z: 46, w: 10, d: 88, h: 10, tone: 'cache', shadow: false });
+
+      // warm 선반 (긴 TTL 백업)
+      const warm = node('warm', el('g', { class: 'n' }, L.node));
+      bar(warm, { x: 380, y: -126, w: 180, d: 24, h: 8, tone: 'mute' });
+      for (let c = 0; c < 5; c++) bar(warm, { x: 392 + c * 30, y: -121, z: 8, w: 14, d: 14, h: 48, tone: 'cache', shadow: false });
+
+      // Redis: 노드 셋(N1 뒤, N2 가운데, N3 앞) + 키 블록
+      const gRedis = node('redis', el('g', { class: 'n' }, L.node));
+      const keys = [], slabs = [];
+      const SPLIT = new Set(['0-0-1', '0-1-3', '0-0-4', '1-0-0', '1-1-2', '1-0-3', '1-1-4', '2-0-1', '2-1-2', '2-0-4']);
+      SLABS.forEach((s, si) => {
+        slabs.push(bar(gRedis, { x: 380, y: s.y, w: 180, d: 58, h: SLAB_H, tone: 'mute' }));
+        const here = [];
+        for (let r = 0; r < 2; r++) for (let c = 0; c < 5; c++) {
+          const id = `${si}-${r}-${c}`;
+          if (si === 2 && r === 1 && c === 0) { here.push({ id, x: 389, y: s.y + 33, w: 22, special: true }); continue; }
+          if (si === 2 && r === 1 && c === 4) { here.push({ id, x: 512, y: s.y + 36, w: 14, nullSlot: true }); continue; }
+          here.push({ id, x: 392 + c * 30, y: s.y + 8 + r * 28, w: 14 });
+        }
+        here.sort((a, b) => a.x + a.y - (b.x + b.y)).forEach((k) => {
+          if (k.nullSlot) {
+            node('ghostKey', bar(gRedis, { x: k.x, y: k.y, z: SLAB_H, w: 14, d: 14, h: 20, dash: true, cls: 'n ghost' }));
+            node('nullKey', bar(gRedis, { x: k.x, y: k.y, z: SLAB_H, w: 14, d: 14, h: 20, tone: 'mute', cls: 'n' }));
+            return;
+          }
+          k.g = bar(gRedis, { x: k.x, y: k.y, z: SLAB_H, w: k.w, d: k.w, h: 27, tone: 'cache', shadow: false });
+          // jitter: -10 ~ +20 초 (50~80초)
+          const hsh = (k.x * 13 + k.y * 7 + si * 31) % 31;
+          k.j = k.special ? 4 : -10 + hsh; k.split = SPLIT.has(k.id);
+          keys.push(k);
+        });
+      });
+      const lock = node('lock', padlock(L.node, [K42[0], K42[1], 66]));
+      lock.classList.add('n');
+
+      // 꼬리표
+      tag('crowd', { at: [20, 42, 14], text: '초당 1,000건', dx: -52, dy: 34 });
+      tag('app', { at: [205, 35, 70], text: 'App 서버', dx: -66, dy: -30 });
+      tag('redis', { at: [470, 92, 10], text: 'Redis', dx: 40, dy: 60, tone: 'brand' });
+      tag('db', { at: [604, DB_Y, 60], text: 'DB', dx: 30, dy: -24 });
+      tag('k42', { at: [K42[0], K42[1], 49], text: 'post:42 · TTL 60s', dx: -120, dy: -10, tone: 'brand mono' });
+      tag('ttlH', { at: [560, 63, 30], text: '높이 = 남은 TTL', dx: 130, dy: 20, hand: true, tone: 'brand' });
+      tag('miss', { at: [K42[0], K42[1], 30], text: '만료 → 동시 miss', dx: 40, dy: -100, hand: true, tone: 'bad' });
+      tag('dbHot', { at: [560, DB_Y, 90], text: 'db.query × 1,000', dx: 0, dy: -30, tone: 'bad mono' });
+      tag('lock', { at: [K42[0], K42[1], 80], text: 'SET NX EX 30', dx: 60, dy: -70, tone: 'mono' });
+      tag('retry', { at: [300, 0, 0], text: '999명: 0.1초 뒤 재시도', dx: -90, dy: 56, tone: 'mute' });
+      tag('early', { at: [K42[0], K42[1], 49], text: 'TTL < 6s · 5%', dx: -120, dy: -10, tone: 'brand mono' });
+      tag('bg', { at: [205, -160, 0], text: '백그라운드 재빌드', dx: 40, dy: -20, tone: 'mute' });
+      tag('ghost', { at: [519, 77, 42], text: 'user:99999999', dx: -60, dy: 52, tone: 'bad mono' });
+      tag('notSaved', { at: [205, -200, 0], text: '매번 DB까지', dx: -96, dy: -10, hand: true, tone: 'bad' });
+      tag('nullT', { at: [519, 77, 42], text: '__NULL__ · 60s', dx: -60, dy: 52, tone: 'mono' });
+      tag('bf', { at: [323, -44, 56], text: 'BF user:exists', dx: 140, dy: -20, tone: 'brand mono' });
+      tag('bfMem', { at: [323, 44, 30], text: '1억 건 · 오탐 0.1% · ≈180MB', dx: -150, dy: 20, tone: 'mono' });
+      tag('bfNo', { at: [318, 0, 10], text: '없음 → 여기서 끝', dx: 0, dy: -150, hand: true, tone: 'bad' });
+      tag('module', { at: [323, -44, 56], text: 'RedisBloom 모듈 필요', dx: 150, dy: -54, tone: 'mute' });
+      tag('all60', { at: [560, 0, 40], text: '키 1만 개 · 전부 60s', dx: 120, dy: -10, tone: 'bad mono' });
+      tag('boom', { at: [470, 0, 40], text: '한꺼번에 만료', dx: 170, dy: 100, hand: true, tone: 'bad' });
+      tag('jit', { at: [560, 0, 40], text: 'TTL 50~80s', dx: 120, dy: -10, tone: 'brand mono' });
+      tag('warm', { at: [560, -114, 56], text: 'warm:* · 600s', dx: -10, dy: -60, tone: 'mono' });
+      tag('spread', { at: [470, 0, 40], text: '만료가 흩어짐', dx: 170, dy: 100, hand: true, tone: 'brand' });
+      const n1Tag = tag('n1', { at: [560, 63, 11], text: 'N1 · CPU 95%', dx: 90, dy: 0, tone: 'mono' });
+      tag('n2', { at: [560, 0, 11], text: 'N2 · 12%', dx: 90, dy: 0, tone: 'mono' });
+      tag('n3', { at: [560, -63, 11], text: 'N3 · 8%', dx: 90, dy: 0, tone: 'mono' });
+      tag('p42', { at: [K42[0], K42[1], 49], text: 'product:42', dx: -120, dy: -10, tone: 'brand mono' });
+      tag('slot', { at: [K42[0], K42[1], 30], text: 'slot 하나, 못 쪼갬', dx: 100, dy: 140, hand: true, tone: 'bad' });
+      tag('l1', { at: [205, -25, 98], text: 'L1 · 1초', dx: -40, dy: -34, tone: 'brand mono' });
+      tag('split', { at: [560, 63, 30], text: 'counter:0~9', dx: 110, dy: 50, tone: 'mono' });
+      tag('cdn', { at: [110, 34, 50], text: 'CDN 5초', dx: -76, dy: 6, tone: 'mute' });
+      tag('replica', { at: [470, -192, 52], text: 'Replica 읽기', dx: -40, dy: -36, tone: 'mute' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        hit: { path: R.hit, rate: 6, speed: 300, tone: 'user', back: true, backTone: 'cache' },
+        hitThin: { path: R.hit, rate: 1.6, speed: 300, tone: 'user', back: true, backTone: 'cache' },
+        pen: { path: R.miss, rate: 4, speed: 440, tone: 'user', back: true, backTone: 'mute' },
+        nullHit: { path: R.hit, rate: 5, speed: 300, tone: 'user', back: true, backTone: 'mute' },
+        gate: { path: R.gate, rate: 4.5, speed: 300, tone: 'user', back: true, backTone: 'bad' },
+        trickle: { path: R.db, rate: 1.2, speed: 300, tone: 'user', back: true, backTone: 'ok' },
+        hot: { path: R.hot, rate: 11, speed: 330, tone: 'user', back: true, backTone: 'cache' },
+        hotLow: { path: R.hot, rate: 1, speed: 330, tone: 'user', back: true, backTone: 'cache' },
+        l1: { path: R.l1, rate: 10, speed: 260, tone: 'user', back: true, backTone: 'cache' },
+      });
+
+      // 매 프레임: 수치 → 장면
+      let lastJ = -1, lastCyc = -1, pulse = 0, prev = performance.now(), n1Txt = '';
+      const burst = (at) => { const [x, y] = P(...at); const c = el('circle', { class: 'burst', cx: x, cy: y, r: 12 }, L.fx); setTimeout(() => c.remove(), 800); };
+      return {
+        draw(v) {
+          const now = performance.now(), dt = Math.min(0.1, (now - prev) / 1000); prev = now;
+          const J = v.jit > 0.5 ? 1 : 0, cyc = v.cyc > 0.5 ? 1 : 0;
+          const reset = J !== lastJ || cyc !== lastCyc; lastJ = J; lastCyc = cyc;
+          const s = ((now - clock.t0) / 1000) * SIM;
+          let fired = 0;
+          keys.forEach((k) => {
+            const ttl = 60 + J * k.j;
+            let rem;
+            if (cyc) {
+              const n = Math.floor(Math.max(0, s) / ttl);
+              if (k.n == null || reset || n < k.n) k.n = n;
+              else if (n > k.n) { k.n = n; k.flash = now; if (fired++ < (J ? 3 : 8)) burst([k.x + k.w / 2, k.y + k.w / 2, SLAB_H + 4]); }
+              rem = ttl - (Math.max(0, s) - n * ttl);
+            } else rem = k.special ? 60 - v.t42 : 60;
+            const fl = k.flash && now - k.flash < 520;
+            const dead = fl || rem <= 0.3;
+            k.g.setH(dead ? 2 : Math.max(2, (rem / 80) * H));
+            let t;
+            if (dead) t = TONES.bad;
+            else if (k.split && v.split > 0.5) t = TONES.app;
+            else if (rem < 8) t = mixTone('cache', 'bad', ((8 - rem) / 8) * 0.8);
+            else t = TONES.cache;
+            k.g.paint(t);
+          });
+          if (fired) pulse = Math.min(1.2, pulse + fired / (J ? 30 : 12));
+          pulse *= Math.exp(-dt * (J ? 2.2 : 0.9));
+          const base = v.dbOn > 0.5 ? (v.db - 30) / 65 : 0;
+          const heat = mixTone('db', 'bad', Math.max(base, Math.min(1, pulse)));
+          db._faces.top.setAttribute('fill', heat[0]); db._faces.body.setAttribute('fill', heat[1]); db._faces.shade.setAttribute('fill', heat[2]);
+          slabs[2].paint(v.n1On > 0.5 ? mixTone('mute', 'bad', (v.n1 - 25) / 70) : TONES.mute);
+          const nt = 'N1 · CPU ' + Math.round(v.n1) + '%';
+          if (nt !== n1Txt) { n1Txt = nt; n1Tag.querySelector('tspan').textContent = nt; n1Tag._fit(); }
+          n1Tag.classList.toggle('bad', v.n1 >= 70);
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '인기 키', title: '캐시가 살아 있는 동안은 조용하다',
+        body: ['초당 1,000건이 같은 키 <b>post:42</b>를 읽습니다. GET이 값을 돌려주면 그대로 반환하고 끝나니 DB 부하는 8%에 머뭅니다.', 'Redis 위 블록 하나가 키 하나입니다. 블록 높이는 남은 TTL이라서 시간이 갈수록 낮아집니다. post:42는 60초 TTL로 들어 있습니다.'],
+        code: ['stampede-defense.py', 6, 10, [7, 8, 9, 10]],
+        v: CALM, show: BASE, tags: ['crowd', 'app', 'redis', 'db', 'k42', 'ttlH'], spot: 'k42', flows: ['hit'],
+        board: { h: 'hit일 때', l: 'cached = r.get("post:42")\nif cached:\n    return json.loads(cached)\n→ DB <span class="ok">안 감</span>' } },
+
+      { g: '문제', nm: 'Stampede', title: '만료 순간 1,000명이 한꺼번에 DB로',
+        body: ['TTL이 끝나는 순간 모든 요청이 miss 경로로 내려옵니다. 중복 조회를 막을 장치가 없으니 <b>db.query가 1,000번</b> 동시에 불립니다.', 'DB 부하는 8%에서 95%로, p95는 1ms에서 1,800ms로 뜁니다. miss는 한 명에게 일어나지 않습니다. 그 순간 들어온 요청 전부에게 동시에 일어납니다.'],
+        call: ['핵심', 'Stampede는 인기 키 하나가 만료되는 순간 생기는 동시 miss입니다.'],
+        code: ['stampede-defense.py', 7, 14, [11, 12, 13, 14]],
+        v: CALM, show: BASE, tags: ['app', 'db', 'k42'], spot: 'db', flows: [],
+        board: { h: 'naive_get', l: 'GET post:42 → <span class="bad">없음</span>\n→ db.query × <span class="bad">1,000</span>\n→ setex도 1,000번' },
+        run: async (api) => {
+          await api.wait(300); if (!api.alive()) return;
+          setv(api, CALM, { t42: 60 }, 2600);
+          for (let i = 0; i < 15; i++) { api.shoot({ path: R.hit, tone: 'user', speed: 300, back: true, backTone: 'cache' }); await api.wait(170); if (!api.alive()) return; }
+          api.show('miss'); api.burst([K42[0], K42[1], 30]);
+          setv(api, CALM, { t42: 60, dbq: 1000, db: 95, p95: 1800 }, 1600);
+          api.show('dbHot');
+          for (let i = 0; i < 34; i++) { api.shoot({ path: R.miss, tone: 'user', speed: 460, back: true, backTone: 'ok' }); await api.wait(70); if (!api.alive()) return; }
+        } },
+
+      { g: '해법', nm: '락 하나', title: '락을 잡은 한 명만 DB에 간다',
+        body: ['miss가 나면 <b>SET NX EX 30</b>으로 락 키를 만듭니다. 먼저 만든 한 명만 성공하고, 나머지는 0.1초 쉬었다가 캐시를 다시 봅니다. hit 경로에는 락을 걸지 않습니다.', '락을 잡은 한 명이 DB를 읽어 캐시를 채우고 finally에서 락을 풉니다. DB 조회는 1,000회에서 1회로 줄고 p95는 2ms로 돌아옵니다.'],
+        call: ['주의', '값이 "1"이면 누구의 락인지 모릅니다. 조회가 30초를 넘기면 락이 먼저 풀리고, finally의 DEL이 남의 락을 지웁니다. 고유 토큰을 넣고 비교와 삭제를 Lua 하나로 묶습니다.'],
+        code: ['stampede-defense.py', 17, 35, [23, 24, 25, 27, 28, 31, 34, 35]],
+        v: MUTEX, show: BASE, tags: ['app', 'db', 'k42', 'retry'], spot: 'k42', flows: [],
+        board: { h: 'safe_get_mutex', l: 'SET lock:rebuild:post:42 1\n    NX EX 30 → <span class="ok">1명만 성공</span>\n나머지 → sleep 0.1 → 재시도\nfinally: DEL lock' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          api.node('lock', true); api.show('lock');
+          await api.wait(500); if (!api.alive()) return;
+          const one = api.shoot({ path: R.miss, tone: 'user', speed: 420, back: true, backTone: 'ok' });
+          for (let i = 0; i < 6; i++) { api.shoot({ path: R.hit, tone: 'user', speed: 280, back: true, backTone: 'mute' }); await api.wait(260); if (!api.alive()) return; }
+          await one; if (!api.alive()) return;
+          setv(api, MUTEX, { t42: 0 }, 700);
+          await api.wait(500); if (!api.alive()) return;
+          api.node('lock', false); api.hide('lock');
+          for (let i = 0; i < 22; i++) { api.shoot({ path: R.hit, tone: 'user', speed: 300, back: true, backTone: 'cache' }); await api.wait(170); if (!api.alive()) return; }
+        } },
+
+      { g: '해법', nm: '조기 갱신', title: '만료되기 전에 뒤에서 미리 채운다',
+        body: ['hit일 때 남은 TTL도 봅니다. <b>6초 미만</b>, 곧 60초의 10% 아래로 떨어지면 5% 확률로만 재빌드를 겁니다. 확률을 쓰는 이유는 갱신하는 요청이 몰리지 않게 하려는 것입니다.', '재빌드는 별도 스레드로 던지고, 요청에는 지금 값을 바로 돌려줍니다. 키가 비는 순간이 없으니 miss도 생기지 않고, DB 부하는 5% 수준에 머뭅니다.'],
+        call: ['핵심', '만료를 아예 만들지 않는 쪽이 락으로 버티는 것보다 낫습니다.'],
+        code: ['stampede-defense.py', 37, 49, [41, 43, 44, 45, 49]],
+        v: EARLY, show: BASE, tags: ['app', 'db', 'k42'], spot: 'k42', flows: ['hit'],
+        board: { h: 'hit 경로에서', l: 'ttl = r.ttl(key)\nif ttl < 6 and random() < 0.05:\n    Thread(rebuild_async)\nreturn 지금 값 → <span class="ok">기다림 없음</span>' },
+        run: async (api) => {
+          await api.wait(300); if (!api.alive()) return;
+          setv(api, EARLY, { t42: 55 }, 3200);
+          await api.wait(3300); if (!api.alive()) return;
+          api.hide('k42'); api.show('early');
+          await api.wait(400); if (!api.alive()) return;
+          api.show('bg');
+          await api.shoot({ path: R.bg, tone: 'user', speed: 300, back: true, backTone: 'ok' }); if (!api.alive()) return;
+          await api.shoot({ path: R.set, tone: 'ok', speed: 300 }); if (!api.alive()) return;
+          setv(api, EARLY, { t42: 0 }, 800);
+        } },
+
+      { g: '문제', nm: 'Penetration', title: '없는 키는 매번 DB까지 뚫린다',
+        body: ['user:99999999처럼 없는 ID를 조회하면 캐시는 miss, DB는 None을 돌려줍니다. 코드는 <b>None이면 저장하지 않으니</b> 다음 요청도 똑같이 DB로 갑니다.', '같은 요청 1,000번은 DB 조회 1,000번입니다. 공격자가 이걸 알면 캐시를 비켜 가는 DDoS 수단이 됩니다.'],
+        code: ['penetration-defense.py', 7, 16, [11, 12, 13, 14, 16]],
+        v: { ...LIVE, ...OFF, dbqOn: 1, dbq: 1000, t42: 0 }, show: [...BASE, 'ghostKey'], tags: ['app', 'db', 'ghost', 'notSaved'], spot: 'null', flows: ['pen'],
+        board: { h: '없는 ID를 1,000번', l: 'GET user:99999999 → miss\ndb.get_user → <span class="bad">None</span>\nif data: … → <span class="bad">저장 안 함</span>\n× 1,000 = DB 1,000번' } },
+
+      { g: '해법', nm: 'Null 캐싱', title: '"없음"도 60초 동안 캐시한다',
+        body: ['DB가 None을 주면 <b>"__NULL__"</b>을 60초 TTL로 넣어 둡니다. 다음 요청은 캐시에서 __NULL__을 보고, DB에 가지 않고 None을 돌려줍니다.', '없는 ID 조회는 DB 1,000회에서 1회가 됩니다. TTL을 짧게 잡는 데는 이유가 있습니다. 그 ID로 누가 진짜 가입하면 60초 뒤에는 정상 값이 보여야 합니다.'],
+        call: ['핵심', '"없음"도 하나의 결과입니다. 결과라면 캐시할 수 있습니다.'],
+        code: ['penetration-defense.py', 19, 33, [23, 24, 28, 31, 32]],
+        v: { ...LIVE, ...OFF, dbqOn: 1, dbq: 1, t42: 0 }, show: [...BASE, 'nullKey'], tags: ['app', 'db', 'nullT'], spot: 'null', flows: ['nullHit'],
+        board: { h: '두 번째 요청부터', l: 'GET user:99999999\n→ "__NULL__" = <span class="ok">hit</span>\n→ return None\nDB <span class="ok">안 감</span> · 60초 뒤 만료' } },
+
+      { g: '해법', nm: 'Bloom filter', title: '없는 ID는 문 앞에서 돌려보낸다',
+        body: ['Bloom filter는 값 대신 존재 여부만 담습니다. 1억 건을 오탐률 0.1%로 담아도 <b>약 180MB</b>입니다. 가입할 때 BF.ADD로 넣고, 조회 전에 BF.EXISTS로 먼저 묻습니다.', '없다는 답은 틀리지 않으니 캐시도 DB도 건드리지 않고 끝냅니다. 있다는 답은 가끔 틀려서 그때만 캐시와 DB를 봅니다. BF 명령은 RedisBloom 모듈이 주므로 Redis Stack이나 Redis 8 이상인지 먼저 확인합니다.'],
+        code: ['penetration-defense.py', 35, 52, [37, 40, 44, 45, 50, 51, 52]],
+        v: { ...LIVE, ...OFF, dbqOn: 1, dbq: 0, t42: 0 }, show: [...BASE, 'bloom'], tags: ['bf', 'bfMem', 'bfNo', 'module', 'db'], spot: 'gate', flows: ['gate', 'hitThin'],
+        board: { h: 'Bloom 판정', l: '없음 → <span class="ok">확실히 없음</span> · DB 안 감\n있음 → 있을 수도 있음 · 조회\n탈퇴한 ID → 필터에 남음\nMODULE LIST로 <span class="hi">bf</span> 확인' } },
+
+      { g: '문제', nm: 'Avalanche', title: '같은 TTL로 넣은 키가 한꺼번에 만료된다',
+        body: ['서버를 띄우면서 인기 글 10,000개를 워밍했고, 전부 <b>60초</b>를 줬습니다. 넣은 시각이 거의 같으니 만료 시각도 거의 같습니다.', '60초 뒤 1만 건이 동시에 miss가 되고 그만큼의 DB 조회가 한 번에 몰립니다. Stampede가 키 하나의 문제라면 Avalanche는 키 무리의 문제입니다.'],
+        code: ['avalanche-defense.py', 6, 12, [8, 11, 12]],
+        v: AVA, show: BASE, tags: ['app', 'db', 'all60'], spot: 'redis', flows: [],
+        board: { h: 'warm_cache_naive', l: 'for post_id in top_posts():\n    setex(…, <span class="bad">60</span>, …)\n→ 60초 뒤 <span class="bad">10,000건 동시 miss</span>' },
+        run: async (api) => {
+          clock.t0 = performance.now();
+          await api.wait(5000); if (!api.alive()) return;
+          api.show('boom');
+          setv(api, AVA, { dbq: 10000 }, 1200);
+          for (let i = 0; i < 34; i++) { api.shoot({ path: R.db, tone: 'user', speed: 340, back: true, backTone: 'ok' }); await api.wait(65); if (!api.alive()) return; }
+        } },
+
+      { g: '해법', nm: 'TTL jitter', title: 'TTL을 흔들어 만료를 흩는다',
+        body: ['TTL을 60초로 못 박지 않고 <b>50~80초</b> 사이 랜덤으로 줍니다. 만료 시각이 30초 폭으로 흩어집니다. with_jitter로 감싸 두면 base의 ±20%, 60초면 48~72초가 됩니다.', 'hot 60초와 warm 600초로 두 벌 저장하는 방법도 있습니다. hot이 비어도 warm의 조금 낡은 값으로 버팁니다. 총 조회 수는 같아도 한순간에 몰리는 peak가 낮아집니다.'],
+        call: ['주의', 'Redis가 재시작하면 캐시 전체가 사라집니다. jitter로는 못 막으니 Replica, Sentinel, 워밍 자동화로 대비합니다.'],
+        code: ['avalanche-defense.py', 14, 44, [19, 20, 21, 27, 29, 34, 35, 43, 44]],
+        v: { ...LIVE, ...OFF, dbqOn: 1, dbq: 1000, t42: 0, cyc: 1, jit: 1 }, show: [...BASE, 'warm'], tags: ['app', 'db', 'jit', 'warm', 'spread'], spot: 'redis', flows: ['trickle'],
+        board: { h: '만료가 흩어지면', l: 'TTL 60 → <span class="ok">50~80초</span>\n동시 만료 10,000 → <span class="ok">1,000</span>\nhot 만료 → warm 값으로 응답' } },
+
+      { g: '문제', nm: 'Hot Key', title: '키 하나가 노드 하나를 태운다',
+        body: ['인기 상품 키 <b>product:42</b> 하나에 요청이 몰립니다. 이 키를 가진 노드 N1만 CPU가 95%까지 오르고 N2와 N3는 한가합니다.', '노드를 늘려도 소용없습니다. 키 하나는 slot 하나에 묶이고, 분산의 최소 단위가 키라서 Cluster도 이 키를 나눠 주지 못합니다.'],
+        code: ['hotkey-defense.py', 1, 7, [7]],
+        v: HOT, show: BASE, tags: ['p42', 'n1', 'n2', 'n3', 'slot'], spot: 'n1', flows: ['hot'],
+        board: { h: '노드별 CPU', l: 'N1  <span class="bad">95%</span>  ← product:42\nN2  12%\nN3   8%' } },
+
+      { g: '해법', nm: 'L1 · 키 분할', title: '앱 메모리에 한 겹 더, 쓰기는 키를 쪼갠다',
+        body: ['앱 프로세스 안에 <b>L1 dict</b>를 둡니다. L1에 있으면 Redis로 나가지 않고 끝나니 N1 CPU가 95%에서 40%로 내려가고, Redis에서 읽은 값을 1초씩 L1에 담으면 20%까지 떨어집니다.', 'INCR 같은 쓰기는 L1이 막지 못합니다. 그때는 키를 counter:0~9로 쪼개 흩고, 읽을 때 10개를 더합니다. 읽기는 Replica로 나누고 상품 페이지는 CDN에서 5초 캐시합니다. 무엇이 뜨거운지는 --hotkeys로 먼저 찾습니다.'],
+        code: ['hotkey-defense.py', 13, 51, [16, 17, 22, 23, 24, 33, 34, 39, 46, 50]],
+        v: { ...HOT, split: 1 }, show: [...BASE, 'l1', 'cdn', 'replica'], tags: ['l1', 'n1', 'split', 'cdn', 'replica'], spot: 'app', flows: ['l1', 'hotLow'],
+        board: { h: '방어 넷', l: 'L1 1초    → N1 <span class="ok">95 → 20%</span>\n키 분할   → 쓰기 10곳으로\nReplica   → 읽기 분산\nCDN 5초   → Redis까지 안 옴' },
+        run: async (api) => {
+          await api.wait(1200); if (!api.alive()) return;
+          setv(api, HOT, { split: 1, n1: 40 }, 1200);
+          await api.wait(2400); if (!api.alive()) return;
+          setv(api, HOT, { split: 1, n1: 20 }, 1200);
+        } },
+
+      { g: '정리', nm: '종합 방어', title: '바깥에서 안으로, 네 방어를 한 함수에',
+        body: ['get_resilient는 바깥부터 차례로 막습니다. L1을 보고, Redis에서 <b>__NULL__</b>과 조기 갱신을 확인하고, miss면 락을 잡은 한 명만 DB에 갑니다. 저장은 ±20% jitter TTL로 하고, 백그라운드 재빌드도 같은 규칙을 씁니다.', '호출부는 키, 조회 함수, TTL만 넘깁니다. 네 방어를 처음부터 다 넣을 필요는 없습니다. 측정해 보고 필요한 것부터 더합니다.'],
+        call: ['정리', 'Stampede는 락과 조기 갱신, Penetration은 __NULL__과 Bloom, Avalanche는 jitter, Hot Key는 L1으로 막습니다.'],
+        code: ['integrated-defense.py', 8, 61, [12, 13, 19, 20, 25, 33, 41, 44, 45, 53]],
+        v: { ...LIVE, ...OFF, n1: 20, t42: 0, cyc: 1, jit: 1 }, show: [...BASE, 'l1', 'bloom', 'nullKey', 'warm'], tags: ['l1', 'bf', 'nullT', 'jit', 'db'], spot: null, flows: ['l1', 'hitThin', 'gate', 'trickle'],
+        board: { h: 'get_resilient 순서', l: '① L1          Hot Key\n② __NULL__    Penetration\n   조기 갱신   Stampede\n③ 락 NX       Stampede\n④ jitter TTL  Avalanche' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

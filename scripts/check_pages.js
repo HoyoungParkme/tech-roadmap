@@ -10,6 +10,7 @@
  *   2) hljs 가 React 자식 덮어쓰기 → 코드 패널이 통째로 빈다
  *   3) textContent 리셋 누락  → 스텝을 넘겨도 코드가 한 박자 뒤처진다
  *   4) 애니메이션 틀(anim/) 페이지의 장면 파일 누락·구문 오류
+ *   5) 아이소 레슨(anim/iso/) 페이지의 틀 파일 누락·구문 오류
  *
  * 주요 의존성: @babel/standalone (CI 에서 npm i 로 설치, 페이지와 같은 7.25.6)
  * 실행: node scripts/check_pages.js
@@ -111,6 +112,20 @@ function checkAnim(Babel, src, full) {
   return null;
 }
 
+/** 5) 아이소 레슨(anim/iso/): 틀 파일이 있고, 틀과 페이지 스크립트가 JS 로 읽히는가 */
+function checkIso(src, full) {
+  if (!src.includes('anim/iso/lesson.js')) return null;
+  for (const m of src.matchAll(/(?:src|href)="([^"]*anim\/iso\/[^"]+)"/g)) {
+    const f = path.resolve(path.dirname(full), m[1]);
+    if (!fs.existsSync(f)) return '틀 파일이 없다 — ' + m[1];
+    if (f.endsWith('.js')) { try { new Function(fs.readFileSync(f, 'utf8')); } catch (e) { return m[1] + ' 구문 오류 — ' + e.message; } }
+  }
+  const inline = [...src.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).find((s) => s.includes('ISO.Lesson('));
+  if (!inline) return 'ISO.Lesson 설정 스크립트가 없다';
+  try { new Function(inline); } catch (e) { return '페이지 스크립트 구문 오류 — ' + e.message; }
+  return null;
+}
+
 function main() {
   let Babel;
   try {
@@ -129,6 +144,7 @@ function main() {
       () => checkHljsTarget(src),
       () => checkTextContentReset(src),
       () => checkAnim(Babel, src, full),
+      () => checkIso(src, full),
     ]) {
       const msg = check();
       if (msg) violations.push(rel + '\n      ' + msg);

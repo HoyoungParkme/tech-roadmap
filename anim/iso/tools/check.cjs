@@ -1,0 +1,65 @@
+// 아이소 레슨 점검: 단계마다 1440×900 화면을 찍고, 꼬리표 겹침·무대 밖·설명 카드 겹침·콘솔 오류·모바일 가로 넘침을 센다.
+// 사용: node anim/iso/tools/check.cjs <페이지 경로 예: redis/iso/II-1-1> [찍을 폴더]
+// 필요: 8766 포트로 tech-roadmap 을 띄운 서버 (python -m http.server 8766 --directory <tech-roadmap>)
+const path = require('path');
+const fs = require('fs');
+const PW = process.env.PW_PATH || 'C:\\Users\\edgar\\AppData\\Local\\npm-cache\\_npx\\9833c18b2d85bc59\\node_modules\\playwright-core';
+const CHROME = process.env.CHROME || 'C:\\Users\\edgar\\AppData\\Local\\ms-playwright\\chromium-1255\\chrome-win64\\chrome.exe';
+const { chromium } = require(PW);
+const name = process.argv[2];
+const out = process.argv[3] || path.join(__dirname, '..', 'shots', name.replace(/\//g, '-'));
+fs.mkdirSync(out, { recursive: true });
+const URL = `http://localhost:8766/${name}.html`;
+
+(async () => {
+  const browser = await chromium.launch({ executablePath: CHROME });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errs = [];
+  page.on('pageerror', (e) => errs.push('pageerror ' + e.message));
+  page.on('console', (m) => { if (m.type() === 'error') errs.push('console ' + m.text()); });
+  await page.goto(URL + '#s=0', { waitUntil: 'networkidle' });
+  await page.waitForTimeout(1500);
+  const n = await page.evaluate(() => window.__iso.steps.length);
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const hasRun = await page.evaluate((i) => { window.__iso.go(i); return !!window.__iso.steps[i].run; }, i);
+    await page.waitForTimeout(hasRun ? 10000 : 2800);
+    await page.screenshot({ path: path.join(out, `step-${String(i + 1).padStart(2, '0')}.png`) });
+    const issues = await page.evaluate(() => {
+      const vis = [...document.querySelectorAll('.tag:not(.off)')].map((t) => ({ t: t.textContent.trim(), r: (t.querySelector('rect') || t.querySelector('text')).getBoundingClientRect(), all: t.getBoundingClientRect() }));
+      const b = document.getElementById('board');
+      const br = b.classList.contains('off') ? null : b.getBoundingClientRect();
+      const st = document.getElementById('stage').getBoundingClientRect();
+      const ov = (a, c) => a.left < c.right - 1 && c.left < a.right - 1 && a.top < c.bottom - 1 && c.top < a.bottom - 1;
+      const res = [];
+      for (let x = 0; x < vis.length; x++) {
+        for (let y = x + 1; y < vis.length; y++) if (ov(vis[x].r, vis[y].r)) res.push('꼬리표 겹침: ' + vis[x].t + ' | ' + vis[y].t);
+        if (br && ov(vis[x].all, br)) res.push('설명 카드에 가림: ' + vis[x].t);
+        const r = vis[x].all;
+        if (r.left < st.left || r.right > st.right || r.top < st.top || r.bottom > st.bottom) res.push('무대 밖: ' + vis[x].t);
+      }
+      // 설명 카드가 보이는 노드를 가리는지 (노드 bbox 와 카드가 30% 넘게 겹치면)
+      if (br) for (const g of document.querySelectorAll('#svg .n:not(.off)')) {
+        if (g.closest('.n.off')) continue;
+        const r = g.getBoundingClientRect();
+        if (!r.width || !r.height) continue;
+        const w = Math.max(0, Math.min(r.right, br.right) - Math.max(r.left, br.left)), h = Math.max(0, Math.min(r.bottom, br.bottom) - Math.max(r.top, br.top));
+        if ((w * h) / (r.width * r.height) > 0.3 && r.width * r.height < 200000) res.push('설명 카드가 장면을 가림');
+      }
+      const narr = document.getElementById('narr').getBoundingClientRect();
+      if (narr.bottom > innerHeight + 2) res.push('설명 패널이 화면 아래로 넘침(' + Math.round(narr.bottom) + 'px)');
+      return [...new Set(res)];
+    });
+    total += issues.length;
+    console.log(String(i + 1).padStart(2), issues.length ? issues.join(' ; ') : 'ok');
+  }
+  const m = await browser.newPage({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 2 });
+  await m.goto(URL + '#s=1', { waitUntil: 'networkidle' });
+  await m.waitForTimeout(2500);
+  await m.screenshot({ path: path.join(out, 'mobile.png'), fullPage: true });
+  const sw = await m.evaluate(() => document.documentElement.scrollWidth);
+  if (sw > 376) { total++; console.log('모바일 가로 넘침', sw); }
+  if (errs.length) { total += errs.length; console.log('오류', JSON.stringify(errs)); }
+  console.log(`문제 합계: ${total}  (화면: ${out})`);
+  await browser.close();
+})();
