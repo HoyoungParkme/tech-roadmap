@@ -25,19 +25,22 @@
      - T[id]: 꼬리표. 단계의 tags 에 있으면 차례로 나타난다.
      - S[id]: 바닥 강조 고리. 단계의 spot 하나만 켜진다.
      - FLOW[id]: { path, rate, speed, tone, back, backTone, size, front } 패킷 흐름. front: true 면 노드 위에 그린다(상자 사이를 지나도 안 가려짐). path 점은 [x, y] 또는 [x, y, z](공중·판 위로 다님)
-   api (run 안에서) = { alive(), wait(ms), shoot({path, tone, speed}), show(tagId), hide(tagId), say(tagId, 글), burst([x,y,z]),
-                        set(vals, ms), node(id, on), flow(id, on | {rate, ...덮어쓸 값}), slide(mover, [dx,dy,dz], ms) }
+   api (run 안에서) = { step, index, scene, alive(), wait(ms), shoot({path, tone, speed}), show(tagId), hide(tagId), say(tagId, 글, tone?: 'bad'|'brand'|'mute'|'plain'), burst([x,y,z]),
+                        set(vals, ms), node(id, on), flow(id, on | {rate, ...덮어쓸 값}), slide(mover, [dx,dy,dz] | [[점], [점], ...], ms), paint(nodeId, tone), dashed(nodeId, on, tone) }
      - set 은 넘긴 수치만 바꾸고 나머지는 원래 가던 목표를 이어 간다.
      - flow(id, false) 로 끄고, flow(id) 또는 flow(id, { rate: 3 }) 로 켠다.
    step.hudOff: ['k', ...] — 이 단계에서 계기판 값을 '—'로 끈다(근거 수치가 없는 단계). 값이 null 이어도 '—'.
    v 의 값은 숫자(트윈), 글자(계기판에 그대로, 트윈 없음), null('—') 모두 된다.
    step.view: [x, y, w, h] — 이 단계의 화면 틀(카메라 확대·이동). 기본 viewBox 안쪽을 잡는다. 꼬리표·카드가 그 틀 안에 들어오게.
+     w:h 를 기본 viewBox 비율과 같게 잡는 것이 좋다(다르면 남는 쪽이 비어 보인다).
+   step.boardPos: 'bl'|'tl'|'tr'|'br' — 이 단계만 설명 카드 자리를 바꾼다(카메라 확대로 장면을 가릴 때).
    step.dim: [노드 id] — 보이되 흐리게(점선 대신 '지금은 관계없음'). style.opacity 를 직접 주지 말 것(.off 를 덮는다).
    step.say: { tagId: '글' } — 이 단계에서만 꼬리표 글을 바꾼다(다른 단계에서는 원래 글).
    부품(iso.js): box({..., z}) 띄운 상자, reshape(g, {h, z}) 높이 바꾸기, paint(g, tone) 다시 칠하기,
-                 faceText(par, {at, face: 'left'|'right'|'top', text, size, fit}) 면 위 글자(fit: 면 폭, 넘으면 글자를 줄임), tag(...)._say(글),
+                 faceText(par, {at, face: 'left'|'right'|'top'|'topy', text, size, fit}) 면 위 글자(fit: 면 폭, 넘으면 글자를 줄임; 돌려받은 글자의 ._say(글)로 바꾸기), tag(...)._say(글),
                  sortDepth(par) 앞뒤 가림 다시 맞추기(자식의 _at 기준), pawn({x, y, z}) 높이 위 사람,
-                 label(par, {at, text, cls, dx, dy}) 무대 글자(꼬리표 수에 안 듦), ctx.tag(id, {..., parent: mover}) 따라 움직이는 꼬리표,
+                 label(par, {at, text, cls, dx, dy}) 무대 글자(꼬리표 수에 안 듦, cls 'halo' 로 바탕 테두리), TONES.dark 짙은 톤,
+                 panel(par, {x,y,z,w,h, plane:'xz'|'yz', tone}) 세운 판(브라우저 창·카드), unP(sx, sy, z) 화면 좌표 → 세계 좌표, ctx.tag(id, {..., parent: mover}) 따라 움직이는 꼬리표,
                  mover(par) 옮길 수 있는 묶음(m.to(dx,dy,dz); 노드로 켜고 끌 땐 node(id, m.outer)), api.burst(at, 'ok'|'warn') 초록·주황 고리
 */
 (function () {
@@ -98,7 +101,8 @@
     const Lgrid = el('g', {}, svg);
     const L = { floor: el('g', {}, svg), link: el('g', {}, svg), spot: el('g', {}, svg), pk: el('g', {}, svg), node: el('g', {}, svg), fx: el('g', {}, svg), tag: el('g', {}, svg) };
     svg.setAttribute('viewBox', C.viewBox.join(' '));
-    grid(Lgrid, defs, C.viewBox);
+    svg.style.aspectRatio = C.viewBox[2] + ' / ' + C.viewBox[3]; // step.view 로 확대해도 무대 높이가 흔들리지 않게 (비율이 다르면 가운데 맞춤)
+    { const [x, y, w, h] = C.viewBox; grid(Lgrid, defs, [x - w / 2, y - h / 2, w * 2, h * 2]); } // 카메라가 틀 밖을 봐도 바닥 격자가 이어지게
     const N = {}, T = {}, S = {}, FLOW = {};
     const ctx = {
       svg, L, N, T, S, FLOW, ISO, P, el,
@@ -126,7 +130,7 @@
       for (const k in hudEl) {
         const h = hudDef[k];
         const off = hudOff.includes(k) || v[k] == null || Number.isNaN(v[k]);
-        const t = off ? '—' : typeof v[k] === 'string' && typeof h.fmt !== 'function' ? v[k] : String((typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v)); // 글자 값은 그대로
+        const t = off ? '—' : typeof v[k] === 'string' && typeof h.fmt !== 'function' ? esc(v[k]) : String((typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v)); // 글자 값은 그대로
         const vEl = hudEl[k].querySelector('.v');
         if (vEl.innerHTML !== t) { vEl.innerHTML = t; vEl.classList.toggle('txt', /[가-힣]/.test(t.replace(/<[^>]+>/g, ''))); }
         const tn = !off && h.tone ? h.tone(v[k], v) : ''; // 끈 칸은 색도 끈다
@@ -204,6 +208,10 @@
         const k = ms ? Math.min(1, (now - t0) / ms) : 1, q = e(k);
         cam = from.map((v, i) => v + (vb[i] - v) * q);
         svg.setAttribute('viewBox', cam.map((v) => v.toFixed(1)).join(' '));
+        // 확대해도 꼬리표 글자는 화면에서 같은 크기로 (글자 크기를 확대 비율만큼 줄이고 알약을 다시 맞춘다)
+        // 0.6 ~ 1 사이로만 줄인다: 확대 단계의 꼬리표가 과하게 커지지 않게 하되, 넓은 지도를 기본 틀로 둔 장에서 너무 작아지지 않게
+        svg.style.setProperty('--zs', Math.max(0.6, Math.min(1, cam[2] / C.viewBox[2])).toFixed(4));
+        for (const id in T) T[id]._fit(); // 꺼진 꼬리표도 맞춰 둔다(나중에 켜질 때 알약이 어긋나지 않게)
         if (k < 1) requestAnimationFrame(f);
       };
       if (ms) requestAnimationFrame(f); else f(t0);
@@ -216,6 +224,7 @@
         const t = T[id], want = s.say && id in s.say ? String(s.say[id]) : null;
         if (want !== null) { if (t._orig == null) t._orig = t.textContent ? [...t.querySelectorAll('tspan')].map((x) => x.textContent).join('\n') : ''; t._say(want); }
         else if (t._orig != null) { t._say(t._orig); t._orig = null; }
+        if (t._origTone != null && !(s.say && id in s.say)) { t.classList.remove('bad', 'brand', 'mute'); if (t._origTone) t.classList.add(...t._origTone.split(' ')); t._origTone = null; }
       }
       for (const id in N) N[id].classList.toggle('off', !(s.show || []).includes(id));
       for (const id in N) N[id].classList.toggle('dim', (s.dim || []).includes(id)); // step.dim: 흐리게 둘 노드
@@ -242,6 +251,7 @@
       if (changed && !opts.instant) for (const k in hudEl) {
         if (s.v && k in s.v && Math.round(V.cur[k]) !== Math.round(s.v[k])) { hudEl[k].classList.remove('flash'); void hudEl[k].offsetWidth; hudEl[k].classList.add('flash'); }
       }
+      board.className = board.className.replace(/\bpos-\w+/, 'pos-' + (s.boardPos || C.boardPos || 'bl')); // step.boardPos: 이 단계만 카드 자리를 바꾼다
       renderBoard(s.board);
       renderNarr(i);
       [...rail.children].forEach((li, k) => { li.classList.toggle('on', k === i); li.classList.toggle('done', k < i); });
@@ -257,17 +267,27 @@
     function api(my) {
       return {
         alive: () => my === token,
+        step: C.steps[cur], index: cur, // 지금 단계 객체와 번호
+        scene, // build() 가 돌려준 객체 (장면 손잡이)
+        paint: (id, tone) => { if (my === token) ISO.paint(N[id], tone); }, // 노드 다시 칠하기
+        dashed: (id, on, tone) => { if (my === token) ISO.dashed(N[id], on, tone); }, // 노드 점선↔실선
         wait: (ms) => new Promise((r) => setTimeout(r, ms)),
         shoot: (o) => (my === token ? F.shoot(o) : Promise.resolve()),
-        show: (id) => { if (my === token) { T[id].style.transitionDelay = '0ms'; T[id].classList.remove('off'); } },
+        show: (id) => { if (my === token) { T[id].style.transitionDelay = '0ms'; T[id].classList.remove('off'); T[id]._fit(); } },
         hide: (id) => { if (my === token) T[id].classList.add('off'); },
         burst: (at, cls) => { const [x, y] = P(...at); const c = el('circle', { class: 'burst ' + (cls || ''), cx: x, cy: y, r: 16 }, L.fx); setTimeout(() => c.remove(), 800); },
         set: (vals, ms = 900) => { if (my === token) V.go(vals, ms, now()); },
         node: (id, on) => { if (my === token) N[id].classList.toggle('off', !on); },
         flow: (id, on = true) => { if (my === token) { if (on && FLOW[id]) F.set(id, typeof on === 'object' ? { ...FLOW[id], ...on } : FLOW[id]); else F.set(id, null); } },
-        say: (id, text) => { if (my === token) { const g = T[id]; if (g._orig == null) g._orig = [...g.querySelectorAll('tspan')].map((x) => x.textContent).join('\n'); g._say(text); } }, // 다음 단계에서 원래 글로 돌아간다
+        say: (id, text, tone) => { if (my === token) { const g = T[id]; if (tone) { if (g._origTone == null) g._origTone = ['bad', 'brand', 'mute'].filter((c) => g.classList.contains(c)).join(' '); g.classList.remove('bad', 'brand', 'mute'); if (tone !== 'plain') g.classList.add(tone); } if (g._orig == null) g._orig = [...g.querySelectorAll('tspan')].map((x) => x.textContent).join('\n'); g._say(text); } }, // 다음 단계에서 원래 글로 돌아간다
         // mover 를 지금 자리에서 to([dx,dy,dz])까지 ms 동안 미끄러지게 옮긴다 (끝나면 resolve)
-        slide: (m, to, ms = 700) => new Promise((res) => {
+        slide: (m, to, ms = 700) => Array.isArray(to[0]) // 점 여러 개면 길이에 비례해 차례로 옮긴다
+          ? (async () => {
+              const pts = [(m.pos || [0, 0, 0]).slice(), ...to], d = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1], (b[2] || 0) - (a[2] || 0));
+              const total = pts.slice(1).reduce((s, p, i) => s + d(pts[i], p), 0) || 1;
+              for (let i = 1; i < pts.length; i++) { if (my !== token) return; await api(my).slide(m, pts[i], ms * d(pts[i - 1], pts[i]) / total); }
+            })()
+          : new Promise((res) => {
           const from = (m.pos || [0, 0, 0]).slice(), t0 = performance.now(), e = (k) => 1 - Math.pow(1 - k, 3);
           const f = (now) => {
             if (my !== token) return res();
