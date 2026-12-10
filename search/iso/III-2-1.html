@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kNN 실전 — ES·pgvector·FAISS · Search</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Search III-2-1. kNN 실전 — 임베딩 모델(왼쪽 위)이 만든 q_vec 하나를 Elasticsearch · pgvector · FAISS 세 집에 차례로 보낸다 */
+(() => {
+  const { P, el, box, cyl, pawn, link, paint, faceText } = ISO;
+
+  // 기존 챕터의 코드 (search/part3/III-2-1.html 에서 그대로)
+  const CODE = {
+      'knn_three_ways.py (지형)': ["\"\"\"","knn_three_ways.py — 같은 벡터를 세 개의 집에 태운다","  1) Elasticsearch  : 검색엔진 (렉시컬과 한 인덱스)","  2) pgvector       : DB 확장  (기존 Postgres 에)","  3) FAISS          : 라이브러리 (직접 조립)","내부는 대개 같은 HNSW. 차이는 \"어디에 두느냐\" 다.","\"\"\"","","from sentence_transformers import SentenceTransformer","","# 공통: 임베딩 모델 하나로 문서·질의를 같은 공간의 벡터로","model = SentenceTransformer(\"intfloat/multilingual-e5-small\")  # 384차원","","DOCS = [","    \"가벼운 13인치 노트북 갤럭시북\",","    \"게이밍 노트북 RTX 4060\",","    \"노트북 거치대 알루미늄\",","    \"무선 마우스 로지텍\",","]","doc_vecs = model.encode(DOCS, normalize_embeddings=True)  # (4, 384)","","query = \"가벼운 노트북\"","q_vec = model.encode(query, normalize_embeddings=True)   # (384,)","","# 이 q_vec 하나를 놓고 —","#   ES 는 knn 쿼리로, pgvector 는 <-> 연산자로,","#   FAISS 는 index.search 로 \"가장 가까운 문서\"를 찾는다.","# 아래 단계들에서 셋을 차례로 조립한다."],
+      'mappings.json': ["// mappings.json — Elasticsearch 벡터 검색 설정","// (1) 매핑: dense_vector 필드를 렉시컬 필드 옆에 둔다","{","  \"mappings\": {","    \"properties\": {","      \"name\":     { \"type\": \"text\" },       // 렉시컬(BM25)","      \"category\": { \"type\": \"keyword\" },    // 필터용","      \"embedding\": {","        \"type\": \"dense_vector\",","        \"dims\": 384,","        \"index\": true,","        \"similarity\": \"cosine\"              // HNSW 로 색인","      }","    }","  }","}","","// (2) 색인: 상품 필드 + 임베딩을 한 문서에","// PUT /products/_doc/1","// { \"name\": \"갤럭시북\", \"category\": \"laptop\",","//   \"embedding\": [0.12, -0.03, ...] }","","// (3) 검색: knn + filter (pre-filter) 한 방에","// POST /products/_search","// {","//   \"knn\": {","//     \"field\": \"embedding\",","//     \"query_vector\": [0.11, -0.02, ...],","//     \"k\": 5, \"num_candidates\": 100,","//     \"filter\": { \"term\": { \"category\": \"laptop\" } }","//   }","// }","// → 같은 인덱스의 BM25 쿼리와 합치면 하이브리드(Part Ⅳ)"],
+      'pgvector.sql': ["-- pgvector.sql — Postgres 를 그대로 벡터 검색엔진으로","","-- (1) 설정: 확장 켜고 벡터 컬럼 추가","CREATE EXTENSION IF NOT EXISTS vector;","ALTER TABLE products ADD COLUMN emb vector(384);","","-- (2) 색인: HNSW (빠른 검색) vs IVFFlat (가벼운 빌드)","CREATE INDEX ON products","  USING hnsw (emb vector_cosine_ops);   -- 규모 크면 기본","-- USING ivfflat (emb vector_cosine_ops) WITH (lists=100);","","-- (3) 검색: <-> (L2), <=> (코사인) 로 ORDER BY","SELECT id, name, emb <=> $1 AS dist","FROM products","ORDER BY emb <=> $1        -- 최근접 이웃 = kNN","LIMIT 5;","","-- (4) 진짜 강점: JOIN·필터와 한 쿼리로 결합","--   \"이 사용자 주문 이력과 비슷하고, 재고 있는 상품\"","SELECT p.id, p.name, p.price, s.stock,","       p.emb <=> $1 AS dist","FROM products p","JOIN stock s ON s.product_id = p.id","WHERE s.stock > 0                 -- 관계형 필터 그대로","ORDER BY p.emb <=> $1","LIMIT 5;","--   벡터와 업무 데이터가 같은 트랜잭션 안에 산다.","--   수억 벡터·초당 수천 질의로 가면 한 대의 한계 → FAISS 신호"],
+      'knn_three_ways.py (FAISS 조립)': ["\"\"\"FAISS — 라이브러리를 직접 조립해 서빙까지 책임진다.\"\"\"","import numpy as np","import faiss","","d = 384                         # 차원","doc_vecs = doc_vecs.astype(\"float32\")","faiss.normalize_L2(doc_vecs)    # 코사인 = 정규화 후 내적","","# (1) 인덱스 타입 선택 (III-1-2 의 그 타입들)","#   Flat  : 정확·느림 / HNSW : 균형 / IVF-PQ : 초대규모·압축","nlist, m, nbits = 256, 32, 8","quantizer = faiss.IndexFlatIP(d)","index = faiss.IndexIVFPQ(quantizer, d, nlist, m, nbits)","index.train(doc_vecs)           # IVF·PQ 는 학습이 필요","index.add(doc_vecs)","","# (2) GPU 가속 — 수억 벡터에서 수 ms","# res = faiss.StandardGpuResources()","# index = faiss.index_cpu_to_gpu(res, 0, index)","","# (3) 검색: search(query, k)","index.nprobe = 32               # 정확도 vs 속도 다이얼","q = q_vec.astype(\"float32\").reshape(1, -1)","faiss.normalize_L2(q)","scores, ids = index.search(q, k=5)","print(ids[0])                   # 문서 인덱스 배열","","# (4) 직접 해야 하는 것 — 서버가 아니므로","faiss.write_index(index, \"products.faiss\")  # 영속화","# index = faiss.read_index(\"products.faiss\") # 로딩","#   + API 서버, 필터링, id↔메타 매핑, 증분 갱신 전부 수작업","#   FAISS 는 \"가장 빠른 kNN 부품\", 제품화는 개발자 몫."],
+      'knn_three_ways.py (결정 + 3-way 벤치)': ["\"\"\"같은 데이터로 세 도구를 돌려 감을 잡는 3-way 비교.\"\"\"","","# ── 선택 기준을 코드 주석으로 요약 ──","DECISION = {","    \"규모\":       {\"es\": \"~수천만\", \"pg\": \"~수백만\", \"faiss\": \"수억+\"},","    \"기존 스택\":  {\"es\": \"ES 검색중\", \"pg\": \"Postgres중\", \"faiss\": \"인프라팀\"},","    \"하이브리드\": {\"es\": \"◎한 인덱스\", \"pg\": \"△FTS별도\", \"faiss\": \"✗자작\"},","    \"운영 부담\":  {\"es\": \"클러스터\", \"pg\": \"DB에얹힘\", \"faiss\": \"서빙자작\"},","}","","# ── 같은 q_vec 로 3-way 결과 비교 (개념 벤치) ──","def bench(name, search_fn):","    import time","    t = time.perf_counter()","    ids = search_fn(q_vec, k=5)","    ms = (time.perf_counter() - t) * 1000","    print(f\"{name:10s} top5={ids}  {ms:.1f}ms\")","","bench(\"ES\",       es_knn)        # knn 쿼리 (filter 결합 가능)","bench(\"pgvector\", pg_knn)        # ORDER BY emb <=> q (JOIN 가능)","bench(\"FAISS\",    faiss_knn)     # index.search (가장 빠름)","#  → top5 는 대체로 같다(같은 HNSW/근접). 차이는 주변 능력:","#     ES=하이브리드, pg=JOIN, FAISS=규모/속도","","# 시나리오 기본값:","#   MVP → pgvector / 검색서비스 → ES / 초대규모추천 → FAISS","#   벡터가 중심이 되면 → 전용 벡터DB(Milvus·Qdrant)","# 다음 장: 이 벡터를 만드는 임베딩 모델 선택."],
+  };
+  const K1 = 'knn_three_ways.py (지형)', MJ = 'mappings.json', PS = 'pgvector.sql', K2 = 'knn_three_ways.py (FAISS 조립)', K3 = 'knn_three_ways.py (결정 + 3-way 벤치)';
+
+  // 세계 좌표의 주요 위치
+  const Q0 = [-205, 22];
+  const ENC = { x: -140, y: -45, w: 50, d: 50 };
+  const OUT = [-86, -20], BUS = 128;
+  const ES = { x: 40, y: -70, w: 110, d: 90 };
+  const PGC = [290, -40];
+  const ROWS = [0, 1, 2, 3].map((k) => 30 + k * 17);
+  const FA = { x: 470, y: -50, w: 110, d: 110 };
+  const toBus = (x, yEnd) => [OUT, [-60, -20], [-60, BUS], [x, BUS], [x, yEnd]];
+  const R = { es: toBus(95, 24), pg: toBus(290, 100), fa: toBus(525, 64), enc: [Q0, [-120, 22]] };
+
+  const ALL = ['user', 'enc', 'es', 'pg', 'fa', 'bus'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Search', topicId: 'search', part: 'Part III 벡터 검색', id: 'III-2-1', kick: 'Part III · 벡터 검색 · 챕터 3 / 4',
+      title: 'kNN 실전 — ES·pgvector·FAISS', sub: '같은 벡터 하나를 검색엔진, DB 확장, 라이브러리에 태워 본다.',
+      chips: ['실무'], back: '../index.html', old: '../part3/III-2-1.html', next: './III-2-2.html',
+    },
+    hud: [
+      { k: 'dims', label: '벡터 차원', fmt: 'int' },
+      { k: 'k', label: '돌려받을 개수 k', fmt: 'int' },
+      { k: 'cand', label: 'ES num_candidates', fmt: 'int' },
+      { k: 'np', label: 'FAISS nprobe', fmt: 'int' },
+    ],
+    init: { dims: 0, k: 0, cand: 0, np: 0, filt: 0, join: 0 },
+    viewBox: [-262, -185, 1000, 560],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '질의 · q_vec'], ['#a3e1d5', '임베딩'], ['#c2d5f7', 'Elasticsearch'], ['#d9ccf4', 'Postgres'], ['#f8bdbd', '제외 · 품절']],
+    code: CODE,
+    learn: [['세 선택지의 차이와 공통점', 0], ['ES dense_vector와 knn filter', 2], ['pgvector 연산자와 필터 함정', 4], ['FAISS 조립과 고르는 기준', 7]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const dot = (par, p, r, fill) => { const [x, y] = P(...p); return el('circle', { cx: x, cy: y, r, fill, stroke: '#262a31', 'stroke-width': 1.1 }, par); };
+      // 작은 HNSW 그래프 (집마다 위에 띄운다)
+      const mini = (par, cx, cy, z) => {
+        const pts = [[-26, -10], [-6, -24], [18, -14], [-14, 14], [10, 12], [28, 10]].map(([a, b]) => [cx + a, cy + b, z]);
+        [[0, 1], [1, 2], [0, 3], [3, 4], [1, 4], [2, 5], [4, 5], [2, 4]].forEach(([a, b]) => link(par, [pts[a], pts[b]]));
+        pts.forEach((p) => dot(par, p, 3.4, '#a3e1d5'));
+      };
+
+      // 연결선: 모델 → 아래 버스 → 세 집
+      const bus = node('bus', el('g', { class: 'n' }, L.link));
+      link(bus, [OUT, [-60, -20], [-60, BUS], [525, BUS]]);
+      [[95, 24], [290, 100], [525, 64]].forEach(([x, y]) => link(bus, [[x, BUS], [x, y]]));
+      link(node('joinLink', el('g', { class: 'n' }, L.link)), [[350, 62, 12], [370, 62, 12]]);
+
+      spot('enc', [-120, -20], 58); spot('es', [95, -25], 80); spot('pg', [320, 20], 110); spot('fa', [525, 5], 85);
+
+      node('user', pawn(el('g', { class: 'n' }, L.node), { x: Q0[0], y: Q0[1] }));
+      const enc = node('enc', el('g', { class: 'n' }, L.node));
+      const eb = box(enc, { ...ENC, h: 40, tone: 'app' });
+      faceText(eb, { at: [ENC.x + 4, ENC.y + ENC.d, 15], face: 'left', text: 'e5-small', size: 11 });
+
+      // Elasticsearch: 인덱스 한 개에 필드 서랍 셋 + 위에 문서 4건
+      const es = node('es', el('g', { class: 'n' }, L.node));
+      const DR = [['name · text', 'mute'], ['category', 'user'], ['embedding', 'cache']];
+      DR.forEach(([t, tone], k) => { const g = box(es, { ...ES, h: 22, z: k * 22, tone, noShadow: k > 0 }); faceText(g, { at: [ES.x + 8, ES.y + ES.d, k * 22 + 7], face: 'left', text: t, size: 11 }); });
+      const docs = [[52, -60], [96, -60], [52, -20], [96, -20]].map(([x, y]) => box(es, { x, y, w: 30, d: 30, h: 9, z: 66, tone: 'cache', noShadow: true }));
+
+      // Postgres: 원통 + products 표(emb 열) + stock 표
+      const pg = node('pg', el('g', { class: 'n' }, L.node));
+      cyl(pg, { x: PGC[0], y: PGC[1], r: 44, h: 88, tone: 'db', bands: [0.34, 0.67] });
+      const prow = ROWS.map((y) => { const g = box(pg, { x: 230, y, w: 90, d: 15, h: 12, tone: 'db', noShadow: true }); return g; });
+      const erow = ROWS.map((y) => box(pg, { x: 320, y, w: 30, d: 15, h: 12, tone: 'cache', noShadow: true }));
+      const srow = ROWS.map((y) => box(pg, { x: 370, y, w: 46, d: 15, h: 12, tone: 'ok', noShadow: true }));
+      faceText(prow[3], { at: [236, ROWS[3] + 15, 3], face: 'left', text: 'products', size: 10 });
+      faceText(erow[3], { at: [322, ROWS[3] + 15, 3], face: 'left', text: 'emb', size: 10 });
+      faceText(srow[3], { at: [374, ROWS[3] + 15, 3], face: 'left', text: 'stock', size: 10 });
+
+      // FAISS: 내 서비스(점선 틀) 안의 부품 하나 + 파일
+      const fa = node('fa', el('g', { class: 'n' }, L.node));
+      box(fa, { ...FA, h: 64, dash: true });
+      const chip = box(fa, { x: 500, y: -20, w: 50, d: 50, h: 14, tone: 'cache' });
+      faceText(chip, { at: [504, 30, 4], face: 'left', text: 'faiss', size: 11 });
+      const file = node('file', el('g', { class: 'n' }, L.node));
+      const fg = box(file, { x: 610, y: -20, w: 34, d: 44, h: 9, tone: 'mute' });
+      faceText(fg, { at: [613, 24, 2], face: 'left', text: '.faiss', size: 9 });
+
+      // 세 집 모두 안에는 HNSW
+      const hn = node('hnsw', el('g', { class: 'n' }, L.node));
+      mini(hn, 95, -25, 112); mini(hn, 290, -40, 124); mini(hn, 525, 5, 100);
+
+      // 꼬리표
+      tag('esT', { at: [ES.x, ES.y, 66], text: '검색엔진 · Elasticsearch', dx: -40, dy: -50 });
+      tag('pgT', { at: [PGC[0], PGC[1] - 44, 88], text: 'DB 확장 · pgvector', dx: 30, dy: -46 });
+      tag('faT', { at: [FA.x + FA.w, FA.y, 64], text: '라이브러리 · FAISS', dx: -20, dy: -70 });
+      tag('same', { at: [290, -40, 124], text: '안은 대개 같은 HNSW', dx: -70, dy: -76, hand: true, tone: 'brand' });
+      tag('model', { at: [ENC.x + ENC.w, ENC.y + 25, 30], text: 'multilingual-e5-small · 384차원', dx: 150, dy: -20, tone: 'mono' });
+      tag('qText', { at: [Q0[0], Q0[1], 26], text: '"가벼운 노트북"', dx: 50, dy: -44, tone: 'mono' });
+      tag('dv', { at: [ES.x + ES.w, ES.y + ES.d, 55], text: 'dense_vector · dims 384 · cosine', dx: 70, dy: 70, tone: 'mono' });
+      tag('kw', { at: [ES.x, ES.y + ES.d, 33], text: 'keyword (필터용)', dx: -110, dy: 20, tone: 'mute' });
+      tag('filter', { at: [ES.x + 72, ES.y + 30, 75], text: 'filter: category = laptop', dx: 10, dy: -70, tone: 'mono' });
+      tag('out2', { at: [111, -5, 75], text: '액세서리 제외', dx: 90, dy: -26, tone: 'bad' });
+      tag('hyb', { at: [ES.x, ES.y + ES.d, 11], text: '같은 인덱스의 BM25와 합치면 하이브리드', dx: -110, dy: 52, tone: 'mute' });
+      tag('ext', { at: [PGC[0], PGC[1] - 44, 88], text: 'CREATE EXTENSION vector', dx: 30, dy: -46, tone: 'mono' });
+      tag('embCol', { at: [335, 30, 12], text: 'emb vector(384) · hnsw', dx: 70, dy: -70, tone: 'brand mono' });
+      tag('op', { at: [PGC[0], PGC[1] - 44, 88], text: 'ORDER BY emb <‌=‌> $1 LIMIT 5', dx: 30, dy: -46, tone: 'mono' });
+      tag('sold', { at: [416, ROWS[2] + 15, 12], text: 'stock = 0 → 제외', dx: 70, dy: 30, tone: 'bad' });
+      tag('fewer', { at: [PGC[0], PGC[1] - 44, 88], text: '후보 40개 뽑고 → WHERE', dx: 30, dy: -46, tone: 'bad mono' });
+      tag('scale', { at: [290, 100, 0], text: '수억 · 초당 수천 질의면 한계', dx: 40, dy: 90, tone: 'mute' });
+      tag('ivfpq', { at: [550, -20, 14], text: 'IndexIVFPQ · nlist 256 · m 32', dx: 110, dy: -60, tone: 'mono' });
+      tag('train', { at: [500, -20, 14], text: '문서 4건으로는 train 실패', dx: 120, dy: -140, hand: true, tone: 'bad' });
+      tag('ids', { at: [550, 5, 14], text: 'ids만 돌아온다', dx: 80, dy: 50, tone: 'brand' });
+      tag('persist', { at: [644, 2, 9], text: 'write_index → 파일', dx: 50, dy: -60, tone: 'mono' });
+      tag('api', { at: [FA.x, FA.y, 64], text: 'API 서버 · 필터링', dx: -30, dy: -60, tone: 'mute' });
+      tag('meta', { at: [FA.x + FA.w, FA.y + FA.d, 30], text: 'id↔메타 · 증분 갱신', dx: 60, dy: 40, tone: 'mute' });
+      tag('mvp', { at: [PGC[0], PGC[1] - 44, 88], text: 'MVP → pgvector', dx: 30, dy: -46, tone: 'brand' });
+      tag('svc', { at: [ES.x, ES.y, 66], text: '검색 서비스 → ES', dx: -40, dy: -50, tone: 'brand' });
+      tag('big', { at: [FA.x + FA.w, FA.y, 64], text: '초대규모 추천 → FAISS', dx: -20, dy: -70, tone: 'brand' });
+
+      FLOW.toAll = { path: R.es, rate: 0.6, speed: 260, tone: 'user' };
+      FLOW.toPg = { path: R.pg, rate: 0.6, speed: 260, tone: 'user' };
+      FLOW.toFa = { path: R.fa, rate: 0.6, speed: 260, tone: 'user' };
+
+      return {
+        draw(v) {
+          docs.forEach((d, i) => { const t = v.filt > 0.5 && (i === 2 || i === 3) ? 'mute' : 'cache'; if (d._t !== t) { paint(d, t); d._t = t; } });
+          const t2 = v.join > 0.5 ? 'bad' : 'ok', t3 = v.join > 0.5 ? 'mute' : 'db';
+          if (srow[2]._t !== t2) { paint(srow[2], t2); srow[2]._t = t2; paint(prow[2], t3); }
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '세 갈래', title: '벡터를 어디에 둘 것인가',
+        body: ['문서를 벡터로 바꿨다고 검색이 끝나지 않습니다. 그 벡터를 어디에 저장하고 어디서 최근접 이웃을 찾을지가 실전의 첫 갈림길입니다.', '검색엔진(Elasticsearch), DB 확장(pgvector), 라이브러리(FAISS) 셋이 있습니다. 셋 다 안에서는 대개 <b>같은 HNSW</b>를 씁니다. 진짜 질문은 우리 스택이 어디서 출발하느냐입니다.'],
+        code: [K1, 1, 7, [3, 4, 5, 6]],
+        v: { filt: 0, join: 0 }, hudOff: ['dims', 'k', 'cand', 'np'], show: [...ALL, 'hnsw'], tags: ['esT', 'pgT', 'faT', 'same'], spot: null, flows: [],
+        board: { h: '세 갈래', l: 'Elasticsearch  검색엔진\npgvector       DB 확장\nFAISS          라이브러리\n차이는 <span class="hi">어디에 두느냐</span>' } },
+      { g: '원리', nm: '공통 모델', title: '문서와 질의는 같은 모델로 같은 공간에',
+        body: ['어느 쪽을 고르든 문서와 질의는 같은 임베딩 모델로 만들어야 같은 공간의 점이 됩니다. 여기서는 multilingual-e5-small, <b>384차원</b>입니다.', '상품 4건을 encode하면 (4, 384) 행렬, 질의 "가벼운 노트북"은 384차원 벡터 하나가 됩니다. 이 q_vec 하나를 세 곳에 차례로 보냅니다.'],
+        code: [K1, 9, 28, [12, 20, 22, 23, 26, 27]],
+        v: { dims: 384, filt: 0, join: 0 }, hudOff: ['k', 'cand', 'np'], show: ALL, tags: ['model', 'qText'], spot: 'enc', flows: [],
+        board: { h: '같은 공간', l: 'doc_vecs  (4, 384)\nq_vec     (384,)\n※ e5는 원래 query: / passage:\n  접두어를 붙인다 (III-2-2)' },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: R.enc, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          api.burst([-120, -20, 50], 'ok');
+          api.shoot({ path: R.es, tone: 'user', speed: 380 }); api.shoot({ path: R.pg, tone: 'user', speed: 380 }); api.shoot({ path: R.fa, tone: 'user', speed: 380 });
+        } },
+      { g: '해법', nm: 'ES 매핑', title: 'Elasticsearch는 매핑에 벡터 필드를 더한다',
+        body: ['이미 상품 검색을 Elasticsearch로 돌린다면 새 시스템이 필요 없습니다. 기존 매핑에 <b>dense_vector</b> 필드를 더하고 dims, index, similarity를 정합니다.', 'name은 BM25로 찾는 text, category는 필터용 keyword입니다. index: true면 ES가 이 필드에 HNSW 색인을 만들고, 문서를 넣을 때 임베딩 배열을 같은 문서에 함께 담습니다.'],
+        code: [MJ, 1, 21, [6, 7, 9, 10, 11, 12, 20, 21]],
+        v: { dims: 384, filt: 0, join: 0 }, hudOff: ['k', 'cand', 'np'], show: ALL, tags: ['dv', 'kw', 'esT'], spot: 'es', flows: [],
+        board: { h: 'mappings.properties', l: 'name       text      (BM25)\ncategory   keyword   (필터)\nembedding  <span class="hi">dense_vector</span>\n  dims 384 · cosine · index' } },
+      { g: '해법', nm: 'knn + filter', title: 'knn 쿼리에 filter를 붙인다',
+        body: ['knn 쿼리는 field, query_vector, k, num_candidates를 받습니다. num_candidates는 샤드마다 살펴보는 후보 수입니다. 여기서는 100개를 보고 5개를 돌려받습니다.', 'knn 안에 filter를 넣으면 <b>근사 탐색 중에</b> 조건이 적용되어, 거른 뒤에도 k개가 채워집니다. 같은 인덱스의 BM25 쿼리와 합치면 Part IV의 하이브리드 검색이 됩니다.'],
+        code: [MJ, 23, 33, [26, 27, 28, 29, 30, 33]],
+        v: { dims: 384, k: 5, cand: 100, filt: 1, join: 0 }, hudOff: ['np'], show: ALL, tags: ['filter', 'out2', 'hyb'], spot: 'es', flows: [],
+        board: { h: 'POST /products/_search', l: '"knn": { "field": "embedding",\n  "k": 5, "num_candidates": 100,\n  "filter": { "term":\n    { "category": "<span class="hi">laptop</span>" } } }' },
+        run: async (api) => {
+          api.set({ filt: 0 }, 1); api.hide('out2'); await api.wait(400);
+          await api.shoot({ path: R.es, tone: 'user', speed: 330 }); if (!api.alive()) return;
+          api.burst([95, -25, 75], 'ok'); api.set({ filt: 1 }, 200); api.show('out2');
+        } },
+      { g: '해법', nm: 'pgvector', title: 'Postgres에 확장 하나, 컬럼 하나',
+        body: ['이미 Postgres를 쓴다면 CREATE EXTENSION vector 한 줄로 시작합니다. 테이블에 <b>vector(384)</b> 컬럼을 더하고 HNSW 인덱스를 만듭니다.', '코사인 거리로 찾으려면 vector_cosine_ops로 만듭니다. IVFFlat은 빌드가 가볍지만 lists를 정해야 합니다. 공식 문서는 100만 행까지 rows / 1000, 그 이상은 √rows에서 시작하라고 권합니다.'],
+        code: [PS, 3, 10, [4, 5, 8, 9, 10]],
+        v: { dims: 384, filt: 0, join: 0 }, hudOff: ['k', 'cand', 'np'], show: ALL, tags: ['ext', 'embCol'], spot: 'pg', flows: [],
+        board: { h: '설정 두 줄 + 인덱스', l: 'ALTER TABLE products\n  ADD COLUMN emb vector(384);\nCREATE INDEX ON products\n  USING <span class="hi">hnsw</span> (emb vector_cosine_ops);' } },
+      { g: '해법', nm: 'SQL로 kNN', title: 'ORDER BY 거리 + LIMIT이 곧 kNN',
+        body: ['<‌=‌>(코사인 거리)로 정렬하고 LIMIT 5를 걸면 그것이 kNN입니다. <‌-‌>는 L2 거리, <‌#‌>는 음의 내적입니다.', '강점은 벡터가 업무 데이터와 같은 테이블에 있다는 점입니다. 재고 테이블을 JOIN하고 <b>WHERE stock > 0</b>으로 품절을 빼는 일을 한 쿼리로 끝냅니다. 트랜잭션과 백업도 그대로 따라옵니다.'],
+        code: [PS, 12, 26, [13, 15, 16, 20, 23, 24, 25]],
+        v: { dims: 384, k: 5, filt: 0, join: 1 }, hudOff: ['cand', 'np'], show: [...ALL, 'joinLink'], tags: ['op', 'sold'], spot: 'pg', flows: [],
+        board: { h: '한 쿼리 안에', l: 'SELECT p.name, s.stock …\nJOIN stock s ON …\nWHERE s.stock > 0\nORDER BY p.emb <‌=‌> $1 LIMIT 5' },
+        run: async (api) => {
+          api.set({ join: 0 }, 1); api.hide('sold'); await api.wait(400);
+          await api.shoot({ path: R.pg, tone: 'user', speed: 330 }); if (!api.alive()) return;
+          await api.shoot({ path: [[290, 100], [395, 100]], tone: 'db', speed: 200 }); if (!api.alive()) return;
+          api.set({ join: 1 }, 200); api.burst([393, ROWS[2] + 8, 12]); api.show('sold');
+        } },
+      { g: '주의', nm: '필터 함정', title: '근사 인덱스 뒤에 거르면 결과가 모자랄 수 있다',
+        body: ['pgvector는 근사 인덱스로 후보를 뽑은 뒤 WHERE를 적용합니다. HNSW의 hnsw.ef_search 기본값이 40이라, 조건에 10%만 맞으면 평균 4행만 남습니다. 0.8.0부터 <b>iterative scan</b>으로 더 훑게 할 수 있고, 1.0부터는 HNSW에서 기본으로 켜집니다.', '규모도 봐야 합니다. 수억 벡터에 초당 수천 질의가 오면 Postgres 한 대로는 버겁습니다.'],
+        code: [PS, 24, 28, [24, 25, 26, 28]],
+        v: { dims: 384, k: 5, filt: 0, join: 1 }, hudOff: ['cand', 'np'], show: [...ALL, 'joinLink'], tags: ['fewer', 'sold', 'scale'], spot: 'pg', flows: [],
+        board: { h: 'pgvector 0.8.x 에서', l: 'SET hnsw.iterative_scan\n    = relaxed_order;\n또는 hnsw.ef_search 를 올린다\n(1.0 은 HNSW 기본 켜짐)' },
+        run: async (api) => { // 질의 하나 → 후보를 뽑고 WHERE 로 거른 뒤 남은 몇 행만 돌아온다
+          await api.wait(400);
+          await api.shoot({ path: R.pg, tone: 'user', speed: 330 }); if (!api.alive()) return;
+          api.burst([393, ROWS[2] + 8, 12]);
+          for (let k = 0; k < 4; k++) { if (!api.alive()) return; api.shoot({ path: [[290, 100], [290, BUS], [-60, BUS]], tone: 'db', speed: 380 }); await api.wait(260); }
+        } },
+      { g: '해법', nm: 'FAISS 조립', title: 'FAISS는 서버가 아니라 라이브러리',
+        body: ['FAISS는 인덱스를 메모리에 올리고 검색을 아주 빠르게 해 주는 <b>라이브러리</b>입니다. 인덱스 종류도 직접 고릅니다. Flat은 정확하지만 느리고, HNSW는 균형, IVF-PQ는 압축해 초대규모를 다룹니다.', 'IVF-PQ는 centroid와 코드북을 train해야 add할 수 있습니다. 그런데 이 코드처럼 문서 4건으로는 학습이 안 됩니다. nlist=256이면 학습 벡터가 256개는 있어야 해서 faiss가 오류를 냅니다.'],
+        code: [K2, 1, 15, [3, 7, 10, 11, 13, 14, 15]],
+        v: { dims: 384, filt: 0, join: 0 }, hudOff: ['k', 'cand', 'np'], show: ALL, tags: ['faT', 'ivfpq', 'train'], spot: 'fa', flows: [],
+        board: { h: '직접 고르고 학습', l: 'faiss.normalize_L2(doc_vecs)\nIndexIVFPQ(quantizer, d,\n           256, 32, 8)\nindex.train(…) → <span class="bad">4건 &lt; 256</span>' } },
+      { g: '해법', nm: 'search', title: 'search는 번호만 돌려준다',
+        body: ['nprobe로 뒤질 군집 수를 정하고, 질의도 정규화해서 search(q, k=5)를 부릅니다. 돌아오는 것은 점수와 <b>인덱스 번호</b>뿐입니다.', '상품명 같은 메타데이터는 번호로 따로 찾아 붙여야 합니다. index_cpu_to_gpu로 인덱스를 GPU에 올리는 길도 열려 있습니다.'],
+        code: [K2, 17, 26, [19, 22, 24, 25, 26]],
+        v: { dims: 384, k: 5, np: 32, filt: 0, join: 0 }, hudOff: ['cand'], show: ALL, tags: ['ids'], spot: 'fa', flows: [],
+        board: { h: 'index.search', l: 'index.nprobe = 32\nscores, ids = index.search(q, k=5)\nids[0] → <span class="hi">[번호 5개]</span>\n이름·가격은 직접 매핑' },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: R.fa, tone: 'user', speed: 330 }); if (!api.alive()) return;
+          api.burst([525, 5, 14], 'ok');
+          await api.shoot({ path: [[525, 64], [525, BUS], [-60, BUS]], tone: 'cache', speed: 420 });
+        } },
+      { g: '주의', nm: '직접 만들 것', title: '서버가 하던 일을 전부 직접 짠다',
+        body: ['영속화부터 직접 합니다. write_index로 파일에 쓰고 read_index로 읽습니다. 저장·복제·백업을 알아서 해 주는 서버가 없습니다.', 'API 서버, 필터링, id와 메타데이터 매핑, 증분 갱신도 모두 코드로 짜야 합니다. FAISS가 주는 것은 가장 빠른 kNN <b>부품</b>입니다.'],
+        call: ['핵심', '성능이 곧 사업이고, 서빙을 감당할 인프라 팀이 있을 때 FAISS가 빛납니다.'],
+        code: [K2, 28, 32, [29, 30, 31, 32]],
+        v: { dims: 384, k: 5, np: 32, filt: 0, join: 0 }, hudOff: ['cand'], show: [...ALL, 'file'], tags: ['persist', 'api', 'meta'], spot: 'fa', flows: [],
+        board: { h: '서버라면 해 주던 일', l: '저장·복제·백업\nAPI 서버 · 필터링\nid ↔ 메타 매핑\n증분 갱신  → <span class="bad">전부 직접</span>' } },
+      { g: '정리', nm: '결정표', title: '규모·스택·하이브리드·운영으로 고른다',
+        body: ['top5는 세 도구가 대체로 비슷합니다. 갈리는 것은 주변 능력입니다. ES는 하이브리드, pgvector는 JOIN, FAISS는 규모와 속도입니다.', '그래서 MVP는 <b>pgvector</b>, 렉시컬과 벡터가 함께 중요한 검색 서비스는 ES, 초대규모 추천은 FAISS가 기본값입니다. 벡터가 시스템의 중심이 되면 Milvus·Qdrant 같은 전용 벡터 DB로 가는 길도 있습니다.'],
+        call: ['정리', '어느 쪽이 빠른지보다, 지금 스택에 무엇을 덧붙이는 게 가장 싼지를 먼저 묻습니다.'],
+        code: [K3, 3, 28, [5, 6, 7, 8, 22, 23, 26, 27]],
+        v: { dims: 384, k: 5, cand: 100, np: 32, filt: 1, join: 1 }, show: [...ALL, 'joinLink', 'file', 'hnsw'], tags: ['svc', 'mvp', 'big'], spot: null, flows: ['toAll', 'toPg', 'toFa'],
+        board: { h: '네 축 (규모 · 스택 · 하이브리드 · 운영)', l: 'ES     ~수천만 · ES 사용 중\n       하이브리드 ◎ · 클러스터\npg     ~수백만 · PG 사용 중\n       JOIN · DB에 얹힘\nFAISS  수억+ · 서빙 자작' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

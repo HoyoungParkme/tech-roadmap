@@ -22,14 +22,17 @@
      - N[id]: 단계의 show 로 켜고 끄는 노드(g). 꺼지면 위에서 내려오며 나타난다. g 에 class 'n' 이 있어야 움직임이 붙는다.
      - T[id]: 꼬리표. 단계의 tags 에 있으면 차례로 나타난다.
      - S[id]: 바닥 강조 고리. 단계의 spot 하나만 켜진다.
-     - FLOW[id]: { path, rate, speed, tone, back, backTone, size } 패킷 흐름
+     - FLOW[id]: { path, rate, speed, tone, back, backTone, size, front } 패킷 흐름. front: true 면 노드 위에 그린다(상자 사이를 지나도 안 가려짐). path 점은 [x, y] 또는 [x, y, z](공중·판 위로 다님)
    api (run 안에서) = { alive(), wait(ms), shoot({path, tone, speed}), show(tagId), hide(tagId), say(tagId, 글), burst([x,y,z]),
                         set(vals, ms), node(id, on), flow(id, on | {rate, ...덮어쓸 값}) }
      - set 은 넘긴 수치만 바꾸고 나머지는 원래 가던 목표를 이어 간다.
      - flow(id, false) 로 끄고, flow(id) 또는 flow(id, { rate: 3 }) 로 켠다.
    step.hudOff: ['k', ...] — 이 단계에서 계기판 값을 '—'로 끈다(근거 수치가 없는 단계). 값이 null 이어도 '—'.
+   v 의 값은 숫자(트윈), 글자(계기판에 그대로, 트윈 없음), null('—') 모두 된다.
+   step.say: { tagId: '글' } — 이 단계에서만 꼬리표 글을 바꾼다(다른 단계에서는 원래 글).
    부품(iso.js): box({..., z}) 띄운 상자, reshape(g, {h, z}) 높이 바꾸기, paint(g, tone) 다시 칠하기,
-                 faceText(par, {at, face: 'left'|'right'|'top', text, size}) 면 위 글자, tag(...)._say(글)
+                 faceText(par, {at, face: 'left'|'right'|'top', text, size}) 면 위 글자, tag(...)._say(글),
+                 mover(par) 옮길 수 있는 묶음(m.to(dx,dy,dz); 노드로 켜고 끌 땐 node(id, m.outer)), api.burst(at, 'ok'|'warn') 초록·주황 고리
 */
 (function () {
   const { P, el, Flows, Tween, grid } = ISO;
@@ -98,24 +101,32 @@
       node: (id, g) => { N[id] = g; return g; },
     };
     const scene = C.build(ctx) || {};
-    const F = Flows(L.pk);
+    const Fb = Flows(L.pk), Ff = Flows(L.fx); // 바닥 패킷(노드 아래)과 앞 패킷(front: true, 노드 위)
+    const pick = (o) => (o && o.front ? Ff : Fb);
+    const F = {
+      set: (id, o) => { if (o) { pick(o).set(id, o); (o.front ? Fb : Ff).set(id, null); } else { Fb.set(id, null); Ff.set(id, null); } },
+      clearAll: () => { Fb.clearAll(); Ff.clearAll(); },
+      purge: () => { Fb.purge(); Ff.purge(); },
+      shoot: (o) => pick(o).shoot(o),
+      tick: (dt) => { Fb.tick(dt); Ff.tick(dt); },
+    };
     const V = Tween({ ...C.init });
 
     /* 계기판 */
     const hudEl = Object.fromEntries([...document.querySelectorAll('.hc')].map((e) => [e.dataset.k, e]));
     const hudDef = Object.fromEntries((C.hud || []).map((h) => [h.k, h]));
-    function draw() {
+    function draw(dt) {
       const v = V.cur;
       for (const k in hudEl) {
         const h = hudDef[k];
         const off = hudOff.includes(k) || v[k] == null || Number.isNaN(v[k]);
-        const t = off ? '—' : String((typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v));
+        const t = off ? '—' : typeof v[k] === 'string' && typeof h.fmt !== 'function' ? v[k] : String((typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v)); // 글자 값은 그대로
         const vEl = hudEl[k].querySelector('.v');
         if (vEl.innerHTML !== t) { vEl.innerHTML = t; vEl.classList.toggle('txt', /[가-힣]/.test(t.replace(/<[^>]+>/g, ''))); }
-        const tn = h.tone ? h.tone(v[k], v) : '';
+        const tn = !off && h.tone ? h.tone(v[k], v) : ''; // 끈 칸은 색도 끈다
         hudEl[k].classList.toggle('bad', tn === 'bad'); hudEl[k].classList.toggle('good', tn === 'good');
       }
-      if (scene.draw) scene.draw(v);
+      if (scene.draw) scene.draw(v, dt || 0, C.steps[cur]); // dt: 지난 프레임부터 흐른 초, 셋째 인자: 지금 단계 객체(범주형 상태용)
     }
 
     /* 설명 카드 */
@@ -179,6 +190,12 @@
     function setScene(s, instant) {
       svg.classList.toggle('instant', !!instant);
       hudOff = s.hudOff || [];
+      // step.say: { 꼬리표 id: 이 단계에서 보일 글 } — 다른 단계로 가면 원래 글로 돌아간다
+      for (const id in T) {
+        const t = T[id], want = s.say && id in s.say ? String(s.say[id]) : null;
+        if (want !== null) { if (t._orig == null) t._orig = t.textContent ? [...t.querySelectorAll('tspan')].map((x) => x.textContent).join('\n') : ''; t._say(want); }
+        else if (t._orig != null) { t._say(t._orig); t._orig = null; }
+      }
       for (const id in N) N[id].classList.toggle('off', !(s.show || []).includes(id));
       let d = 0;
       for (const id in T) {
@@ -241,7 +258,7 @@
       const dt = Math.min(0.05, (t - last) / 1000); last = t;
       V.tick(t);
       if (!paused) F.tick(dt);
-      draw();
+      draw(paused ? 0 : dt);
       requestAnimationFrame(loop);
     }
     document.getElementById('replay').onclick = replay;

@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>종합 — 상품 검색 시스템 설계 · Search</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Search V-2-2. 종합 — 상품 검색 시스템 설계
+   장면: 사용자 → 검색 API → BM25 색인 · 벡터 색인(병렬) → RRF → 인기도 부스팅 → 리랭커.
+   앞쪽에 질의 유형 분포 띠, 뒤쪽에 자동완성 색인, 앞 왼쪽에 색인 파이프라인(상품 → nori · 임베딩 → 두 색인),
+   오른쪽에 지연 예산 기둥과 폴백 사다리, DB. */
+(() => {
+  const { P, el, box, server, cyl, pawn, link, TONES, faceText } = ISO;
+
+  // 기존 챕터의 코드 (search/part5/V-2-2.html 에서 그대로)
+  const CODE = {
+    "product_search_design.md · §1": ["# 상품 검색 시스템 설계 — 졸업 프로젝트","> LIKE(I-1-1)에서 시작해 하이브리드·운영까지 전 과정을 하나로 조립한다.","","## 1. 요구사항 분석","","### 1.1 검색 요구 (제품팀 요청)","- 상품명/브랜드를 정확히 찾는다        (키워드)","- \"겨울 따뜻한 남자 패딩\" 같은 자연어    (의도/벡터)","- 타이핑 중 자동완성                     (접두 매칭)","- 브랜드·가격대·색상 패싯 필터           (집계)","- 인기 상품이 위로 오는 랭킹             (부스팅)","","### 1.2 질의 유형 분포 (IV-1-1 매트릭스로 번역)","| 유형              | 비중 | 필요 기술            |","|-------------------|-----:|----------------------|","| 상품명·브랜드 정확 | 46%  | BM25 + keyword       |","| 자연어 질의        | 22%  | 벡터 임베딩          |","| 자동완성           | 18%  | ngram / completion   |","| 패싯·필터          | 10%  | aggregation          |","| 오타·변형          |  4%  | fuzzy / 동의어 사전   |","","### 1.3 성공 지표 (V-1-1) — 착수 전에 못 박는다","- nDCG@10 ≥ 0.62   (관련도 순위 품질)","- CTR@5   ≥ 0.34   (상위 노출 클릭률)","- zero-result ≤ 3% (결과 0건)","- p95 지연 ≤ 250ms (사용자 체감 속도)","","> 지표 없는 검색 개선은 감상일 뿐이다. 숫자로 증명한다."],
+    "product_search_design.md · §2": ["## 2. 색인 설계","","### 2.1 상품 문서 스키마 (멀티필드 — V-1-2)","```json","\"name\": {","  \"type\": \"text\", \"analyzer\": \"nori\",   // 형태소: \"패딩을\"→\"패딩\"","  \"fields\": {","    \"kw\":   { \"type\": \"keyword\" },       // 정확·정렬","    \"ngram\":{ \"type\": \"text\",            // 자동완성 접두","              \"analyzer\": \"edge_ngram\" }","  }","},","\"brand\":       { \"type\": \"keyword\" },     // 패싯·정확","\"desc_vector\": { \"type\": \"dense_vector\",  // 자연어 의도","                 \"dims\": 768 },           // 모델: III-2-2 선택","\"category\":    { \"type\": \"keyword\" },     // 패싯","\"price\":       { \"type\": \"integer\" },","\"popularity\":  { \"type\": \"float\" }        // 부스팅 신호","```","","### 2.2 색인 파이프라인","  상품 등록 → (분석: nori 토큰화) + (임베딩: desc→벡터)","           → 이중 색인(렉시컬 + 벡터) 동시 저장","","> 임베딩은 비싸다 → desc 가 바뀔 때만 재계산(해시 비교).","> 브랜드를 text 로만 두면 패싯 집계 불가 → keyword 필수."],
+    "product_search.py": ["\"\"\"product_search.py — 질의 파이프라인 조립 (핵심 구현 스케치).\"\"\"","from elasticsearch import Elasticsearch","","es = Elasticsearch(\"http://localhost:9200\")","","","def search(query: str, embed, top_k: int = 20) -> list[dict]:","    \"\"\"하이브리드 검색: BM25 + 벡터 → RRF → 부스팅 → (조건부) 리랭크.\"\"\"","    qvec = embed(query)                      # 자연어 의도 임베딩","","    body = {","        \"size\": top_k,","        \"query\": {                           # (1) BM25 렉시컬","            \"function_score\": {              # (3) 인기도·신상품 부스팅","                \"query\": {\"multi_match\": {","                    \"query\": query,","                    \"fields\": [\"name^3\", \"name.kw^5\", \"brand^4\"],","                }},","                \"field_value_factor\": {","                    \"field\": \"popularity\", \"modifier\": \"log1p\",","                },","            }","        },","        \"knn\": {                             # (2) 벡터 ANN","            \"field\": \"desc_vector\", \"query_vector\": qvec,","            \"k\": 50, \"num_candidates\": 200,","        },","        \"rank\": {\"rrf\": {}},                 # (2.5) RRF 융합","        \"aggs\": {                            # (4) 패싯 집계","            \"brand\": {\"terms\": {\"field\": \"brand\"}},","            \"price\": {\"histogram\": {\"field\": \"price\", \"interval\": 50000}},","        },","    }","    hits = es.search(index=\"products\", body=body)[\"hits\"][\"hits\"]","","    if is_top_query(query):                   # (5) 상위 질의만 리랭크","        hits = rerank(query, hits)            # cross-encoder (지연 예산)","    return hits"],
+    "product_search.py · 운영": ["\"\"\"운영 — 골든셋 평가 러너 & 장애 폴백 사다리.\"\"\"","import math","","","def dcg(rels: list[float]) -> float:","    return sum(r / math.log2(i + 2) for i, r in enumerate(rels))","","","def ndcg_at_k(ranked_ids, judged: dict, k: int = 10) -> float:","    \"\"\"골든셋으로 관련도 순위 품질을 측정 (V-1-1 지표).\"\"\"","    gains = [judged.get(d, 0) for d in ranked_ids[:k]]","    ideal = sorted(judged.values(), reverse=True)[:k]","    return dcg(gains) / dcg(ideal) if dcg(ideal) else 0.0","","","def evaluate(golden: list[dict]) -> float:","    \"\"\"매일 CI 에서 실행 → nDCG 회귀를 잡는다.\"\"\"","    scores = [ndcg_at_k(search_ids(g[\"q\"]), g[\"judged\"]) for g in golden]","    return sum(scores) / len(scores)","","","def search_with_fallback(query: str, embed):","    \"\"\"폴백 사다리: 검색 다운은 사이트 다운이다.\"\"\"","    try:","        return search(query, embed)            # 정상: 하이브리드+리랭크","    except RerankerError:","        return search(query, embed, rerank=False)   # BM25+벡터","    except VectorError:","        return bm25_only(query)                # BM25-only","    except ElasticsearchError:","        return db_popular_products()           # 최후: DB 인기순","","","if __name__ == \"__main__\":","    assert evaluate(load_golden()) >= 0.62    # 지표 게이트"],
+    "product_search_design.md · §5": ["## 5. 졸업 정리 — 전 과정 종합","","### 5.1 우리가 지나온 지도","```","LIKE 풀스캔 ─▶ 역색인 ─▶ BM25 ─▶ 벡터 ─▶ 하이브리드 ─▶ 운영"," (I-1-1)     (속도)   (관련도) (의미)   (융합)      (지속)","```","","### 5.2 이 설계 문서가 종합하는 것","- §1 요구를 질의 분포로 번역, 지표를 먼저 못 박음","- §2 멀티필드+벡터+패싯 스키마, 이중 색인 파이프라인","- §3 자동완성→하이브리드→부스팅→리랭크→패싯, 지연 예산","- §4 골든셋·로그루프·사전·재색인 캘린더, 폴백 사다리","","### 5.3 다음 학습 경로","- elasticsearch : 도구를 실전 운영 규모로 심화","- vector-db     : 대규모 임베딩 저장·검색","- rag           : 검색 결과를 LLM 근거로 (검색+생성)","","> 핵심 한 문장:",">   \"이 검색기가 RAG 의 심장이다.\"",">   LLM 에 정확한 근거 문서를 골라 넣는 일이 곧 검색이고,",">   이제 그 심장을 처음부터 끝까지 설계할 수 있다.","","# ── 졸업을 축하합니다 🎓 ──"],
+  };
+
+  // 세계 좌표
+  const API = { x: -470, y: -38, w: 56, d: 56 };
+  const AUTO = { x: -470, y: -112, w: 50, d: 40 };
+  const BM = { x: -320, y: -120, w: 86, d: 60 }, VEC = { x: -320, y: 40, w: 86, d: 60 };
+  const RRF = { x: -180, y: -30 }, BOOST = { x: -90, y: -30 }, RR = { x: 0, y: -30 }, FAC = { x: -180, y: 70 };
+  const DOC = { x: -530, y: 150, w: 70, d: 46 }, ANZ = { x: -400, y: 128 }, EMB = { x: -400, y: 188 };
+  const BUD = { x: 150, y: 40 }, BS = 0.9;                // 지연 예산 기둥 (1ms = 0.9)
+  const MS = [15, 40, 55, 10, 12, 70, 20];                // 자동완성 · BM25 · 벡터 · RRF · 부스팅 · 리랭커 · 패싯
+  const MS_T = ['ok', 'app', 'db', 'cache', 'user', 'cache', 'mute'];
+  const MIX = [[46, 'app'], [22, 'db'], [18, 'ok'], [10, 'user'], [4, 'bad']];
+  const LAD = { x: 150, y: 160 }, DB = { x: 380, y: 183 };
+  const TGT = { ndcg: 0.62, ctr: 0.34, zr: 3 };
+  const ZERO = { ndcg: 0, ctr: 0, zr: 0, lat: 0, b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0, b6: 0, rrDown: 0, vecDown: 0, esDown: 0 };
+  const V = (o) => ({ ...ZERO, ...o });
+  const FULLB = { b0: 1, b1: 1, b2: 1, b3: 1, b4: 1, b5: 1, b6: 1, lat: 222 };
+  const CORE = ['users', 'api', 'links'];
+  const IDX = ['bm', 'vec'];
+  const QP = [...CORE, ...IDX, 'rrf', 'boost', 'rr', 'qLinks'];
+  const ING = ['doc', 'anz', 'emb', 'ingLinks'];
+
+  const paintT = (g, t) => { const f = g._faces; f.top.setAttribute('fill', t[0]); f.left.setAttribute('fill', t[1]); f.right.setAttribute('fill', t[2]); };
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Search', topicId: 'search', part: 'Part V 현장 투입', id: 'V-2-2', kick: 'Part V · 현장 투입 · 챕터 4 / 4',
+      title: '종합 — 상품 검색 시스템 설계', sub: '배운 부품을 요구 분포에 맞춰 지연 예산 안에 조립한다.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-2-2.html',
+    },
+    hud: [
+      { k: 'ndcg', label: 'nDCG@10 목표', fmt: (v) => '≥ ' + v.toFixed(2) },
+      { k: 'ctr', label: 'CTR@5 목표', fmt: (v) => '≥ ' + v.toFixed(2) },
+      { k: 'zr', label: 'zero-result 목표', fmt: (v) => '≤ ' + Math.round(v) + '<small>%</small>' },
+      { k: 'lat', label: '지연 예산 (p95 ≤ 250ms)', fmt: (v) => Math.round(v) + '<small>/ 250ms</small>', tone: (v) => (v > 250 ? 'bad' : v > 200 ? 'good' : '') },
+    ],
+    init: V({}),
+    viewBox: [-640, -350, 975, 670],
+    boardPos: 'tr',
+    legend: [['#fde0a8', '질의 · 상품 등록'], ['#c2d5f7', '렉시컬(BM25)'], ['#d9ccf4', '벡터'], ['#a3e1d5', 'RRF · 리랭커'], ['#c5e9b7', '자동완성'], ['#f8bdbd', '장애']],
+    code: CODE,
+    learn: [['요구를 질의 분포와 지표로 번역하기', 1], ['멀티필드 + 벡터 이중 색인', 3], ['하이브리드 질의 조립과 지연 예산', 7], ['운영 캘린더와 폴백 사다리', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const flat = (par, o) => box(par, { ...o, noShadow: true });
+      // 이름 붙은 상자: 상자와 면 글자를 한 묶음(g)에 넣어 함께 켜고 끈다
+      const named = (par, o, text, size = 10) => { const g = el('g', { class: 'n' }, par); const b = box(g, o); faceText(g, { at: [o.x + 4, o.y + o.d, (o.z || 0) + 6], face: 'left', text, size }); g._faces = b._faces; return g; };
+
+      // 연결선
+      const lk = node('links', el('g', { class: 'n' }, L.link));
+      link(lk, [[-540, -10], [API.x, -10]]);
+      const qLinks = node('qLinks', el('g', { class: 'n' }, L.link));
+      link(qLinks, [[API.x + API.w, -10], [-370, -10], [-370, -90], [BM.x, -90]]);
+      link(qLinks, [[-370, -10], [-370, 70], [VEC.x, 70]]);
+      link(qLinks, [[BM.x + BM.w, -90], [-205, -90], [-205, -8], [RRF.x, -8]]);
+      link(qLinks, [[VEC.x + VEC.w, 70], [-205, 70], [-205, -8]]);
+      link(qLinks, [[RRF.x + 44, -8], [RR.x, -8]]);
+      const facLink = node('facLink', el('g', { class: 'n' }, L.link));
+      link(facLink, [[RRF.x + 22, 14], [RRF.x + 22, FAC.y]], 'soft');
+      const autoLink = node('autoLink', el('g', { class: 'n' }, L.link));
+      link(autoLink, [[-560, -30], [-560, -92], [AUTO.x, -92]], 'soft');
+      const ingLinks = node('ingLinks', el('g', { class: 'n' }, L.link));
+      link(ingLinks, [[DOC.x + DOC.w, 173], [-428, 173], [-428, 146], [ANZ.x, 146]]);
+      link(ingLinks, [[-428, 173], [-428, 206], [EMB.x, 206]]);
+      link(ingLinks, [[ANZ.x + 44, 146], [-345, 146], [-345, -75], [BM.x, -75]]);
+      link(ingLinks, [[EMB.x + 44, 206], [-277, 206], [-277, VEC.y + VEC.d]]);
+      const dbLink = node('dbLink', el('g', { class: 'n' }, L.link));
+      link(dbLink, [[-442, 18], [-442, 246], [DB.x, 246], [DB.x, DB.y + 26]], 'dash');
+
+      spot('mix', [-485, 65], 110); spot('idx', [-277, -10], 130); spot('rrf', [-115, -8], 110); spot('ing', [-460, 175], 100);
+      spot('bud', [BUD.x + 22, BUD.y + 22], 50); spot('lad', [LAD.x + 100, LAD.y + 23], 120); spot('rr', [RR.x + 22, RR.y + 22], 44);
+
+
+      // 사용자
+      const users = node('users', el('g', { class: 'n' }, L.node));
+      [[-575, -25], [-555, -5], [-575, 15]].forEach(([x, y]) => pawn(users, { x, y }));
+
+      // 자동완성 색인, 검색 API
+      node('auto', named(L.node, { ...AUTO, h: 24, tone: 'ok' }, '자동완성', 10));
+      node('api', server(L.node, { ...API, h: 64, tone: 'app' }));
+      // 질의 유형 분포 띠 (1% = 2)
+      const mix = node('mix', el('g', { class: 'n' }, L.node));
+      let mx = -600;
+      MIX.forEach(([p, tone]) => { box(mix, { x: mx, y: 50, w: p * 2, d: 30, h: 12, tone, noShadow: mx > -600 }); mx += p * 2; });
+
+      // 색인 파이프라인
+      node('doc', named(L.node, { ...DOC, h: 16, tone: 'user' }, '상품 등록', 11));
+      node('anz', named(L.node, { ...ANZ, w: 44, d: 36, h: 26, tone: 'app' }, 'nori', 10));
+      node('emb', named(L.node, { ...EMB, w: 44, d: 36, h: 26, tone: 'db' }, 'embed', 10));
+
+      // 두 색인: BM25(층층이 쌓인 역색인), 벡터(점들이 이어진 그래프 판)
+      const bmG = node('bm', el('g', { class: 'n' }, L.node));
+      const bmB = [0, 1, 2].map((k) => box(bmG, { ...BM, h: 13, z: k * 15, tone: 'app', noShadow: k > 0 }));
+      faceText(bmG, { at: [BM.x + 6, BM.y + BM.d, 16], face: 'left', text: 'BM25 · 역색인', size: 10 });
+      const vecG = node('vec', el('g', { class: 'n' }, L.node));
+      const vecB = [box(vecG, { ...VEC, h: 30, tone: 'db' })];
+      const dots = [[14, 12], [40, 20], [66, 10], [24, 42], [56, 46], [74, 34]];
+      [[0, 1], [1, 2], [1, 3], [3, 4], [4, 5], [2, 5], [1, 4]].forEach(([a, b]) => link(vecG, [[VEC.x + dots[a][0], VEC.y + dots[a][1], 30], [VEC.x + dots[b][0], VEC.y + dots[b][1], 30]]));
+      dots.forEach(([dx, dy]) => { const [x, y] = P(VEC.x + dx, VEC.y + dy, 30); el('circle', { cx: x, cy: y, r: 3.2, class: 'face', fill: '#c4b2eb' }, vecG); });
+      faceText(vecG, { at: [VEC.x + 6, VEC.y + VEC.d, 10], face: 'left', text: 'kNN · HNSW', size: 10 });
+
+      // RRF, 부스팅, 리랭커, 패싯
+      const rrfB = node('rrf', named(L.node, { ...RRF, w: 44, d: 44, h: 30, tone: 'cache' }, 'RRF', 11));
+      node('boost', named(L.node, { ...BOOST, w: 44, d: 44, h: 30, tone: 'user' }, 'boost', 10));
+      const rrB = node('rr', named(L.node, { ...RR, w: 44, d: 44, h: 46, tone: 'cache' }, 'rerank', 10));
+      node('fac', named(L.node, { ...FAC, w: 44, d: 44, h: 22, tone: 'mute' }, 'aggs', 10));
+
+      // 지연 예산 기둥: 부품마다 한 칸, 250ms 한계면
+      const bud = node('bud', el('g', { class: 'n' }, L.node));
+      box(bud, { x: BUD.x - 4, y: BUD.y - 4, w: 52, d: 52, h: 3, tone: 'mute' });
+      let z = 3;
+      const seg = MS.map((ms, k) => { const b = flat(bud, { x: BUD.x, y: BUD.y, w: 44, d: 44, h: 1, z, tone: MS_T[k] }); b._z0 = z; z += ms * BS; return b; });
+      node('budLim', box(L.node, { x: BUD.x - 8, y: BUD.y - 8, w: 60, d: 60, h: 1, z: 3 + 250 * BS, dash: true, cls: 'ghost' }));
+
+      // 폴백 사다리와 DB
+      const lad = node('lad', el('g', { class: 'n' }, L.node));
+      [['ok', 80], ['app', 60], ['user', 40], ['bad', 20]].forEach(([tone, h], k) => box(lad, { x: LAD.x + k * 50, y: LAD.y, w: 46, d: 46, h, tone, noShadow: k > 0 }));
+      node('db', cyl(L.node, { x: DB.x, y: DB.y, r: 26, h: 50, tone: 'db', bands: [0.5] }));
+
+      // 꼬리표
+      tag('m0', { at: [-600 + 46, 80, 12], text: '상품명·브랜드 46%', dx: 10, dy: 50, tone: 'mono' });
+      tag('m1', { at: [-508 + 22, 80, 12], text: '자연어 22%', dx: 0, dy: 110, tone: 'mono' });
+      tag('m2', { at: [-464 + 18, 80, 12], text: '자동완성 18%', dx: 60, dy: 50, tone: 'mono' });
+      tag('m3', { at: [-428 + 10, 80, 12], text: '패싯 10% · 오타 4%', dx: 120, dy: 110, tone: 'mono' });
+      tag('one', { at: [API.x + 28, API.y, 64], text: '한 덩어리가 아니다', dx: 190, dy: 60, hand: true, tone: 'bad' });
+      tag('budget', { at: [-600, 80, 12], text: '이 분포가 예산 배분표', dx: 50, dy: 80, tone: 'brand' });
+      tag('kpi', { at: [API.x + 28, API.y + 28, 64], text: '지표부터 못 박는다', dx: 90, dy: -40, hand: true, tone: 'brand' });
+      tag('fName', { at: [BM.x + 43, BM.y, 44], text: 'name · nori + kw + ngram', dx: -30, dy: -50, tone: 'mono' });
+      tag('fBrand', { at: [BM.x + BM.w, BM.y + 30, 30], text: 'brand · category = keyword', dx: -230, dy: 20, tone: 'mono' });
+      tag('fVec', { at: [VEC.x + VEC.w, VEC.y + 30, 30], text: 'desc_vector · 768차원', dx: 100, dy: 10, tone: 'mono' });
+      tag('fPop', { at: [BOOST.x + 22, BOOST.y, 30], text: 'price · popularity', dx: 40, dy: -50, tone: 'mono' });
+      tag('hash', { at: [EMB.x + 22, EMB.y + 36, 26], text: 'desc가 바뀔 때만 재계산', dx: 40, dy: 60, tone: 'brand' });
+      tag('dual', { at: [-345, 40, 0], text: '렉시컬 + 벡터 이중 색인', dx: -120, dy: 50 });
+      tag('mm', { at: [BM.x + 43, BM.y, 44], text: 'multi_match · name.kw^5 · brand^4', dx: -20, dy: -60, tone: 'mono' });
+      tag('knn', { at: [VEC.x + VEC.w, VEC.y + 30, 30], text: 'knn · k 50 · candidates 200', dx: 110, dy: 20, tone: 'mono' });
+      tag('rrfT', { at: [RRF.x + 22, RRF.y, 30], text: '순위만 보고 합친다', dx: -20, dy: -60, tone: 'brand' });
+      tag('log1p', { at: [BOOST.x + 22, BOOST.y, 30], text: 'popularity · log1p', dx: 50, dy: -50, tone: 'mono' });
+      tag('rrOnly', { at: [RR.x + 22, RR.y, 46], text: '상위 질의만 리랭크', dx: 40, dy: -50, tone: 'brand' });
+      tag('facT', { at: [FAC.x + 44, FAC.y + 44, 22], text: '브랜드 terms · 가격 histogram', dx: 80, dy: 40, tone: 'mono' });
+      tag('autoT', { at: [AUTO.x + 25, AUTO.y, 24], text: '타이핑 중엔 경량 색인', dx: -70, dy: -30, tone: 'mono' });
+      tag('lim', { at: [BUD.x + 52, BUD.y + 26, 3 + 250 * BS], text: '250ms 한계', dx: 60, dy: -10, tone: 'mono' });
+      tag('used', { at: [BUD.x + 44, BUD.y + 44, 3 + 222 * BS], text: '합계 222ms', dx: 70, dy: 30, tone: 'brand mono' });
+      tag('r70', { at: [BUD.x, BUD.y + 44, 3 + 137 * BS], text: '리랭커 70ms', dx: -80, dy: 10, tone: 'mono' });
+      tag('daily', { at: [-277, -10, 50], text: '매일 · 골든셋 CI + 클릭 로그', dx: 60, dy: -100, tone: 'mono' });
+      tag('weekly', { at: [AUTO.x + 25, AUTO.y, 24], text: '매주 · 0건 · 오타 → 사전', dx: -130, dy: 0, tone: 'mono' });
+      tag('quarter', { at: [BM.x, BM.y + 30, 30], text: '분기 · alias 무중단 재색인', dx: -130, dy: 40, tone: 'mono' });
+      tag('gate', { at: [RR.x + 22, RR.y, 46], text: 'nDCG < 0.62 면 배포 실패', dx: 60, dy: -60, tone: 'bad' });
+      tag('l0', { at: [LAD.x + 23, LAD.y, 80], text: '정상 · 하이브리드 + 리랭커', dx: -160, dy: 4, tone: 'mono' });
+      tag('l1', { at: [LAD.x + 73, LAD.y, 60], text: '리랭커 다운 → BM25 + 벡터', dx: 50, dy: -70, tone: 'mono' });
+      tag('l2', { at: [LAD.x + 123, LAD.y, 40], text: '벡터 다운 → BM25만', dx: 70, dy: -44, tone: 'mono' });
+      tag('l3', { at: [LAD.x + 173, LAD.y + 46, 20], text: 'ES 다운 → DB 인기순', dx: 30, dy: 50, tone: 'bad' });
+      tag('down', { at: [-277, -10, 50], text: '검색 다운 = 사이트 다운', dx: 60, dy: -90, hand: true, tone: 'bad' });
+      tag('c1', { at: [DB.x, DB.y, 50], text: 'LIKE 풀스캔 (I-1-1)', dx: 60, dy: -40, tone: 'mono' });
+      tag('c2', { at: [BM.x + 43, BM.y, 44], text: '역색인 · BM25 (Part I · II)', dx: -40, dy: -60, tone: 'mono' });
+      tag('c3', { at: [VEC.x + VEC.w, VEC.y + 30, 30], text: '벡터 · HNSW (Part III)', dx: 100, dy: 20, tone: 'mono' });
+      tag('c4', { at: [RRF.x + 22, RRF.y, 30], text: '하이브리드 · RRF · 리랭커 (Part IV)', dx: -60, dy: -50, tone: 'mono' });
+      tag('c5', { at: [LAD.x + 73, LAD.y, 60], text: '운영 · 평가 · 로그 (Part V)', dx: 50, dy: -70, tone: 'mono' });
+      tag('heart', { at: [-115, -8, 0], text: '이 검색기가 RAG의 심장', dx: -60, dy: 90, hand: true, tone: 'brand' });
+
+      // 흐름
+      const pBM = [[-540, -10], [API.x, -10], [API.x + API.w, -10], [-370, -10], [-370, -90], [BM.x, -90]];
+      const pBMtoRR = [[BM.x + BM.w, -90], [-205, -90], [-205, -8], [RRF.x, -8]];
+      Object.assign(FLOW, {
+        ask: { path: [[-540, -10], [API.x, -10]], rate: 1.2, speed: 160, tone: 'user', back: true, backTone: 'ok' },
+        type: { path: [[-560, -30], [-560, -92], [AUTO.x, -92]], rate: 1.6, speed: 160, tone: 'user', back: true, backTone: 'ok' },
+        toBM: { path: [[API.x + API.w, -10], [-370, -10], [-370, -90], [BM.x, -90]], rate: 1.1, speed: 180, tone: 'user' },
+        toVec: { path: [[API.x + API.w, -10], [-370, -10], [-370, 70], [VEC.x, 70]], rate: 1.1, speed: 180, tone: 'user' },
+        bmOut: { path: pBMtoRR, rate: 1.1, speed: 180, tone: 'ok' },
+        vecOut: { path: [[VEC.x + VEC.w, 70], [-205, 70], [-205, -8], [RRF.x, -8]], rate: 1.1, speed: 180, tone: 'ok' },
+        merged: { path: [[RRF.x + 44, -8], [RR.x, -8]], rate: 1.1, speed: 140, tone: 'cache' },
+        boosted: { path: [[RRF.x + 44, -8], [BOOST.x, -8]], rate: 1.1, speed: 140, tone: 'cache' },
+        fac: { path: [[RRF.x + 22, 14], [RRF.x + 22, FAC.y]], rate: 0.8, speed: 100, tone: 'mute' },
+        ingA: { path: [[DOC.x + DOC.w, 173], [-428, 173], [-428, 146], [ANZ.x, 146]], rate: 0.8, speed: 150, tone: 'user' },
+        ingB: { path: [[DOC.x + DOC.w, 173], [-428, 173], [-428, 206], [EMB.x, 206]], rate: 0.8, speed: 150, tone: 'user' },
+        ingBM: { path: [[ANZ.x + 44, 146], [-345, 146], [-345, -75], [BM.x, -75]], rate: 0.8, speed: 170, tone: 'app' },
+        ingVec: { path: [[EMB.x + 44, 206], [-277, 206], [-277, VEC.y + VEC.d]], rate: 0.8, speed: 150, tone: 'db' },
+        toDb: { path: [[-442, 18], [-442, 246], [DB.x, 246], [DB.x, DB.y + 26]], rate: 1, speed: 260, tone: 'user', back: true, backTone: 'ok' },
+      });
+      void pBM;
+
+      const last = {};
+      const changed = (k, val) => { if (last[k] === val) return false; last[k] = val; return true; };
+      return {
+        draw(v) {
+          seg.forEach((b, k) => { const h = Math.max(0.5, v['b' + k] * MS[k] * BS); if (changed('s' + k, h.toFixed(1))) ISO.reshape(b, { h }); });
+          const rd = v.rrDown > 0.5 || v.esDown > 0.5; if (changed('rd', rd)) paintT(rrB, TONES[rd ? 'bad' : 'cache']);
+          const vd = v.vecDown > 0.5 || v.esDown > 0.5; if (changed('vd', vd)) vecB.forEach((b) => paintT(b, TONES[vd ? 'bad' : 'db']));
+          const ed = v.esDown > 0.5; if (changed('ed', ed)) { bmB.forEach((b) => paintT(b, TONES[ed ? 'bad' : 'app'])); paintT(rrfB, TONES[ed ? 'bad' : 'cache']); }
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '요구 해부', title: '"검색 잘 되게"는 다섯 가지 요구다',
+        body: ['졸업 프로젝트의 첫 삽은 코드가 아니라 무엇을 검색하는지 해부하는 일입니다. 제품팀 요청은 한 덩어리처럼 보여도 성격이 다른 다섯 가지입니다.', '상품명·브랜드 정확 매칭, "겨울 따뜻한 남자 패딩" 같은 자연어, 타이핑 중 자동완성, 브랜드·가격대·색상 패싯, 인기 상품이 위로 오는 랭킹입니다. <b>필요한 기술도 다섯 갈래</b>로 갈립니다.'],
+        code: ['product_search_design.md · §1', 1, 11, [7, 8, 9, 10, 11]],
+        v: V({}), show: [...CORE, 'mix'], tags: ['m0', 'm1', 'm2', 'm3', 'one'], spot: 'mix', flows: ['ask'], hudOff: ['ndcg', 'ctr', 'zr', 'lat'],
+        board: { h: '요구 → 필요 기술', l: '정확 매칭   BM25 + keyword\n자연어      벡터 임베딩\n자동완성    ngram / completion\n패싯        aggregation\n인기 랭킹   부스팅' } },
+      { g: '원리', nm: '분포와 지표', title: '분포는 예산표, 지표는 착수 전에',
+        body: ['IV-1-1의 질의 유형 매트릭스로 요구를 트래픽 비중으로 번역하면, 상품명·브랜드 정확 매칭이 <b>46%</b>로 압도적입니다. BM25와 색인 품질이 최우선이고, 자연어 22%를 위해 벡터를 붙이되 딱 그만큼만 투자합니다.', '성공 기준도 지금 숫자로 고정합니다. nDCG@10 ≥ 0.62, CTR@5 ≥ 0.34, zero-result ≤ 3%, p95 ≤ 250ms입니다. 지표 없이 시작하면 "좋아진 것 같다"는 감상만 남습니다.'],
+        code: ['product_search_design.md · §1', 13, 28, [16, 17, 18, 23, 24, 25, 26, 28]],
+        v: V({ ...TGT }), show: [...CORE, 'mix'], tags: ['budget', 'kpi'], spot: 'mix', flows: ['ask'], hudOff: ['lat'],
+        board: { h: '질의 유형 분포', l: '상품명·브랜드  46%  BM25 + keyword\n자연어         22%  벡터\n자동완성       18%  ngram\n패싯           10%  aggregation\n오타·변형       4%  fuzzy · 사전' } },
+      { g: '해법', nm: '스키마', title: '상품 하나를 여러 렌즈로 색인한다',
+        body: ['상품명 name은 nori로 형태소 검색을 받고, fields로 정확·정렬용 kw와 자동완성용 ngram을 얹습니다. V-1-2의 멀티필드입니다. brand와 category는 keyword로 두어 패싯 집계와 정확 매칭을 받습니다.', '상품 설명은 III-2-2에서 고른 임베딩 모델로 <b>768차원 desc_vector</b>에 담아 자연어 의도를 잡습니다. price는 범위 필터, popularity는 부스팅 신호입니다. 요구 다섯 가지가 모두 필드로 자리를 잡았습니다.'],
+        code: ['product_search_design.md · §2', 1, 19, [6, 8, 9, 13, 14, 15, 16, 17, 18]],
+        v: V({ ...TGT }), show: [...CORE, ...IDX, 'boost'], tags: ['fName', 'fBrand', 'fVec', 'fPop'], spot: 'idx', flows: [], hudOff: ['lat'],
+        board: { h: '상품 문서 스키마', l: 'name         text·nori\n  .kw        keyword  정확·정렬\n  .ngram     자동완성 접두\nbrand        <span class="hi">keyword</span>  패싯\ndesc_vector  dense_vector 768' } },
+      { g: '해법', nm: '이중 색인', title: '등록 한 번에 렉시컬과 벡터를 함께 색인한다',
+        body: ['상품이 등록되면 nori 토큰화와 설명 임베딩이 한 흐름에서 돌고, 토큰과 벡터를 함께 저장해 두 검색이 같은 문서를 가리키게 합니다.', '임베딩은 비싸므로 <b>desc가 바뀔 때만</b> 해시를 비교해 다시 계산합니다. 브랜드를 text로만 두면 패싯 집계가 안 되니 keyword가 필수입니다.'],
+        code: ['product_search_design.md · §2', 21, 26, [22, 23, 25, 26]],
+        v: V({ ...TGT }), show: [...CORE, ...IDX, ...ING], tags: ['dual', 'hash'], spot: 'ing', flows: ['ingA', 'ingB', 'ingBM', 'ingVec'], hudOff: ['lat'],
+        board: { h: '색인 파이프라인', l: '상품 등록\n→ nori 토큰화 + desc 임베딩\n→ <span class="hi">이중 색인</span> (렉시컬 + 벡터)' } },
+      { g: '해법', nm: 'BM25 + 벡터', title: '엔터를 누르면 두 검색이 나란히 돈다',
+        body: ['타이핑 중에는 경량 자동완성 색인이 접두를 받고, 엔터를 누르는 순간 search()가 시작됩니다. 질의를 벡터로 인코딩한 뒤 두 검색을 함께 던집니다.', 'multi_match는 name, name.kw, brand를 동시에 치고 name.kw에 5배, brand에 4배 가중치를 줘 정확 매칭 46%를 잡습니다. knn은 desc_vector를 <b>근사 탐색(ANN)</b>합니다. k 50, num_candidates 200으로 정확 탐색 대신 지연을 예산 안에 묶습니다.'],
+        code: ['product_search.py', 7, 27, [9, 15, 16, 17, 24, 25, 26]],
+        v: V({ ...TGT }), show: [...QP, 'auto', 'autoLink'], tags: ['autoT', 'mm', 'knn'], spot: 'idx', flows: ['type', 'ask', 'toBM', 'toVec', 'bmOut', 'vecOut'], hudOff: ['lat'],
+        board: { h: '두 검색', l: 'BM25  name^3 · name.kw^5\n      brand^4\nkNN   desc_vector\n      k 50 · candidates 200' } },
+      { g: '해법', nm: 'RRF · 부스팅', title: '순위로 합치고 인기도를 섞는다',
+        body: ['BM25 점수와 벡터 유사도는 척도가 달라 그대로 더할 수 없습니다. RRF는 <b>각자의 순위만 보고</b> 합칩니다. 원본 코드의 rank.rrf는 ES 8.8~8.13의 기술 미리보기 문법이고, 8.14부터 RRF 문서는 retriever의 rrf로 같은 일을 합니다.', 'function_score의 field_value_factor로 popularity에 log1p를 씌워 곱합니다. 로그를 씌워야 인기 상품이 관련도를 통째로 덮지 않습니다.'],
+        code: ['product_search.py', 11, 28, [14, 19, 20, 21, 28]],
+        v: V({ ...TGT }), show: [...QP], tags: ['rrfT', 'log1p'], spot: 'rrf', flows: ['ask', 'toBM', 'toVec', 'bmOut', 'vecOut', 'boosted'], hudOff: ['lat'],
+        board: { h: '한 요청 안에서', l: 'query  function_score\n       (multi_match × log1p 인기도)\nknn    desc_vector\nrank   <span class="hi">rrf</span>' } },
+      { g: '해법', nm: '리랭커 · 패싯', title: '리랭커는 상위 질의에만, 패싯은 같은 질의로',
+        body: ['aggs로 브랜드 terms와 가격 histogram을 같은 요청에서 받습니다. 필터 UI를 위해 질의를 한 번 더 던지지 않아도 됩니다.', '결과를 받은 뒤 트래픽 상위 질의일 때만 cross-encoder 리랭커를 태웁니다. 전 질의에 걸면 <b>70ms</b>가 모든 요청에 붙어 예산이 터집니다.'],
+        code: ['product_search.py', 29, 38, [30, 31, 36, 37]],
+        v: V({ ...TGT }), show: [...QP, 'fac', 'facLink'], tags: ['rrOnly', 'facT'], spot: 'rr', flows: ['ask', 'toBM', 'toVec', 'bmOut', 'vecOut', 'merged', 'fac'], hudOff: ['lat'],
+        board: { h: '조건부 리랭크', l: 'if is_top_query(query):\n    hits = rerank(query, hits)\n→ 상위 질의만 <span class="hi">+70ms</span>' } },
+      { g: '원리', nm: '지연 예산', title: '부품을 모두 더해도 250ms 안에',
+        body: ['부품마다 쓰는 시간을 쌓아 봅니다. 자동완성 15, BM25 40, 벡터 ANN 55, RRF 10, 부스팅 12, 리랭커 70, 패싯 20ms로 합계 <b>222ms</b>입니다.', '이 시간표가 조립 감각입니다. 리랭커는 상위 질의에만, 벡터는 정확 대신 ANN 근사로, 자동완성은 별도 경량 색인으로 나눠 p95 250ms 안에 넣습니다. 부품은 앞 장에서 다 배웠고, 이제 예산 안에 배치하는 일이 남았습니다.'],
+        call: ['핵심', '졸업 실력은 부품을 아는 것이 아니라 예산 안에 배치하는 것입니다.'],
+        code: ['product_search.py', 7, 38, [9, 24, 26, 28, 36, 37]],
+        v: V({ ...TGT }), show: [...QP, 'fac', 'facLink', 'auto', 'autoLink', 'bud', 'budLim'], tags: ['lim', 'used', 'r70'], spot: 'bud', flows: ['ask', 'merged'],
+        board: { h: '지연 예산 (ms)', l: '자동완성 15  BM25    40\n벡터 ANN 55  RRF     10\n부스팅   12  리랭커  70\n패싯     20\n합계 <span class="hi">222</span> / 250' },
+        run: async (api) => {
+          let sum = 0;
+          for (let k = 0; k < MS.length; k++) {
+            await api.wait(420); if (!api.alive()) return;
+            sum += MS[k]; api.set({ ['b' + k]: 1, lat: sum }, 380);
+          }
+        } },
+      { g: '주의', nm: '운영 캘린더', title: '배포한 날이 가장 나쁜 날이다',
+        body: ['사용자 질의와 상품 카탈로그는 매일 바뀝니다. 그래서 운영을 캘린더로 못 박습니다. 매일 골든셋 평가를 CI에 걸어 nDCG 회귀를 잡고, 클릭 로그로 zero-result 질의를 모읍니다(V-2-1).', '매주 0건·오타 로그를 사람이 검토해 동의어·오타 사전을 고칩니다. 분기마다 분석기나 필드를 바꾸면 alias로 무중단 재색인합니다(V-1-2). 평균 nDCG가 <b>0.62</b> 아래면 배포가 실패하도록 지표를 관문으로 겁니다.'],
+        code: ['product_search.py · 운영', 1, 35, [5, 6, 9, 13, 16, 17, 18, 35]],
+        v: V({ ...TGT, ...FULLB }), show: [...QP, 'fac', 'facLink', 'auto', 'autoLink', ...ING, 'bud', 'budLim'], tags: ['daily', 'weekly', 'quarter', 'gate'], spot: null, flows: ['ask', 'toBM', 'toVec', 'merged', 'ingA', 'ingBM'],
+        board: { h: '운영 캘린더', l: '매일  골든셋 CI · 클릭 로그\n매주  0건 · 오타 → 사전\n분기  alias 무중단 재색인\n상시  대시보드 · 알람' } },
+      { g: '주의', nm: '폴백 사다리', title: '느려도 결과는 나오게 한 칸씩 내려간다',
+        body: ['검색이 다운되면 사이트가 다운된 것과 같습니다. 리랭커가 죽으면 리랭크만 끄고 BM25 + 벡터 결과를 줍니다. 임베딩 서버나 ANN이 죽으면 BM25만으로 답합니다. 자연어 22%의 품질은 떨어지지만 나머지는 평소대로입니다.', '검색 엔진 전체가 죽으면 DB의 인기순 목록을 내줍니다. 화려한 랭킹보다 이 <b>폴백 사다리</b>가 실서비스의 신뢰를 만듭니다.'],
+        call: ['주의', '검색 다운은 사이트 다운입니다. 마지막 칸까지 "결과는 나온다"를 지킵니다.'],
+        code: ['product_search.py · 운영', 22, 31, [24, 25, 26, 27, 28, 29, 30, 31]],
+        v: V({ ...TGT, ...FULLB }), show: [...QP, 'fac', 'facLink', 'lad', 'db', 'dbLink'], tags: ['l0', 'l1', 'l2', 'l3', 'down'], spot: 'lad', flows: ['ask', 'toBM', 'toVec', 'bmOut', 'vecOut', 'merged'],
+        board: null,
+        run: async (api) => {
+          await api.wait(1400); if (!api.alive()) return;
+          api.set({ rrDown: 1 }, 1); api.burst([RR.x + 22, RR.y + 22, 46]); api.flow('merged', false); api.flow('boosted');
+          await api.wait(2000); if (!api.alive()) return;
+          api.set({ vecDown: 1 }, 1); api.burst([VEC.x + 43, VEC.y + 30, 30]); api.flow('toVec', false); api.flow('vecOut', false);
+          await api.wait(2000); if (!api.alive()) return;
+          api.set({ esDown: 1 }, 1); api.burst([BM.x + 43, BM.y + 30, 44]); ['toBM', 'bmOut', 'boosted', 'ask'].forEach((f) => api.flow(f, false)); api.flow('toDb');
+        } },
+      { g: '정리', nm: '졸업', title: 'LIKE에서 여기까지, 그리고 다음 지도',
+        body: ['한 바퀴를 돌았습니다. LIKE 풀스캔에서 출발해 역색인으로 속도를, BM25로 관련도를, 벡터로 의미를, 하이브리드로 둘의 결합을, 운영으로 지속성을 얻었습니다. 설계 문서 product_search_design.md가 그 최종 산출물입니다.', '다음 지도는 elasticsearch(도구를 운영 규모로), vector-db(대규모 임베딩), rag(검색 결과를 LLM 근거로)입니다. LLM에 정확한 근거 문서를 골라 넣는 일이 곧 검색입니다. <b>이 검색기가 RAG의 심장</b>입니다.'],
+        call: ['정리', '요구를 분포로 번역하고, 예산 안에 조립하고, 지표로 검증하고, 폴백으로 지킵니다.'],
+        code: ['product_search_design.md · §5', 1, 25, [5, 6, 10, 11, 12, 13, 16, 17, 18, 21]],
+        v: V({ ...TGT, ...FULLB }), show: [...QP, 'fac', 'facLink', 'auto', 'autoLink', ...ING, 'bud', 'budLim', 'lad', 'db', 'dbLink', 'mix'], tags: ['c1', 'c2', 'c3', 'c4', 'c5', 'heart'], spot: null, flows: ['ask', 'toBM', 'toVec', 'bmOut', 'vecOut', 'merged'],
+        board: { h: '다음 학습 경로', l: 'elasticsearch  도구 심화\nvector-db      대규모 벡터\nrag            <span class="hi">검색 + 생성</span>' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>색인 설계·분석기 튜닝 · Search</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Search V-1-2. 색인 설계·분석기 튜닝
+   장면: 상품 원문 카드 → 분석기 세 대 → products_v1 판 위의 토큰 줄 셋(nori · keyword · edge_ngram).
+   뒤쪽에 products_v2 판, 왼쪽 위에 앱과 별칭(products) 기둥, 사전 서랍, _analyze 시험대. */
+(() => {
+  const { P, el, box, server, link, TONES, faceText } = ISO;
+
+  // 기존 챕터의 코드 (search/part5/V-1-2.html 에서 그대로)
+  const CODE = {
+    "index_design.json": ["// index_design.json — products 색인 매핑 (v1)","// 원칙: 원문 1개를 \"검색 목적\"별로 멀티필드로 분기한다.","{","  \"settings\": {","    \"analysis\": {","      \"analyzer\": {","        \"nori_search\": {          // 형태소 본문 검색용","          \"type\": \"custom\",","          \"tokenizer\": \"nori_tokenizer\",","          \"filter\": [\"nori_readingform\", \"lowercase\"]","        },","        \"edge_ngram_index\": {     // 자동완성 색인용","          \"type\": \"custom\",","          \"tokenizer\": \"edge_ngram_tk\"","        }","      },","      \"tokenizer\": {","        \"edge_ngram_tk\": {","          \"type\": \"edge_ngram\",","          \"min_gram\": 1, \"max_gram\": 20,","          \"token_chars\": [\"letter\", \"digit\"]","        }","      }","    }","  },","  \"mappings\": {","    \"properties\": {","      \"title\": {","        \"type\": \"text\",","        \"analyzer\": \"nori_search\",  // 본문: 형태소","        \"fields\": {","          \"keyword\": { \"type\": \"keyword\" },        // 정확 일치·정렬","          \"ngram\":   { \"type\": \"text\",","                       \"analyzer\": \"edge_ngram_index\",","                       \"search_analyzer\": \"nori_search\" }  // 자동완성","        }","      }","    }","  }","}"],
+    "reindex_ops.py · _analyze": ["\"\"\"","reindex_ops.py — 분석기 운영: 사전 갱신 후 _analyze 회귀 테스트","사전을 고칠 때마다 \"다른 검색이 깨졌나\"를 배포 전에 검증한다.","\"\"\"","from elasticsearch import Elasticsearch","","es = Elasticsearch(\"http://localhost:9200\")","","# 회귀 스냅샷: 대표 쿼리 → 기대 토큰. 사전 변경 후에도 유지돼야 한다.","ANALYZE_SNAPSHOTS = {","    \"갤럭시북4\": [\"갤럭시북\", \"4\"],       # 사용자 사전 등록 확인","    \"랩탑 추천\": [\"노트북\", \"추천\"],       # 동의어 확장 확인","    \"노트북을\":  [\"노트북\"],              # 조사 제거 확인","}","","","def analyze(index: str, text: str) -> list[str]:","    \"\"\"_analyze 로 실제 색인될 토큰을 뽑는다.\"\"\"","    res = es.indices.analyze(","        index=index, body={\"field\": \"title\", \"text\": text}","    )","    return [t[\"token\"] for t in res[\"tokens\"]]","","","def run_regression(index: str) -> list[str]:","    \"\"\"스냅샷과 다르면 실패 목록을 반환 — CI 게이트로 사용.\"\"\"","    failures = []","    for text, expected in ANALYZE_SNAPSHOTS.items():","        got = analyze(index, text)","        if got != expected:","            failures.append(f\"{text!r}: {got} != {expected}\")","    return failures","","","if __name__ == \"__main__\":","    fails = run_regression(\"products_v2\")","    if fails:","        raise SystemExit(\"사전 회귀 실패:\\n\" + \"\\n\".join(fails))","    print(\"OK — 모든 대표 쿼리 토큰 일치\")"],
+    "reindex_ops.py · alias": ["\"\"\"","reindex_ops.py — alias 패턴으로 무중단 재색인.","앱은 항상 별칭 \"products\" 만 본다. 실제 색인은 뒤에서 v1→v2 교체.","\"\"\"","from elasticsearch import Elasticsearch","","es = Elasticsearch(\"http://localhost:9200\")","ALIAS, OLD, NEW = \"products\", \"products_v1\", \"products_v2\"","","","def create_v2(mapping: dict) -> None:","    \"\"\"새 분석기·매핑으로 v2 색인 생성.\"\"\"","    es.indices.create(index=NEW, body=mapping)","","","def reindex_v1_to_v2() -> None:","    \"\"\"_reindex 로 v1 → v2 전량 복사 (대량은 wait_for_completion=False).\"\"\"","    es.reindex(","        body={\"source\": {\"index\": OLD}, \"dest\": {\"index\": NEW}},","        wait_for_completion=True, request_timeout=3600,","    )","","","def swap_alias() -> None:","    \"\"\"alias 를 v1→v2 로 원자적 이동 — 사용자는 전환을 못 느낀다.\"\"\"","    es.indices.update_aliases(body={\"actions\": [","        {\"remove\": {\"index\": OLD, \"alias\": ALIAS}},","        {\"add\":    {\"index\": NEW, \"alias\": ALIAS}},","    ]})","","","def replay_queue(changes: list[dict]) -> None:","    \"\"\"재색인 중 쌓인 변경분을 v2 에 재생 (큐 방식).\"\"\"","    for c in changes:","        es.index(index=NEW, id=c[\"id\"], document=c[\"doc\"])","","","# 실행 순서: create_v2 → reindex → replay_queue → swap_alias","# 문제 시 alias 를 다시 v1 로 되돌리면 즉시 롤백된다."],
+    "index_design.json · 성능": ["// index_design.json — 성능 튜닝 설정 블록","{","  \"settings\": {","    \"number_of_shards\": 1,        // 데이터 적으면 1. 과샤딩 금지","    \"number_of_replicas\": 1,","    \"refresh_interval\": \"30s\",    // 대량 색인 중엔 길게(-1 도 가능)","    \"mapping\": {","      \"total_fields\": { \"limit\": 1000 },  // 매핑 폭발 방어","      \"nested_fields\": { \"limit\": 50 }","    }","  },","  \"mappings\": {","    \"dynamic\": \"strict\",          // 스키마 고정 — 임의 필드 거부","    \"properties\": {","      \"title\":     { \"type\": \"text\", \"analyzer\": \"nori_search\" },","      \"price\":     { \"type\": \"integer\" },","      \"embedding\": {","        \"type\": \"dense_vector\",","        \"dims\": 768,              // 메모리 ≈ dims×docs×4B","        \"index\": true,","        \"similarity\": \"cosine\",","        \"index_options\": {","          \"type\": \"hnsw\",         // HNSW 그래프는 메모리 상주","          \"m\": 16, \"ef_construction\": 100","        }","      }","    }","  }","}","","// 벌크 적재 완료 후 검색용으로 되돌린다:","// PUT products_v2/_settings { \"refresh_interval\": \"1s\" }"],
+    "reindex_ops.py · 리뷰": ["\"\"\"","reindex_ops.py — 새 색인 배포 전 자동 설계 리뷰 체크리스트.","안티패턴 3종을 매핑에서 정적으로 검사해 배포를 막는다.","\"\"\"","","","def review_mapping(mapping: dict) -> list[str]:","    \"\"\"설계 안티패턴을 잡아 경고 목록을 반환. 비어 있어야 통과.\"\"\"","    warnings = []","    mp = mapping.get(\"mappings\", {})","    st = mapping.get(\"settings\", {})","","    # (1) 전 필드 dynamic — 매핑 폭발 위험","    if mp.get(\"dynamic\") != \"strict\":","        warnings.append(\"dynamic 이 strict 아님 → 매핑 폭발 위험\")","    if \"total_fields\" not in st.get(\"mapping\", {}):","        warnings.append(\"total_fields 상한 미설정\")","","    # (2) 색인/검색 분석기 불일치","    for name, f in mp.get(\"properties\", {}).items():","        if f.get(\"type\") == \"text\":","            if \"analyzer\" in f and \"search_analyzer\" not in f:","                warnings.append(f\"{name}: search_analyzer 미지정 → 불일치 위험\")","","    # (3) 벡터 필드 용량 계획 흔적(dims) 확인","    for name, f in mp.get(\"properties\", {}).items():","        if f.get(\"type\") == \"dense_vector\" and \"dims\" not in f:","            warnings.append(f\"{name}: dims 미지정 → 메모리 계획 불가\")","","    return warnings","","","if __name__ == \"__main__\":","    import json","    with open(\"index_design.json\", encoding=\"utf-8\") as fp:","        mapping = json.load(fp)","    for w in review_mapping(mapping):","        print(\"⚠️\", w)","    # 다음 장: 검색 로그로 품질을 측정하고 개선하는 루프로."],
+  };
+
+  // 세계 좌표
+  const S1 = { x: 0, y: 0, w: 430, d: 156 }, S2 = { x: 0, y: -226, w: 430, d: 156 }, SH = 8;
+  const ROW = [26, 78, 130];                     // v1 위 토큰 줄 중심 (v2 는 S2.y - S1.y 만큼 뒤)
+  const DY2 = S2.y - S1.y;
+  const AN = -112;                               // 분석기 x
+  const DOC = { x: -300, y: 52, w: 96, d: 56 };
+  const APP = { x: -300, y: -262, w: 56, d: 56 };
+  const POLE = { x: -150, y: -206 };
+  const Q = { x: -150, y: -330 };
+  const BENCH = { x: -306, y: -64, w: 100, d: 50 };
+  const DICT = { x: -126, y: -78, w: 64, d: 40 };
+
+  const ZERO = { l0: 0, l1: 0, l2: 0, buf: 0, fld: 0, fbad: 0, mem: 0 };
+  const V = (o) => ({ ...ZERO, ...o });
+  const FIELDS = ['doc', 'links', 'anA', 'anB', 'anC', 'v1'];
+  const ROWS = ['tA', 'tB', 'tC'];
+  const OPS = ['app', 'pole', 'aliasLink'];
+
+  const paintT = (g, t) => { const f = g._faces; f.top.setAttribute('fill', t[0]); f.left.setAttribute('fill', t[1]); f.right.setAttribute('fill', t[2]); };
+  const tw = (s) => 12 + [...s].length * 13;      // 토큰 상자 너비
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Search', topicId: 'search', part: 'Part V 현장 투입', id: 'V-1-2', kick: 'Part V · 현장 투입 · 챕터 2 / 4',
+      title: '색인 설계·분석기 튜닝', sub: '어떻게 검색할지가 어떻게 색인할지를 정한다.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-1-2.html', next: './V-2-1.html',
+    },
+    hud: [],
+    init: V({}),
+    viewBox: [-395, -388, 1065, 700],
+    boardPos: 'tr',
+    legend: [['#fde0a8', '원문 · 쓰기'], ['#c2d5f7', 'title (nori)'], ['#d9ccf4', 'title.keyword'], ['#c5e9b7', 'title.ngram'], ['#a3e1d5', 'products_v2'], ['#f8bdbd', '잘못 쪼갠 토큰 · 폭발']],
+    code: CODE,
+    learn: [['원문 하나를 목적별 멀티필드로 나누기', 2], ['사전 운영과 _analyze 회귀 테스트', 4], ['alias로 무중단 재색인하기', 7], ['샤드·refresh·매핑 폭발·벡터 메모리', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const flat = (par, o) => box(par, { ...o, noShadow: true });
+      // 토큰 줄: 상자 + 윗면 글자
+      const tokRow = (par, x0, y, z, words, tone, bad = []) => {
+        let x = x0;
+        return words.map((w, k) => {
+          const b = box(par, { x, y: y - 15, w: tw(w), d: 30, h: 18, z, tone: bad.includes(k) ? 'bad' : tone, noShadow: true });
+          faceText(par, { at: [x + 5, y + 15, z + 5], face: 'left', text: w, size: 11 });
+          x += tw(w) + 6;
+          return b;
+        });
+      };
+
+      // 연결선
+      const lk = node('links', el('g', { class: 'n' }, L.link));
+      link(lk, [[DOC.x + DOC.w, 80], [-160, 80]]);
+      ROW.forEach((y) => { link(lk, [[-160, 80], [-160, y], [AN, y]]); link(lk, [[AN + 50, y], [20, y]]); });
+      const aliasLink = node('aliasLink', el('g', { class: 'n' }, L.link));
+      link(aliasLink, [[APP.x + APP.w, -234], [POLE.x, -234], [POLE.x, POLE.y + 7]]);
+      const toV1 = node('toV1', el('g', { class: 'n' }, L.link));
+      link(toV1, [[POLE.x + 14, POLE.y + 7], [-34, POLE.y + 7], [-34, 6], [0, 6]]);
+      const toV2 = node('toV2', el('g', { class: 'n' }, L.link));
+      link(toV2, [[POLE.x + 14, POLE.y + 7], [0, POLE.y + 7]]);
+      const qLink = node('qLink', el('g', { class: 'n' }, L.link));
+      link(qLink, [[APP.x + APP.w, -250], [-190, -250], [-190, Q.y + 20], [Q.x, Q.y + 20]], 'soft');
+      link(qLink, [[Q.x + 70, Q.y + 20], [60, Q.y + 20], [60, S2.y]], 'soft');
+      const benchLink = node('benchLink', el('g', { class: 'n' }, L.link));
+      link(benchLink, [[BENCH.x + BENCH.w, -40], [-136, -40], [-136, 12], [AN, 12]], 'soft');
+      const dictLink = node('dictLink', el('g', { class: 'n' }, L.link));
+      link(dictLink, [[DICT.x + 32, DICT.y + DICT.d], [DICT.x + 32, 8]], 'soft');
+
+      spot('doc', [DOC.x + 48, DOC.y + 28], 70); spot('an', [AN + 25, 78], 100); spot('rowA', [150, ROW[0]], 110);
+      spot('rowC', [200, ROW[2]], 190); spot('dict', [DICT.x + 32, DICT.y + 20], 56); spot('bench', [BENCH.x + 50, BENCH.y + 25], 66);
+      spot('pole', [POLE.x + 7, POLE.y + 7], 50); spot('v2', [215, S2.y + 78], 220); spot('q', [Q.x + 35, Q.y + 20], 56);
+
+      // 판 두 장 (v1 위에 토큰, v2 는 뒤)
+      const v2 = node('v2', el('g', { class: 'n' }, L.node));
+      const v2slab = box(v2, { ...S2, h: SH, tone: 'cache' });
+      const v2rows = node('v2rows', el('g', { class: 'n' }, L.node));
+      tokRow(v2rows, 20, ROW[0] + DY2, SH, ['삼성', '갤럭시북', '4'], 'app');
+      tokRow(v2rows, 20, ROW[1] + DY2, SH, ['삼성 갤럭시북4'], 'db');
+      tokRow(v2rows, 20, ROW[2] + DY2, SH, ['삼', '삼성', '갤', '갤럭', '갤럭시', '갤럭시북', '갤럭시북4'], 'ok');
+      // 과샤딩 유령, 필드 탑, 한계선, 벡터 메모리 막대 (v2 위)
+      const over = node('over', el('g', { class: 'n ghost' }, L.node));
+      for (let i = 0; i < 3; i++) for (let j = 0; j < 2; j++) box(over, { x: 14 + i * 140, y: S2.y + 10 + j * 76, w: 122, d: 62, h: 6, z: 70, dash: true });
+      const fg = node('fields', el('g', { class: 'n' }, L.node));
+      const fTower = flat(fg, { x: 330, y: S2.y + 40, w: 44, d: 44, h: 1, z: SH, tone: 'mute' });
+      const limit = node('limit', el('g', { class: 'n ghost' }, L.node));
+      box(limit, { x: 310, y: S2.y + 20, w: 84, d: 84, h: 1, z: SH + 100, dash: true });
+      const memG = node('memBar', el('g', { class: 'n' }, L.node));
+      const memB = flat(memG, { x: 250, y: S2.y + 8, w: 40, d: 40, h: 1, z: SH, tone: 'cache' });
+
+      // 대기열(큐): 쓰기 테이프
+      const qg = node('queue', el('g', { class: 'n' }, L.node));
+      box(qg, { x: Q.x, y: Q.y, w: 70, d: 40, h: 6, tone: 'mute' });
+      for (let k = 0; k < 4; k++) box(qg, { x: Q.x + 6 + k * 16, y: Q.y + 12, w: 12, d: 16, h: 10, z: 6, tone: 'user', noShadow: true });
+
+      // 앱, 별칭 기둥
+      node('app', server(L.node, { ...APP, h: 62, tone: 'app' }));
+      const pole = node('pole', el('g', { class: 'n' }, L.node));
+      box(pole, { x: POLE.x, y: POLE.y, w: 14, d: 14, h: 84, tone: 'mute' });
+      const flag = box(pole, { x: POLE.x + 2, y: POLE.y - 40, w: 8, d: 40, h: 22, z: 60, tone: 'user', noShadow: true });
+
+      // 시험대: 대표 쿼리 세 개의 불빛
+      const bench = node('bench', el('g', { class: 'n' }, L.node));
+      box(bench, { ...BENCH, h: 12, tone: 'mute' });
+      const lamps = [0, 1, 2].map((k) => flat(bench, { x: BENCH.x + 12 + k * 30, y: BENCH.y + 14, w: 20, d: 20, h: 12, z: 12, tone: 'mute' }));
+
+      // 사전 서랍 세 칸
+      const dict = node('dict', el('g', { class: 'n' }, L.node));
+      ['동의어', '불용어', '사용자'].forEach((t, k) => {
+        box(dict, { ...DICT, h: 20, z: k * 20, tone: k === 2 ? 'user' : 'mute', noShadow: k > 0 });
+        faceText(dict, { at: [DICT.x + 10, DICT.y + DICT.d, k * 20 + 6], face: 'left', text: t, size: 11 });
+      });
+
+      // 원문 카드
+      const doc = node('doc', el('g', { class: 'n' }, L.node));
+      box(doc, { ...DOC, h: 22, tone: 'user' });
+      faceText(doc, { at: [DOC.x + 8, DOC.y + DOC.d, 7], face: 'left', text: '삼성 갤럭시북4', size: 11 });
+
+      // 분석기 세 대
+      [['anA', 'nori', 'app'], ['anB', 'keyword', 'db'], ['anC', 'edge_ngram', 'ok']].forEach(([id, t, tone], k) => {
+        const g = node(id, el('g', { class: 'n' }, L.node));
+        box(g, { x: AN, y: ROW[k] - 18, w: 50, d: 36, h: 30, tone });
+        faceText(g, { at: [AN + 4, ROW[k] + 18, 9], face: 'left', text: t, size: t.length > 6 ? 8 : 10 });
+      });
+
+      // v1 판과 토큰 줄
+      node('v1', box(L.node, { ...S1, h: SH, tone: 'mute' }));
+      const tA = node('tA', el('g', { class: 'n' }, L.node));
+      tokRow(tA, 20, ROW[0], SH, ['삼성', '갤럭시북', '4'], 'app');
+      const tAbad = node('tAbad', el('g', { class: 'n' }, L.node));
+      tokRow(tAbad, 20, ROW[0], SH, ['삼성', '갤럭시', '북', '4'], 'app', [1, 2]);
+      const tB = node('tB', el('g', { class: 'n' }, L.node));
+      tokRow(tB, 20, ROW[1], SH, ['삼성 갤럭시북4'], 'db');
+      const tC = node('tC', el('g', { class: 'n' }, L.node));
+      tokRow(tC, 20, ROW[2], SH, ['삼', '삼성', '갤', '갤럭', '갤럭시', '갤럭시북', '갤럭시북4'], 'ok');
+      // refresh 버퍼: 쌓였다가 refresh 때 판으로 들어간다
+      const bufG = node('buf', el('g', { class: 'n' }, L.node));
+      box(bufG, { x: -44, y: S2.y + 104, w: 36, d: 36, h: 3, tone: 'mute' });
+      const bufB = flat(bufG, { x: -40, y: S2.y + 108, w: 28, d: 28, h: 1, z: 3, tone: 'user' });
+
+      // 꼬리표
+      const RE = 20 + 3 * 6;
+      tag('doc', { at: [DOC.x + 48, DOC.y, 10], text: '원문 1개', dx: -30, dy: -40 });
+      tag('fA', { at: [20 + tw('삼성') + tw('갤럭시북') + tw('4') + 12, ROW[0] - 15, SH + 14], text: 'title · 본문 검색', dx: 60, dy: -36, tone: 'brand' });
+      tag('fB', { at: [20 + tw('삼성 갤럭시북4'), ROW[1], SH + 14], text: 'title.keyword · 정렬·집계·정확 일치', dx: 120, dy: -20 });
+      tag('fC', { at: [378, ROW[2], SH + 14], text: 'title.ngram · 자동완성', dx: 70, dy: 4 });
+      tag('one', { at: [DOC.x + 96, DOC.y + 28, 10], text: '전부 text 하나면 정렬이 깨진다', dx: 20, dy: 110, hand: true, tone: 'bad' });
+      tag('kw', { at: [20 + tw('삼성 갤럭시북4') / 2, ROW[1] + 15, SH + 14], text: '분석 안 함 · 한 덩어리', dx: 40, dy: 70, tone: 'mono' });
+      tag('pre', { at: [20 + 34 + 12, ROW[2] + 15, SH + 14], text: '1~20자 접두어 · 단어마다', dx: 40, dy: 70, tone: 'mono' });
+      tag('sa', { at: [AN + 25, ROW[2] + 18, 30], text: '검색은 nori_search', dx: -90, dy: 40, tone: 'brand mono' });
+      tag('split', { at: [20 + tw('삼성') + 6 + tw('갤럭시') / 2, ROW[0], SH + 14], text: '갤럭시 + 북 → 엉뚱한 매칭', dx: 60, dy: -60, tone: 'bad' });
+      tag('dict', { at: [DICT.x + 32, DICT.y, 60], text: '사전 셋 · MD 주간 → 검색팀 리뷰', dx: 40, dy: -36 });
+      tag('user', { at: [DICT.x, DICT.y + 20, 50], text: '갤럭시북 등록', dx: -80, dy: 34, hand: true, tone: 'brand' });
+      tag('t0', { at: [BENCH.x + 22, BENCH.y + 24, 24], text: '갤럭시북4 → 갤럭시북 · 4', dx: -40, dy: -110, tone: 'mono' });
+      tag('t1', { at: [BENCH.x + 52, BENCH.y + 24, 24], text: '랩탑 추천 → 노트북 · 추천', dx: -60, dy: -76, tone: 'mono' });
+      tag('t2', { at: [BENCH.x + 82, BENCH.y + 24, 24], text: '노트북을 → 노트북', dx: -90, dy: -42, tone: 'mono' });
+      tag('ci', { at: [BENCH.x + 100, BENCH.y + 50, 12], text: '다르면 CI에서 멈춤', dx: 30, dy: 50, tone: 'bad' });
+      tag('pole', { at: [POLE.x + 6, POLE.y - 20, 82], text: 'products (별칭)', dx: -20, dy: -30, tone: 'brand mono' });
+      tag('v1', { at: [S1.x + S1.w, S1.y + S1.d, SH], text: 'products_v1', dx: 70, dy: -14, tone: 'mono' });
+      tag('v2', { at: [S2.x + S2.w, S2.y + S2.d / 2, SH], text: 'products_v2 · 새 매핑', dx: 60, dy: 10, tone: 'brand mono' });
+      tag('noRetro', { at: [200, ROW[1], SH + 14], text: '이미 색인된 문서엔 소급 없음', dx: 60, dy: 90, hand: true, tone: 'bad' });
+      tag('reidx', { at: [210, S2.y + S2.d, SH], text: '_reindex · v1 → v2 복사', dx: 110, dy: 20, tone: 'mono' });
+      tag('queue', { at: [Q.x + 35, Q.y, 16], text: '재색인 중 쓰기 → 큐에 쌓고 재생', dx: -40, dy: -40 });
+      tag('dual', { at: [APP.x + 28, APP.y, 62], text: '이중 쓰기도 되지만 앱이 복잡', dx: -60, dy: -30, tone: 'mute' });
+      tag('swap', { at: [POLE.x + 7, POLE.y + 7, 84], text: 'remove + add 한 요청', dx: 130, dy: 6, tone: 'brand' });
+      tag('back', { at: [-34, -100, 0], text: '되돌리면 즉시 롤백', dx: -110, dy: 40, tone: 'mute' });
+      tag('shard', { at: [S2.x + 60, S2.y + 20, SH], text: 'shards 1 · 샤드당 10~50GB', dx: 60, dy: -80, tone: 'mono' });
+      tag('over', { at: [S2.x + 290, S2.y + 10, 76], text: '과샤딩 · 샤드마다 파일·메모리·스레드', dx: 60, dy: -40, tone: 'mute' });
+      tag('rf', { at: [-26, S2.y + 104, 30], text: 'refresh 1s → 적재 중 30s', dx: -120, dy: -20, tone: 'mono' });
+      tag('rfBack', { at: [-26, S2.y + 140, 3], text: '끝나면 1s로 되돌린다', dx: -80, dy: 40, tone: 'mute' });
+      tag('limit', { at: [394, S2.y + 104, SH + 100], text: 'total_fields 1000', dx: 70, dy: -10, tone: 'mono' });
+      tag('boom', { at: [352, S2.y + 84, SH + 120], text: '키가 매번 다른 JSON', dx: 40, dy: -60, hand: true, tone: 'bad' });
+      tag('strict', { at: [374, S2.y + 84, SH + 50], text: 'dynamic: strict · 모르는 필드 거부', dx: 110, dy: 30, tone: 'brand' });
+      tag('mem1', { at: [270, S2.y + 8, 30], text: '768 × 100만 × 4B ≈ 3.1GB', dx: -40, dy: -60, tone: 'mono' });
+      tag('mem10', { at: [270, S2.y + 8, 130], text: '1000만 건 ≈ 31GB', dx: -60, dy: -30, tone: 'bad mono' });
+      tag('aDyn', { at: [352, S2.y + 62, SH + 40], text: '① 전 필드 dynamic', dx: 70, dy: -40, tone: 'bad' });
+      tag('aAn', { at: [AN + 25, ROW[0] - 18, 30], text: '② 색인·검색 분석기 불일치', dx: 40, dy: -80, tone: 'bad' });
+      tag('aRe', { at: [POLE.x + 6, POLE.y - 20, 82], text: '③ alias 없는 재색인', dx: -40, dy: -30, tone: 'bad' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        split: { path: [[DOC.x + DOC.w, 80], [-160, 80], [-160, ROW[0]], [20, ROW[0]]], rate: 0.8, speed: 170, tone: 'user' },
+        splitB: { path: [[DOC.x + DOC.w, 80], [-160, 80], [-160, ROW[1]], [20, ROW[1]]], rate: 0.8, speed: 170, tone: 'user' },
+        splitC: { path: [[DOC.x + DOC.w, 80], [-160, 80], [-160, ROW[2]], [20, ROW[2]]], rate: 0.8, speed: 170, tone: 'user' },
+        search1: { path: [[APP.x + APP.w, -234], [POLE.x, -234], [POLE.x, POLE.y + 7], [-34, POLE.y + 7], [-34, 6], [0, 6]], rate: 1, speed: 220, tone: 'user', back: true, backTone: 'ok' },
+        search2: { path: [[APP.x + APP.w, -234], [POLE.x, -234], [POLE.x, POLE.y + 7], [0, POLE.y + 7]], rate: 1, speed: 220, tone: 'user', back: true, backTone: 'cache' },
+        copy: { path: [[160, 0], [160, S2.y + S2.d]], rate: 3, speed: 160, tone: 'mute' },
+        toQ: { path: [[APP.x + APP.w, -250], [-190, -250], [-190, Q.y + 20], [Q.x, Q.y + 20]], rate: 1.2, speed: 150, tone: 'user' },
+        replay: { path: [[Q.x + 70, Q.y + 20], [60, Q.y + 20], [60, S2.y]], rate: 1.2, speed: 150, tone: 'user' },
+        bulk: { path: [[-120, S2.y + 122], [-44, S2.y + 122]], rate: 3, speed: 160, tone: 'user' },
+      });
+
+      const last = {};
+      const changed = (k, val) => { if (last[k] === val) return false; last[k] = val; return true; };
+      return {
+        draw(v) {
+          lamps.forEach((b, k) => { const s = Math.round(v['l' + k]); if (changed('l' + k, s)) paintT(b, TONES[['mute', 'ok', 'bad'][s] || 'mute']); });
+          const bh = Math.max(1, v.buf * 60); if (changed('buf', bh.toFixed(1))) ISO.reshape(bufB, { h: bh });
+          const fh = Math.max(1, v.fld * 100); if (changed('fld', fh.toFixed(1))) ISO.reshape(fTower, { h: fh });
+          const fb = v.fbad > 0.5; if (changed('fb', fb)) paintT(fTower, TONES[fb ? 'bad' : 'mute']);
+          const mh = Math.max(1, v.mem * 4); if (changed('mem', mh.toFixed(1))) ISO.reshape(memB, { h: mh });
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '원문 하나, 목적 셋', title: '상품명 하나가 세 갈래로 색인된다',
+        body: ['색인 설계의 첫 질문은 "어떻게 검색할 것인가"입니다. "삼성 갤럭시북4"라는 상품명 하나도 쓰임이 셋으로 갈립니다. 형태소 검색, 정렬·정확 일치, 타이핑 중 자동완성입니다.', '그래서 원문은 한 번 저장하고 분석기만 여러 벌 걸어 <b>목적별 역색인</b>을 따로 만듭니다. 이것이 멀티필드(fields) 패턴입니다.'],
+        code: ['index_design.json', 1, 16, [2, 7, 12]],
+        v: V({}), show: [...FIELDS, ...ROWS], tags: ['doc', 'fA', 'fB', 'fC'], spot: 'doc', flows: ['split', 'splitB', 'splitC'],
+        board: { h: 'title = "삼성 갤럭시북4"', l: 'title    삼성 · 갤럭시북 · 4\n.keyword <span class="hi">삼성 갤럭시북4</span>\n.ngram   삼 · 삼성 · 갤 · 갤럭 …' } },
+      { g: '원리', nm: 'nori · keyword', title: '본문은 형태소로, keyword는 통째로',
+        body: ['title에 nori_search를 붙이면 상품명이 형태소로 쪼개져 색인됩니다. "갤럭시북"으로만 쳐도 걸립니다.', 'fields 안의 keyword는 분석하지 않아 원문이 <b>한 덩어리</b>로 남습니다. 정렬, 집계, 정확 일치는 여기서 합니다. 전부 text 하나로 넣으면 정렬이 깨지고, 전부 keyword로 넣으면 부분 검색이 0건이 됩니다.'],
+        code: ['index_design.json', 26, 32, [29, 30, 31, 32]],
+        v: V({}), show: [...FIELDS, ...ROWS], tags: ['fA', 'kw', 'one'], spot: 'an', flows: ['split', 'splitB'],
+        board: { h: '필드마다 할 일', l: 'title         text · nori_search\n              → 형태소 검색\ntitle.keyword keyword\n              → 정렬 · 집계 · <span class="hi">정확 일치</span>' } },
+      { g: '해법', nm: 'edge_ngram', title: '자동완성은 접두어로 색인한다',
+        body: ['edge_ngram 토크나이저는 단어마다 앞에서부터 1~20자를 잘라 둡니다. letter와 digit만 단어로 치니 공백에서 끊겨, 토큰은 삼, 삼성, 갤, 갤럭, 갤럭시, 갤럭시북, 갤럭시북4가 됩니다.', '색인은 edge_ngram으로, 검색은 nori_search로 합니다. 타이핑 중인 "삼성 갤"은 검색할 때 삼성과 갤로 나뉘어 각각 접두어 토큰에 걸립니다. <b>색인과 검색 분석기를 다르게 두는</b> 전형적인 패턴입니다.'],
+        code: ['index_design.json', 12, 36, [14, 18, 19, 20, 21, 34, 35]],
+        v: V({}), show: [...FIELDS, ...ROWS], tags: ['fC', 'pre', 'sa'], spot: 'rowC', flows: ['splitC'],
+        board: { h: 'title.ngram', l: 'analyzer        edge_ngram_index\nsearch_analyzer <span class="hi">nori_search</span>\nmin_gram 1 · max_gram 20\ntoken_chars letter, digit' } },
+      { g: '문제', nm: '사전', title: '모르는 상품명은 엉뚱하게 쪼개진다',
+        body: ['형태소 분석기가 "갤럭시북"을 모르면 갤럭시와 북으로 쪼개 엉뚱한 문서와 매칭됩니다. 신조어, 브랜드, 상품명은 <b>사용자 사전</b>(user_dictionary)에 등록합니다.', '사전은 셋입니다. 사용자 사전, 검색에서 뺄 불용어, 같은 뜻을 묶는 동의어("노트북,랩탑,laptop")입니다. 상품 MD가 주간으로 신상품명을 올리고 검색 담당이 리뷰하는 식으로 갱신 책임과 주기를 정해 둡니다.'],
+        call: ['주의', '사전은 만들고 끝이 아니라 운영하는 것입니다. 누가 언제 갱신하는지부터 정합니다.'],
+        code: ['reindex_ops.py · _analyze', 9, 14, [11]],
+        v: V({}), show: [...FIELDS, 'tAbad', 'tB', 'tC', 'dict', 'dictLink'], tags: ['split', 'dict', 'user'], spot: 'dict', flows: [],
+        board: { h: '_analyze "갤럭시북4"', l: '사전 전   갤럭시 · 북 · 4  <span class="bad">✗</span>\n사전 후   갤럭시북 · 4     <span class="ok">✓</span>' },
+        run: async (api) => {
+          await api.wait(1400); if (!api.alive()) return;
+          await api.shoot({ path: [[DICT.x + 32, DICT.y + DICT.d], [DICT.x + 32, 8], [AN, 8]], tone: 'user', speed: 160 }); if (!api.alive()) return;
+          api.burst([AN + 25, ROW[0], 30], 'ok');
+          await api.wait(300); if (!api.alive()) return;
+          api.node('tAbad', false); api.node('tA', true); api.hide('split');
+        } },
+      { g: '해법', nm: '_analyze 회귀', title: '사전을 고칠 때마다 대표 쿼리 토큰을 비교한다',
+        body: ['사전을 고칠 때 두려운 건 다른 검색이 깨지는 것입니다. 대표 쿼리마다 기대 토큰을 스냅샷으로 적어 두고, _analyze API로 <b>실제 색인될 토큰</b>을 받아 비교합니다. 하나라도 다르면 CI에서 배포를 멈춥니다.', '주의할 점이 있습니다. 조사 "을"을 떼는 건 nori_part_of_speech 필터인데, 위 nori_search에는 이 필터가 없습니다. 필터 구성이 이대로면 "노트북을"이 노트북과 을로 나와 세 번째 스냅샷이 실패합니다. 이런 어긋남을 배포 전에 잡아 주는 게 이 테스트입니다.'],
+        code: ['reindex_ops.py · _analyze', 17, 39, [19, 20, 28, 29, 30, 31, 37, 38]],
+        v: V({}), show: [...FIELDS, ...ROWS, 'dict', 'bench', 'benchLink'], tags: ['t0', 't1', 't2', 'ci'], spot: 'bench', flows: [],
+        board: { h: '스냅샷 = 기대 토큰', l: '갤럭시북4  갤럭시북 · 4   사용자 사전\n랩탑 추천  노트북 · 추천  동의어\n노트북을   노트북        조사 제거\n<span class="bad">nori_search엔 조사 필터 없음</span>' },
+        run: async (api) => {
+          api.say('t2', '노트북을 → 노트북');
+          for (let k = 0; k < 3; k++) {
+            await api.wait(300); if (!api.alive()) return;
+            await api.shoot({ path: [[BENCH.x + BENCH.w, -40], [-136, -40], [-136, 12], [AN, 12]], tone: 'user', speed: 260 }); if (!api.alive()) return;
+            await api.shoot({ path: [[AN, 12], [-136, 12], [-136, -40], [BENCH.x + BENCH.w, -40]], tone: 'ok', speed: 260 }); if (!api.alive()) return;
+            api.set({ ['l' + k]: k === 2 ? 2 : 1 }, 1); if (k === 2) { api.burst([BENCH.x + 82, BENCH.y + 24, 24]); api.say('t2', '노트북을 → 노트북 · 을 ✗'); }
+          }
+        } },
+      { g: '문제', nm: '재색인', title: '분석기를 바꾸면 다시 색인해야 한다',
+        body: ['분석기나 매핑을 바꿔도 이미 색인된 문서에는 <b>소급 적용되지 않습니다</b>. 새 규칙으로 다시 색인해야 합니다. 그 사이에도 검색은 계속돼야 합니다.', '앱은 실제 색인 이름 대신 별칭 products만 바라보게 합니다. 새 분석기와 매핑으로 products_v2를 만들고, 그동안 v1은 그대로 서비스합니다. 색인에 버전을 붙여야 롤백할 수 있습니다.'],
+        code: ['reindex_ops.py · alias', 1, 13, [3, 8, 13]],
+        v: V({}), show: [...FIELDS, ...ROWS, ...OPS, 'toV1', 'v2'], tags: ['pole', 'v1', 'v2', 'noRetro'], spot: 'pole', flows: ['search1'],
+        board: { h: '이름 짓기', l: 'ALIAS  products     ← 앱이 보는 이름\nOLD    products_v1  서비스 중\nNEW    <span class="hi">products_v2</span>  새 매핑' } },
+      { g: '해법', nm: '복사와 큐', title: 'v1을 복사하고, 그사이 쓰기는 큐에 모은다',
+        body: ['_reindex API로 v1 데이터를 v2에 전량 복사합니다. 양이 많으면 wait_for_completion=False로 비동기로 돌립니다.', '남은 관문은 재색인 도중 들어온 쓰기입니다. 앱이 v1과 v2에 함께 쓰는 이중 쓰기도 있지만, 변경분을 Kafka 같은 <b>큐에 쌓았다가 재생</b>하는 쪽이 앱을 단순하게 둬서 대규모에서 선호됩니다.'],
+        code: ['reindex_ops.py · alias', 16, 35, [18, 19, 20, 32, 33, 34, 35]],
+        v: V({}), show: [...FIELDS, ...ROWS, ...OPS, 'toV1', 'v2', 'queue', 'qLink'], tags: ['reidx', 'queue', 'dual'], spot: 'q', flows: ['search1', 'toQ'],
+        board: { h: '재색인 중 쓰기', l: '이중 쓰기  앱이 v1 · v2에 동시 쓰기\n          앱에 전환 로직이 샌다\n큐 재생    Kafka 등에 쌓고 재생\n          앱은 몰라도 된다 <span class="ok">선호</span>' },
+        run: async (api) => {
+          await api.wait(400); if (!api.alive()) return;
+          api.flow('copy');
+          await api.wait(2600); if (!api.alive()) return;
+          api.flow('copy', false); api.node('v2rows', true);
+          await api.wait(900); if (!api.alive()) return;
+          api.flow('replay');
+        } },
+      { g: '결과', nm: 'alias 교체', title: '별칭을 한 번에 옮기면 끊김이 없다',
+        body: ['update_aliases 한 요청에 remove(v1)와 add(v2)를 함께 담으면 별칭이 <b>원자적으로</b> 옮겨집니다. 별칭이 비는 순간이 없으니 사용자는 전환을 느끼지 못합니다.', '실행 순서는 create → reindex → replay → swap입니다. 문제가 생기면 별칭을 v1로 되돌리면 바로 원상복구됩니다.'],
+        call: ['핵심', '분석기 변경은 곧 재색인입니다. 별칭 뒤에서 버전을 갈아 끼우면 무중단이 됩니다.'],
+        code: ['reindex_ops.py · alias', 24, 39, [26, 27, 28, 38, 39]],
+        v: V({}), show: [...FIELDS, ...ROWS, ...OPS, 'toV1', 'v2', 'v2rows'], tags: ['pole', 'swap', 'back'], spot: 'pole', flows: ['search1'],
+        board: { h: 'update_aliases', l: 'remove  products → v1\nadd     products → <span class="hi">v2</span>\n두 동작을 한 요청에\n→ 별칭이 비는 순간 없음' },
+        run: async (api) => {
+          await api.wait(1500); if (!api.alive()) return;
+          api.flow('search1', false);
+          await api.wait(700); if (!api.alive()) return;
+          api.node('toV1', false); api.burst([POLE.x + 7, POLE.y + 7, 84], 'ok'); api.node('toV2', true);
+          await api.wait(300); if (!api.alive()) return;
+          api.flow('search2');
+        } },
+      { g: '원리', nm: '샤드 · refresh', title: '샤드는 적게, 적재 중 refresh는 길게',
+        body: ['샤드가 많으면 병렬성은 늘지만 샤드마다 파일, 메모리, 스레드 오버헤드가 붙습니다. 흔한 지침은 <b>샤드당 10~50GB</b>이고, 데이터가 적으면 1개로 충분합니다.', '색인된 문서는 refresh가 일어나야 검색에 보입니다. 기본 1초는 대량 색인에 부담이라, 벌크 적재 중에는 30s나 -1(끄기)로 늘려 처리량을 올립니다. 적재가 끝나면 1s로 되돌립니다.'],
+        code: ['index_design.json · 성능', 1, 32, [4, 6, 32]],
+        v: V({}), show: [...FIELDS, ...ROWS, ...OPS, 'toV2', 'v2', 'v2rows', 'over', 'buf'], tags: ['shard', 'over', 'rf', 'rfBack'], spot: 'v2', flows: ['bulk'],
+        board: { h: '성능 설정', l: 'number_of_shards  <span class="hi">1</span>\nnumber_of_replicas 1\nrefresh_interval  30s (적재 중)\n적재 후            1s' },
+        run: async (api) => {
+          for (let k = 0; k < 2; k++) {
+            api.set({ buf: 1 }, 2400);
+            await api.wait(2600); if (!api.alive()) return;
+            api.set({ buf: 0 }, 250); api.burst([-26, S2.y + 122, 20], 'ok');
+            api.shoot({ path: [[-8, S2.y + 122], [120, S2.y + 122]], tone: 'user', speed: 260 });
+            await api.wait(500); if (!api.alive()) return;
+          }
+        } },
+      { g: '주의', nm: '폭발 · 메모리', title: '필드 수와 벡터 메모리에 상한을 둔다',
+        body: ['dynamic 매핑을 켜 두고 키가 매번 다른 JSON을 넣으면 필드가 끝없이 늘어 클러스터가 죽습니다. <b>dynamic: strict</b>로 매핑에 없는 필드를 거부하고, total_fields 1000과 nested_fields 50으로 상한을 둡니다.', '벡터 필드의 HNSW 그래프는 메모리에 있어야 빠릅니다. 대략 dims × 문서 수 × 4바이트로, 768차원 100만 건이면 약 3.1GB, 1000만 건이면 약 31GB입니다. 미리 잡지 않으면 색인은 되는데 검색이 디스크로 새어 느려집니다.'],
+        code: ['index_design.json · 성능', 7, 29, [8, 9, 13, 18, 19, 23, 24]],
+        v: V({ mem: 3.1 }), show: [...FIELDS, ...ROWS, ...OPS, 'toV2', 'v2', 'v2rows', 'fields', 'limit', 'memBar'], tags: ['limit', 'boom', 'mem1'], spot: null, flows: [],
+        board: { h: '벡터 메모리 어림', l: 'dims × docs × 4B\n768  × 100만   ≈ 3.1GB\n768  × 1000만  ≈ <span class="bad">31GB</span>\n1536 × 1000만  ≈ 61GB' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          api.set({ fld: 1.25 }, 2600);
+          await api.wait(1900); if (!api.alive()) return;
+          api.set({ fbad: 1 }, 1); api.burst([352, S2.y + 62, SH + 110]);
+          await api.wait(1100); if (!api.alive()) return;
+          api.hide('boom'); api.show('strict'); api.set({ fld: 0.45, fbad: 0 }, 900);
+          await api.wait(1200); if (!api.alive()) return;
+          api.set({ mem: 31 }, 1800); api.show('mem10');
+        } },
+      { g: '정리', nm: '설계 리뷰', title: '색인을 만들기 전에 설계 문서 한 장',
+        body: ['설계 문서는 네 칸이면 충분합니다. 필드 목록, 질의 패턴, 분석기와 사전, 용량 추정입니다. 채우다 보면 "정렬만 하는데 왜 text지?" 같은 모순이 드러납니다.', '리뷰에서 거를 안티패턴은 셋입니다. 전 필드 dynamic, 색인·검색 분석기 불일치, alias 없는 재색인입니다. 참고로 search_analyzer를 비워 두면 ES는 <b>analyzer를 검색에도 그대로 씁니다</b>. 리뷰 스크립트의 두 번째 검사는 이 경우에도 경고하니, 불일치는 검색 쪽 분석기를 따로 지정했을 때 생긴다는 점을 사람이 확인합니다.'],
+        call: ['정리', '이 세 안티패턴만 피해도 대형 사고 대부분을 막습니다. 다음 장에서는 로그로 품질을 재고 고칩니다.'],
+        code: ['reindex_ops.py · 리뷰', 7, 39, [14, 16, 22, 23, 27, 39]],
+        v: V({ fld: 0.45, mem: 3.1 }), show: [...FIELDS, ...ROWS, ...OPS, 'toV2', 'v2', 'v2rows', 'fields', 'limit', 'memBar'], tags: ['aDyn', 'aAn', 'aRe'], spot: null, flows: ['search2'],
+        board: { h: '설계 문서 네 칸', l: '① 필드 목록  타입 · 분석기 · 멀티필드\n② 질의 패턴  정확 · 부분 · 자동완성 · 벡터\n③ 분석기     사전 셋 · 갱신 주체\n④ 용량 추정  문서 수 · 벡터 메모리 · 샤드' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

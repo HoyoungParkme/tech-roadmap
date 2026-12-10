@@ -74,7 +74,7 @@
   function faceText(par, o) {
     const [sx, sy] = P(o.at[0], o.at[1], o.at[2] || 0);
     const M = { left: [C, 0.5, 0, 1], right: [C, -0.5, 0, 1], top: [C, 0.5, -C, 0.5] }[o.face || 'left'];
-    const t = el('text', { class: 'face-t ' + (o.cls || ''), transform: `matrix(${M.join(',')},${sx.toFixed(1)},${sy.toFixed(1)})`, 'font-size': o.size || 11 }, par);
+    const t = el('text', { class: 'face-t ' + (/[가-힣]/.test(o.text) ? 'sans ' : '') + (o.cls || ''), transform: `matrix(${M.join(',')},${sx.toFixed(1)},${sy.toFixed(1)})`, 'font-size': o.size || 11 }, par);
     t.textContent = o.text;
     return t;
   }
@@ -185,24 +185,24 @@
     ];
     return f;
   }
-  function paint(f, tone) { const t = TONES[tone]; f[0].setAttribute('fill', t[1]); f[1].setAttribute('fill', t[2]); f[2].setAttribute('fill', t[0]); }
+  function paintPk(f, tone) { const t = TONES[tone]; f[0].setAttribute('fill', t[1]); f[1].setAttribute('fill', t[2]); f[2].setAttribute('fill', t[0]); }
 
   function measure(path) {
     const seg = [];
     let L = 0;
     for (let i = 1; i < path.length; i++) {
       const a = path[i - 1], b = path[i];
-      const l = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const l = Math.max(1e-6, Math.hypot(b[0] - a[0], b[1] - a[1], (b[2] || 0) - (a[2] || 0))); // 경로 점은 [x, y] 또는 [x, y, z]
       seg.push([a, b, L, l]); L += l;
     }
     return { seg, L };
   }
   function along(m, s) {
     for (const [a, b, s0, l] of m.seg) {
-      if (s <= s0 + l) { const t = (s - s0) / l; return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]; }
+      if (s <= s0 + l) { const t = (s - s0) / l; return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, (a[2] || 0) + ((b[2] || 0) - (a[2] || 0)) * t]; }
     }
     const last = m.seg[m.seg.length - 1][1];
-    return [last[0], last[1]];
+    return [last[0], last[1], last[2] || 0];
   }
 
   function Flows(layer) {
@@ -221,11 +221,11 @@
     function place(p) {
       const { m } = p.f;
       const s = p.s <= m.L ? p.s : 2 * m.L - p.s;
-      const [x, y] = along(m, Math.max(0, s));
+      const [x, y, z] = along(m, Math.max(0, s));
       const sz = p.f.size || 9;
-      const [sx, sy] = P(x - sz / 2, y - sz / 2, 4);
+      const [sx, sy] = P(x - sz / 2, y - sz / 2, 4 + z);
       p.g.setAttribute('transform', `translate(${sx.toFixed(1)},${sy.toFixed(1)})`);
-      if (p.f.back && !p.back && p.s > p.f.m.L) { p.back = true; paint(p.faces, p.f.backTone || 'ok'); }
+      if (p.f.back && !p.back && p.s > p.f.m.L) { p.back = true; paintPk(p.faces, p.f.backTone || 'ok'); }
     }
     return {
       set(id, o) {
@@ -271,9 +271,9 @@
       },
       jump(target) { Object.assign(cur, target); Object.assign(from, cur); Object.assign(to, cur); },
       tick(now) {
-        const k = dur ? Math.min(1, (now - t0) / dur) : 1;
+        const k = dur ? Math.max(0, Math.min(1, (now - t0) / dur)) : 1;
         const e = ease(k);
-        for (const key in to) cur[key] = from[key] + (to[key] - from[key]) * e;
+        for (const key in to) cur[key] = to[key] == null || typeof to[key] !== 'number' ? to[key] : typeof from[key] !== 'number' ? to[key] : from[key] + (to[key] - from[key]) * e; // null·글자 값(시작이나 끝)은 트윈 없이 바로
         return k < 1;
       },
     };
@@ -287,5 +287,13 @@
     el('rect', { x: box[0], y: box[1], width: box[2], height: box[3], fill: 'url(#iso-grid)', class: 'grid-bg' }, svg);
   }
 
-  window.ISO = { P, el, TONES, mixTone, box, reshape, paint, faceText, server, cyl, pawn, link, tag, spot, Flows, Tween, grid };
+  /* 옮길 수 있는 묶음: 안에 부품을 그리고 m.to(dx, dy, dz) 로 세계 좌표만큼 옮긴다 (CSS 등장 효과와 겹치지 않게 안쪽 g 에 건다) */
+  function mover(par, cls) {
+    const outer = el('g', { class: cls || '' }, par), g = el('g', {}, outer);
+    g.to = (dx = 0, dy = 0, dz = 0) => { const [x, y] = P(dx, dy, dz); g.setAttribute('transform', `translate(${x.toFixed(1)},${y.toFixed(1)})`); };
+    g.outer = outer;
+    return g;
+  }
+
+  window.ISO = { P, el, TONES, mixTone, box, reshape, paint, faceText, mover, server, cyl, pawn, link, tag, spot, Flows, Tween, grid };
 })();

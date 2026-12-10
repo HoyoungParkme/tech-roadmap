@@ -17,7 +17,8 @@ const URL = `http://localhost:8766/${name}.html`;
   const errs = [];
   page.on('pageerror', (e) => errs.push('pageerror ' + e.message));
   page.on('console', (m) => { if (m.type() === 'error') errs.push('console ' + m.text()); });
-  await page.goto(URL + '#s=0', { waitUntil: 'networkidle' });
+  await page.goto(URL + '#s=0', { waitUntil: 'networkidle', timeout: 60000 });
+  await page.waitForFunction(() => window.__iso && window.__iso.steps, null, { timeout: 30000 }); // 부하가 크면 늦게 뜬다
   await page.waitForTimeout(1500);
   const n = await page.evaluate(() => window.__iso.steps.length);
   let total = 0;
@@ -54,7 +55,8 @@ const URL = `http://localhost:8766/${name}.html`;
     console.log(String(i + 1).padStart(2), issues.length ? issues.join(' ; ') : 'ok');
   }
   const m = await browser.newPage({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 2 });
-  await m.goto(URL + '#s=1', { waitUntil: 'networkidle' });
+  await m.goto(URL + '#s=1', { waitUntil: 'networkidle', timeout: 60000 });
+  await m.waitForFunction(() => window.__iso, null, { timeout: 30000 });
   await m.waitForTimeout(2500);
   await m.screenshot({ path: path.join(out, 'mobile.png'), fullPage: true });
   const sw = await m.evaluate(() => document.documentElement.scrollWidth);
