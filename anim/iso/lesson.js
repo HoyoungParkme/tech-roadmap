@@ -73,7 +73,7 @@
   <section class="iso-left">
     <div class="pf-card stagecard">
       <div class="head">
-        <div><div class="kick">${M.kick || M.part}</div><h1>${M.title}</h1><p class="sub">${M.sub || ''}</p></div>
+        <div><div class="kick">${M.kick || M.part}</div><h1>${esc(M.title)}</h1><p class="sub">${esc(M.sub || '')}</p></div>
         <div class="chips">${(M.chips || []).map((c, i) => `<span class="pf-chip ${i ? 'brand' : ''}">${c}</span>`).join('')}<span class="pf-chip brand">${C.steps.length}단계</span></div>
       </div>
       <div class="hud" id="hud" style="--hud-n:${(C.hud || []).length}">${(C.hud || []).map((h) => `<div class="hc" data-k="${h.k}"><div class="k">${h.label}</div><div class="v"></div></div>`).join('')}</div>
@@ -175,7 +175,7 @@
       const next = C.steps[i + 1];
       narr.innerHTML = `
         <div class="nr-top"><span class="nr-count">${i + 1} / ${C.steps.length}</span><span class="nr-tag ${s.g}">${s.g}</span></div>
-        <h2>${s.title}</h2>
+        <h2>${esc(s.title)}</h2>
         <div class="nr-body">${s.body.map((p) => `<p>${p}</p>`).join('')}</div>
         ${s.call ? `<div class="nr-call ${s.call[0]}"><b>${s.call[0]}</b>${s.call[1]}</div>` : ''}
         ${codeHtml}
