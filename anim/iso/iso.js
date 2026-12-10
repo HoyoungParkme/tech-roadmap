@@ -23,6 +23,7 @@
     bad:   ['#ffe2e2', '#f8bdbd', '#ef9d9d'],
     mute:  ['#f5f5f2', '#e6e6e1', '#d7d7d1'],
     ok:    ['#e4f6dd', '#c5e9b7', '#a6da94'],
+    dark:  ['#3d4350', '#2c313b', '#23272f'], // 짙은 바탕(다크 모드 화면 등). 위 글자는 face-t.light
   };
 
   // 색 섞기 (DB 가 달아오르는 것 같은 연속 변화에 쓴다)
@@ -44,7 +45,7 @@
   function box(par, o) {
     const g = el('g', { class: 'n ' + (o.cls || '') }, par);
     const { x, y, w, d, h } = o, z = o.z || 0;
-    const t = TONES[o.tone || 'mute'];
+    const t = Array.isArray(o.tone) ? o.tone : TONES[o.tone || 'mute']; // tone 은 이름 또는 [윗면, 왼쪽, 오른쪽] 색 배열
     const sh = !o.dash && !o.noShadow ? el('polygon', { class: 'shadow', points: pts([P(x + 7, y + 7), P(x + w + 7, y + 7), P(x + w + 7, y + d + 7), P(x + 7, y + d + 7)]) }, g) : null;
     const st = o.dash ? { fill: 'none', class: 'face dash' } : { class: 'face' };
     const q = boxPts(x, y, w, d, h, z);
@@ -72,14 +73,22 @@
     if (f.left) { f.top.setAttribute('fill', t[0]); f.left.setAttribute('fill', t[1]); f.right.setAttribute('fill', t[2]); }
     else { f.top.setAttribute('fill', t[0]); f.body.setAttribute('fill', t[1]); if (f.shade) f.shade.setAttribute('fill', t[2]); }
   }
+  /* 점선 ↔ 실선 바꾸기: on 이면 점선(속 빈 칸), 아니면 실선(tone 으로 칠함). box·cyl·panel 모두 */
+  function dashed(g, on, tone) {
+    for (const f of Object.values(g._faces || {})) if (f) f.classList.toggle('dash', !!on);
+    if (!on && tone) paint(g, tone);
+  }
+
   /* 면 위의 글자: face = 'left'(앞 왼쪽 면, x 방향으로 읽힘) | 'right'(앞 오른쪽 면) | 'top'(윗면). at 은 글자 시작점(세계 좌표) */
   function faceText(par, o) {
     const [sx, sy] = P(o.at[0], o.at[1], o.at[2] || 0);
-    const M = { left: [C, 0.5, 0, 1], right: [C, -0.5, 0, 1], top: [C, 0.5, -C, 0.5] }[o.face || 'left'];
+    const M = { left: [C, 0.5, 0, 1], right: [C, -0.5, 0, 1], top: [C, 0.5, -C, 0.5], topy: [C, -0.5, C, 0.5] }[o.face || 'left']; // topy: 윗면에서 y 방향(오른쪽 위로)으로 읽힘
     const t = el('text', { class: 'face-t ' + (/[가-힣]/.test(o.text) ? 'sans ' : '') + (o.cls || ''), transform: `matrix(${M.join(',')},${sx.toFixed(1)},${sy.toFixed(1)})`, 'font-size': o.size || 11, 'text-anchor': o.anchor || null }, par);
     t.textContent = o.text;
     // fit: 세계 길이(면의 폭). 글자가 더 길면 글자 크기를 줄여 맞춘다
-    if (o.fit) { try { const w = t.getBBox().width; if (w > o.fit) t.setAttribute('font-size', ((o.size || 11) * o.fit / w).toFixed(2)); } catch (e) { /* 그려지기 전 */ } }
+    const fitNow = () => { if (!o.fit) return; t.setAttribute('font-size', o.size || 11); try { const w = t.getBBox().width; if (w > o.fit) t.setAttribute('font-size', ((o.size || 11) * o.fit / w).toFixed(2)); } catch (e) { /* 그려지기 전 */ } };
+    fitNow();
+    t._say = (text) => { t.textContent = text; fitNow(); }; // 면 글자 바꾸기 (fit 이 있으면 다시 맞춘다)
     return t;
   }
 
@@ -100,7 +109,7 @@
   function cyl(par, o) {
     const g = el('g', { class: 'n ' + (o.cls || '') }, par);
     const { x, y, r, h } = o;
-    const t = TONES[o.tone || 'db'];
+    const t = Array.isArray(o.tone) ? o.tone : TONES[o.tone || 'db']; // tone 은 이름 또는 [윗면, 왼쪽, 오른쪽] 색 배열
     const [cx, cb] = P(x, y, o.z || 0);
     const ct = cb - h;
     const rx = r * Math.SQRT2 * C, ry = (r * Math.SQRT2) / 2;
@@ -125,7 +134,7 @@
     const g = el('g', { class: 'n pawn ' + (o.cls || '') }, par);
     const { x, y } = o;
     g._at = [x, y, (o.z || 0) + 20];
-    const t = TONES[o.tone || 'user'];
+    const t = Array.isArray(o.tone) ? o.tone : TONES[o.tone || 'user']; // tone 은 이름 또는 [윗면, 왼쪽, 오른쪽] 색 배열
     const [cx, cb] = P(x, y, o.z || 0);
     const r = 6, h = 12, rx = r * Math.SQRT2 * C, ry = (r * Math.SQRT2) / 2;
     el('ellipse', { class: 'shadow', cx: cx + 3, cy: cb + 2, rx: rx + 1, ry: ry + 1 }, g);
@@ -301,6 +310,21 @@
     return g;
   }
 
+  /* 세운 판(벽·화면·카드): plane 'xz' 는 y 가 고정된 판(앞 왼쪽 면과 같은 방향), 'yz' 는 x 가 고정된 판(앞 오른쪽 면 방향).
+     {x, y, z, w(가로 길이), h(높이), plane, tone|fill, dash, cls}. 판 위 글자는 faceText 의 face 'left'('xz') / 'right'('yz') 로 붙인다 */
+  function panel(par, o) {
+    const g = el('g', { class: 'n ' + (o.cls || '') }, par);
+    const { x, y, w, h } = o, z = o.z || 0;
+    const q = o.plane === 'yz' ? [P(x, y, z), P(x, y + w, z), P(x, y + w, z + h), P(x, y, z + h)] : [P(x, y, z), P(x + w, y, z), P(x + w, y, z + h), P(x, y, z + h)];
+    const t = Array.isArray(o.tone) ? o.tone : TONES[o.tone || 'mute']; // tone 은 이름 또는 [윗면, 왼쪽, 오른쪽] 색 배열
+    g._face = el('polygon', { class: 'face' + (o.dash ? ' dash' : ''), fill: o.dash ? 'none' : (o.fill || (o.plane === 'yz' ? t[2] : t[1])), points: pts(q) }, g);
+    g._faces = { top: g._face, left: g._face, right: g._face };
+    g._at = o.plane === 'yz' ? [x, y + w / 2, z + h] : [x + w / 2, y, z + h];
+    return g;
+  }
+  /* 화면 좌표(svg 안의 x, y)를 바닥(z) 위 세계 좌표로 되돌린다 */
+  function unP(sx, sy, z = 0) { const a = sx / C, b = 2 * (sy + z); return [(a + b) / 2, (b - a) / 2]; }
+
   /* 무대 글자: 세계 좌표 at 에 바로 선 글자(축 눈금·구역 이름 등). 꼬리표가 아니라 점검의 꼬리표 개수에 들지 않는다 */
   function label(par, o) {
     const [x, y] = P(o.at[0], o.at[1], o.at[2] || 0);
@@ -317,5 +341,5 @@
     kids.sort((a, b) => k(a) - k(b)).forEach((g) => par.appendChild(g));
   }
 
-  window.ISO = { P, el, TONES, mixTone, box, reshape, paint, faceText, label, mover, sortDepth, server, cyl, pawn, link, tag, spot, Flows, Tween, grid };
+  window.ISO = { P, unP, el, TONES, mixTone, box, panel, reshape, paint, dashed, faceText, label, mover, sortDepth, server, cyl, pawn, link, tag, spot, Flows, Tween, grid };
 })();

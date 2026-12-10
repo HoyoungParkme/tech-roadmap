@@ -49,6 +49,7 @@ const URL = `http://localhost:8766/${name}.html`;
         if ((w * h) / (r.width * r.height) > 0.3 && r.width * r.height < 200000) res.push('설명 카드가 장면을 가림');
       }
       if (vis.length > 6) res.push('꼬리표가 6개를 넘음(' + vis.length + ')');
+      if (br && (b.scrollWidth > b.clientWidth + 2 || b.scrollHeight > b.clientHeight + 2)) res.push('설명 카드 안 글·표가 카드 밖으로 넘침');
       if (document.querySelectorAll('.tag.hand:not(.off)').length > 1) res.push('손글씨 꼬리표가 2개 이상');
       if (document.querySelectorAll('.nr-body b').length > 3) res.push('본문 굵은 글씨가 3곳을 넘음');
       const narr = document.getElementById('narr').getBoundingClientRect();
