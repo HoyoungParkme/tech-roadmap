@@ -1,7 +1,7 @@
 # 사용: PYTHONUTF8=1 python scripts/build_hub.py
 # 루트 index.html(첫 화면)을 A형 표준으로 다시 만든다.
 #  - 주제 목록 CATS 는 기존 파일의 리터럴을 그대로 옮긴다 (check_pages.js 와 regression.yml 이 이 형식을 읽는다)
-#  - ANIM: 주제별로 레슨 화면(anim/lesson.jsx)으로 바뀐 장 수 — 주제를 변환할 때마다 다시 돌린다
+#  - ANIM: 주제별로 레슨 화면(A형 anim/lesson.jsx 또는 아이소 anim/iso/lesson.js)으로 바뀐 장 수 — 주제를 변환할 때마다 다시 돌린다
 import json, pathlib, re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -10,8 +10,10 @@ cats = re.search(r"(const CATS = \[[\s\S]*?\n    \];)", src).group(1)
 anim = {}
 for d in sorted(ROOT.iterdir()):
     if not d.is_dir() or d.name.startswith('.'): continue
-    n = sum(1 for f in d.glob("part*/*.html") if "anim/lesson.jsx" in f.read_text(encoding="utf-8"))
-    if n: anim[d.name] = n
+    # A형 레슨(part*/ 의 anim/lesson.jsx)과 아이소 레슨(iso/ 의 anim/iso/lesson.js)을 장 번호로 합쳐 센다
+    ids = {f.stem for f in d.glob("part*/*.html") if "anim/lesson.jsx" in f.read_text(encoding="utf-8")}
+    ids |= {f.stem for f in d.glob("iso/*.html") if "anim/iso/lesson.js" in f.read_text(encoding="utf-8")}
+    if ids: anim[d.name] = len(ids)
 
 PAGE = """<!DOCTYPE html>
 <html lang="ko">
