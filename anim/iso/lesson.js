@@ -181,7 +181,7 @@
         ${codeHtml}
         <div class="nr-nav">
           <button class="pf-btn" id="prev" ${i === 0 ? 'disabled' : ''}>← 이전</button>
-          <button class="pf-btn primary" id="next">${next ? `<span>다음: ${next.nm}</span><span>→</span>` : `<span>${M.next ? '다음 챕터' : '처음으로'}</span><span>→</span>`}</button>
+          <button class="pf-btn primary" id="next">${next ? `<span>다음: ${esc(next.nm)}</span><span>→</span>` : `<span>${M.next ? '다음 챕터' : '처음으로'}</span><span>→</span>`}</button>
         </div>
         <div class="nr-keys"><kbd>←</kbd> <kbd>→</kbd> 단계 · <kbd>R</kbd> 다시 보기 · <kbd>Space</kbd> 흐름 멈춤</div>`;
       const d = narr.querySelector('details');
@@ -191,7 +191,7 @@
     }
 
     const rail = document.getElementById('rail');
-    rail.innerHTML = C.steps.map((s, i) => `<li><button aria-label="${i + 1}단계 ${s.nm}">${i + 1}</button><span class="nm">${s.nm}</span></li>`).join('');
+    rail.innerHTML = C.steps.map((s, i) => `<li><button aria-label="${i + 1}단계 ${esc(s.nm)}">${i + 1}</button><span class="nm">${esc(s.nm)}</span></li>`).join('');
     [...rail.querySelectorAll('button')].forEach((b, i) => (b.onclick = () => go(i)));
     const learn = document.getElementById('learn');
     learn.innerHTML = (C.learn || []).map(([t]) => `<li><span class="c">${ICON.check}</span>${t}</li>`).join('');
