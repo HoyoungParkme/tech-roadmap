@@ -67,7 +67,10 @@
     g._at = [b.x + b.w / 2, b.y + b.d / 2, b.z + b.h];
   }
   /* 다시 칠하기: box·server·cyl 모두 */
+  // 묶음 g(직접 만든 'n' 그룹)를 받으면 안에 든 상자들을 모두 칠한다
+  const shapesIn = (g) => (g._faces ? [g] : [...g.querySelectorAll('g')].filter((x) => x._faces));
   function paint(g, tone) {
+    if (!g._faces) { for (const x of shapesIn(g)) paint(x, tone); return; }
     const t = Array.isArray(tone) ? tone : TONES[tone];
     const f = g._faces;
     if (f.left) { f.top.setAttribute('fill', t[0]); f.left.setAttribute('fill', t[1]); f.right.setAttribute('fill', t[2]); }
@@ -75,6 +78,7 @@
   }
   /* 점선 ↔ 실선 바꾸기: on 이면 점선(속 빈 칸), 아니면 실선(tone 으로 칠함). box·cyl·panel 모두 */
   function dashed(g, on, tone) {
+    if (!g._faces) { for (const x of shapesIn(g)) dashed(x, on, tone); return; }
     for (const f of Object.values(g._faces || {})) if (f) f.classList.toggle('dash', !!on);
     if (!on && tone) paint(g, tone);
   }
@@ -95,12 +99,12 @@
   /* 서버: 상자 + 오른쪽 면의 슬롯 줄 + 상태 불빛 */
   function server(par, o) {
     const g = box(par, o);
-    const { x, y, w, d, h } = o;
+    const { x, y, w, d, h } = o, z0 = o.z || 0; // 띄운 서버(z)도 슬롯·불빛이 상자를 따라가게
     for (let k = 1; k <= 3; k++) {
-      const z = (h * k) / 4;
+      const z = z0 + (h * k) / 4;
       el('polyline', { class: 'slot', points: pts([P(x + w, y + d * 0.18, z), P(x + w, y + d * 0.62, z)]) }, g);
     }
-    const [lx, ly] = P(x + w, y + d * 0.8, (h * 3) / 4);
+    const [lx, ly] = P(x + w, y + d * 0.8, z0 + (h * 3) / 4);
     g._led = el('circle', { class: 'led', cx: lx, cy: ly, r: 3 }, g);
     return g;
   }
