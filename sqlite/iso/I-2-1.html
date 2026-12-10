@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Single-writer 모델 · SQLite</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* SQLite I-2-1. Single-writer 모델 — 파일 락 다섯 단계 */
+(() => {
+  const { el, box, paint, faceText, link } = ISO;
+
+  // 기존 챕터의 코드 (sqlite/part1/I-2-1.html 에서 그대로, 사실 오류 줄만 고침)
+  const CODE = {
+    'open-connections.py': ['"""','Step 1. 같은 .db 파일에 여러 프로세스가 동시에 연결한다','','의존성: 표준 라이브러리 sqlite3','"""','import sqlite3','from multiprocessing import Process','from pathlib import Path','','DB_PATH = Path("users.db")','','def reader(name: str) -> None:','    """파일을 열기만 하면 아직 락은 없다."""','    conn = sqlite3.connect(DB_PATH)','    # 아직 SELECT 도 안 했으므로 lock = UNLOCKED','    conn.close()','','def writer() -> None:','    """writer 도 연결만 한 상태."""','    conn = sqlite3.connect(DB_PATH)','    conn.close()','','if __name__ == "__main__":','    procs = [','        Process(target=reader, args=("A",)),','        Process(target=reader, args=("B",)),','        Process(target=reader, args=("C",)),','        Process(target=writer),','    ]','    for p in procs: p.start()','    for p in procs: p.join()','','# → 다음 단계 (Step 2): "reader 들이 SELECT 하면 SHARED 락"'],
+    'shared-lock.sql': ['-- Step 2. Reader 3명이 동시에 SHARED 락 획득','','-- Reader A','SELECT * FROM users WHERE id = 1;  -- SHARED 락 (자동)','','-- Reader B (동시)','SELECT COUNT(*) FROM users;        -- 추가 SHARED 락 OK','','-- Reader C (동시)','SELECT * FROM users WHERE name LIKE \'A%\';  -- SHARED 락 OK','','-- SHARED 락의 성질:','--   • 여러 connection 이 동시에 가질 수 있다','--   • read 만 가능, write 는 불가','--   • writer 가 RESERVED 잡고 기다리고 있어도 read 는 계속 가능','','-- 트랜잭션 외부 SELECT 는:','--   1) SHARED 잡기','--   2) 데이터 읽기','--   3) 결과 반환 직후 SHARED 해제','--   → 매우 짧은 시간만 락을 점유','','-- → 다음 단계 (Step 3): "writer 가 BEGIN 하면 RESERVED"'],
+    'reserved-lock.sql': ['-- Step 3. Writer 1 이 RESERVED 락 획득','','-- Writer 1','BEGIN IMMEDIATE;                -- 곧바로 RESERVED 락 잡음','UPDATE users SET email = \'X\' WHERE id = 1;','','-- 동시에 다른 Writer 가 BEGIN IMMEDIATE 를 시도하면:','--   → SQLITE_BUSY 에러 즉시 반환','--   → "database is locked"','','-- 그러나 reader 들은 영향 없음:','--   Reader A: SELECT * FROM users WHERE id = 2;  -- OK (SHARED 추가 가능)','--   Reader B: SELECT COUNT(*) FROM users;        -- OK','','-- BEGIN vs BEGIN IMMEDIATE vs BEGIN EXCLUSIVE','--   BEGIN           : 지연 락 (첫 write 시 RESERVED 잡음)','--   BEGIN IMMEDIATE : 즉시 RESERVED — 권장','--   BEGIN EXCLUSIVE : 즉시 EXCLUSIVE — reader 도 막음','','-- → 다음 단계 (Step 4): "COMMIT 직전 PENDING/EXCLUSIVE"'],
+    'pending-exclusive.sql': ['-- Step 4. COMMIT 직전의 락 격상','','-- Writer 1 (Step 3 의 트랜잭션 계속)','-- ... (페이지 수정 누적) ...','','COMMIT;  -- 내부적으로:','         --   1) RESERVED → PENDING 격상 (신규 SHARED 차단)','         --   2) 기존 SHARED reader 들이 자기 read 끝낼 때까지 대기','         --   3) 모두 해제되면 PENDING → EXCLUSIVE 격상','         --   4) main 파일에 변경 페이지 쓰기 + fsync','         --   5) journal 삭제 → EXCLUSIVE 해제','','-- EXCLUSIVE 가 잡혀있는 동안:','--   Reader A: SELECT ...  →  SQLITE_BUSY','--   Writer 2: BEGIN IMM   →  SQLITE_BUSY','','-- 다만 이 구간은 보통 짧다 (main 쓰기 + fsync 동안만)','--   → PRAGMA busy_timeout = 5000 켜두면','--     5초까지 자동 대기 후 재시도 → 사실상 안 보임','','-- → 다음 단계 (Step 5): "그래서 SQLite 동시성의 본질은?"'],
+    'safe-write.py': ['"""','Step 5. 실전 — single-writer 한계를 우회하는 패턴','','의존성: 표준 라이브러리 sqlite3','"""','import sqlite3','from pathlib import Path','','DB_PATH = Path("users.db")','','def safe_connect() -> sqlite3.Connection:','    """busy_timeout 켜고 WAL 모드로 접속한다."""','    conn = sqlite3.connect(DB_PATH, isolation_level=None)','    # 락 충돌 시 5초까지 자동 재시도 → SQLITE_BUSY 거의 안 봄','    conn.execute("PRAGMA busy_timeout = 5000")','    # WAL 모드: reader 와 writer 가 서로 안 막음','    conn.execute("PRAGMA journal_mode = WAL")','    return conn','','def write_user(name: str, email: str) -> int:','    """짧고 빠르게 트랜잭션을 끝낸다 = single-writer 한계 회피."""','    with safe_connect() as conn:','        conn.execute("BEGIN IMMEDIATE")','        cur = conn.execute(','            "INSERT INTO users(name, email) VALUES(?, ?)",','            (name, email),','        )','        conn.execute("COMMIT")','    return cur.lastrowid','','# 핵심 운영 팁:','#   • 트랜잭션을 최대한 짧게 → 쓰기 락 점유 시간 최소화','#   • busy_timeout 으로 자동 재시도','#   • WAL 모드로 read/write 동시성 끌어올리기 (Part IV)'],
+  };
+
+  // 세계 좌표: 왼쪽에 프로세스 한 줄(위에서부터 W2·W1 writer, D·A·B·C reader) → 가운데 users.db → 오른쪽 위 락 사다리
+  const AY = { W2: -330, W1: -270, D: -210, A: -150, B: -90, C: -30 };   // 프로세스 상자 y 시작 (폭·깊이 44)
+  const YT = { W2: -100, W1: -85, D: -65, A: -45, B: -25, C: -5 };      // users.db 왼쪽 면에 닿는 y
+  const yc = (k) => AY[k] + 22;
+  const lane = (k, end = 250) => [[14, yc(k)], [228, yc(k)], [228, YT[k]], [end, YT[k]]];
+  const stopAtGate = (k) => [[14, yc(k)], [162, yc(k)]];
+  const stopAtFile = (k) => [[14, yc(k)], [228, yc(k)], [228, YT[k]], [244, YT[k]]];
+  const WAL_LANE = [[14, yc('W1')], [416, yc('W1')], [416, -112]];
+  const LV = ['UNLOCKED', 'SHARED', 'RESERVED', 'PENDING', 'EXCLUSIVE'];
+  const LT = ['ok', 'app', 'user', 'user', 'user'];
+
+  // 상태: r* reader(0 쉼, 1 SHARED, 2 BUSY), w1(0 쉼, 1 RESERVED, 2 PENDING, 3 EXCLUSIVE), w2(0 쉼, 2 BUSY), lv 사다리 단계, gate PENDING 문
+  const S0 = { lock: 'UNLOCKED', sh: 0, res: 0, rD: 0, rA: 0, rB: 0, rC: 0, w1: 0, w2: 0, lv: 0, gate: 0, wal: 0 };
+  const SH = { ...S0, lock: 'SHARED', sh: 3, rA: 1, rB: 1, rC: 1, lv: 1 };
+  const RES = { ...SH, lock: 'RESERVED', res: 1, w1: 1, lv: 2 };
+  const BUSY2 = { ...RES, w2: 2 };
+  const PEND = { ...RES, lock: 'PENDING', w1: 2, lv: 3, gate: 1 };
+  const EXCL = { ...PEND, lock: 'EXCLUSIVE', sh: 0, rA: 0, rB: 0, rC: 0, w1: 3, lv: 4, rD: 2, w2: 2 };
+  const AFTER = { ...S0, lock: 'SHARED', sh: 1, rD: 1, lv: 1 };
+  const WAL = { ...S0, lock: 'WAL', sh: 3, res: 1, rA: 1, rB: 1, rC: 1, w1: 1, w2: 2, lv: -1, wal: 1 };
+  const ACT = ['pA', 'pB', 'pC', 'pW1', 'file', 'lanes', 'ladder'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'SQLite', topicId: 'sqlite', part: 'Part I SQLite의 본질', id: 'I-2-1', kick: 'Part I · SQLite의 본질 · 챕터 3 / 4',
+      title: 'Single-writer 모델', sub: 'reader는 여럿, writer는 하나. 파일 락 다섯 단계가 그 순서를 정한다.',
+      chips: ['중급'], back: '../index.html', old: '../part1/I-2-1.html', next: './I-2-2.html',
+    },
+    hud: [
+      { k: 'lock', label: 'users.db 락 단계' },
+      { k: 'sh', label: 'SHARED 보유 연결', fmt: 'int' },
+      { k: 'res', label: '쓰기 예약 (RESERVED 이상)', fmt: 'int' },
+    ],
+    init: S0,
+    viewBox: [-200, -232, 920, 450],
+    boardPos: 'bl',
+    legend: [['#c2d5f7', 'reader · SHARED'], ['#fde0a8', 'writer · 쓰기 락'], ['#d9ccf4', 'users.db'], ['#f8bdbd', 'BUSY · PENDING 문'], ['#e6e6e1', '쉬는 연결']],
+    code: CODE,
+    learn: [['SHARED와 RESERVED가 막는 것', 3], ['database is locked가 나는 자리', 4], ['PENDING·EXCLUSIVE와 busy_timeout', 8], ['WAL에서도 writer는 하나', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 길
+      const lanes = node('lanes', el('g', { class: 'n' }, L.link));
+      ['A', 'B', 'C', 'W1'].forEach((k) => link(lanes, lane(k)));
+      link(node('laneD', el('g', { class: 'n' }, L.link)), lane('D'));
+      link(node('laneW2', el('g', { class: 'n' }, L.link)), lane('W2'));
+      link(node('laneWal', el('g', { class: 'n' }, L.link)), WAL_LANE, 'dash');
+
+      spot('readers', [-8, -98], 110); spot('w1', [-8, yc('W1')], 46); spot('w2', [-8, yc('W2')], 46);
+      spot('file', [315, -50], 100); spot('ladder', [480, -165], 76); spot('gate', [174, -122], 70); spot('d', [-8, yc('D')], 46);
+
+      // 프로세스 상자
+      const P = {};
+      ['D', 'A', 'B', 'C', 'W1', 'W2'].forEach((k) => {
+        P[k] = node('p' + k, box(L.node, { x: -30, y: AY[k], w: 44, d: 44, h: 34, tone: 'mute' }));
+        faceText(P[k], { at: [-22, AY[k] + 16, 34], face: 'top', text: k, size: 15 });
+      });
+
+      // PENDING 문: reader 길을 가로막는 빨간 판
+      const gate = box(L.node, { x: 170, y: -222, w: 8, d: 200, h: 24, tone: 'bad' });
+
+      // users.db 와 그 위의 락 표시
+      const file = node('file', el('g', { class: 'n' }, L.node));
+      const db = box(file, { x: 250, y: -110, w: 130, d: 120, h: 40, tone: 'db' });
+      faceText(db, { at: [262, 10, 15], face: 'left', text: 'users.db', size: 14 });
+      const chips = [0, 1, 2].map((i) => box(file, { x: 262 + i * 24, y: -100, w: 16, d: 16, h: 12, z: 40, tone: 'app' }));
+      const flag = box(file, { x: 344, y: -100, w: 12, d: 12, h: 34, z: 40, tone: 'user' });
+      const wal = box(L.node, { x: 392, y: -110, w: 40, d: 120, h: 30, tone: 'user' });
+      faceText(wal, { at: [397, 10, 10], face: 'left', text: '-wal', size: 11 });
+
+      // 락 사다리: 아래부터 UNLOCKED → EXCLUSIVE
+      const ladder = node('ladder', el('g', { class: 'n' }, L.node));
+      const rungs = LV.map((t, i) => {
+        const g = box(ladder, { x: 430, y: -180, w: 100, d: 30, h: 16, z: i * 19, tone: 'mute', noShadow: i > 0 });
+        faceText(g, { at: [436, -150, i * 19 + 4], face: 'left', text: t, size: 11 });
+        return g;
+      });
+
+      // 꼬리표
+      tag('readers', { at: [-30, -128, 17], text: 'reader 셋', dx: -70, dy: -10 });
+      tag('w1', { at: [-30, yc('W1'), 17], text: 'writer', dx: -60, dy: -6 });
+      tag('conn', { at: [120, yc('B'), 0], text: 'connect = 락 없음', dx: 40, dy: -40, tone: 'mute' });
+      tag('shared', { at: [286, -100, 52], text: 'SHARED × 3', dx: -40, dy: -60, tone: 'mono' });
+      tag('short', { at: [380, -110, 40], text: '잡고 · 읽고 · 놓기', dx: 70, dy: -90, hand: true, tone: 'brand' });
+      tag('flag', { at: [350, -94, 74], text: 'RESERVED · 예약', dx: 60, dy: -40, tone: 'mono' });
+      tag('busy2', { at: [228, yc('W2'), 0], text: 'database is locked', dx: 110, dy: -10, tone: 'bad mono' });
+      tag('rd', { at: [228, yc('A'), 0], text: 'reader는 그대로 읽기', dx: -96, dy: -26, tone: 'brand' });
+      tag('ladder', { at: [530, -165, 95], text: '락 사다리', dx: 50, dy: -30 });
+      tag('gate', { at: [174, -222, 24], text: 'PENDING · 새 SHARED 차단', dx: 110, dy: -46, tone: 'bad' });
+      tag('busyD', { at: [162, yc('D'), 0], text: '새 reader D → BUSY', dx: 20, dy: -44, tone: 'bad mono' });
+      tag('excl', { at: [380, -50, 40], text: '혼자 쓰는 구간', dx: 30, dy: 74, hand: true, tone: 'bad' });
+      tag('retry', { at: [-8, yc('D'), 34], text: 'busy_timeout · 최대 5초 대기', dx: 130, dy: -10, tone: 'brand' });
+      tag('wal', { at: [416, -110, 30], text: 'users.db-wal에 덧붙여 쓰기', dx: 40, dy: -110, tone: 'mono' });
+
+      Object.assign(FLOW, {
+        rA: { path: lane('A'), rate: 0.9, speed: 230, tone: 'app', back: true, backTone: 'ok' },
+        rB: { path: lane('B'), rate: 0.8, speed: 230, tone: 'app', back: true, backTone: 'ok' },
+        rC: { path: lane('C'), rate: 0.85, speed: 230, tone: 'app', back: true, backTone: 'ok' },
+        w1: { path: lane('W1', 246), rate: 0.7, speed: 200, tone: 'user' },
+        wal: { path: WAL_LANE, rate: 1.1, speed: 220, tone: 'user' },
+      });
+
+      let st = '';
+      return {
+        draw(v) {
+          const r = (x) => Math.round(x);
+          const s = [v.rD, v.rA, v.rB, v.rC, v.w1, v.w2, v.lv, v.gate, v.wal, v.sh].map(r).join('|');
+          if (s === st) return; st = s;
+          const rt = ['mute', 'app', 'bad'];
+          ['D', 'A', 'B', 'C'].forEach((k) => paint(P[k], rt[r(v['r' + k])]));
+          paint(P.W1, r(v.w1) > 0 ? 'user' : 'mute');
+          paint(P.W2, r(v.w2) === 2 ? 'bad' : 'mute');
+          chips.forEach((c, i) => c.classList.toggle('off', i >= r(v.sh)));
+          flag.classList.toggle('off', r(v.w1) < 1 || r(v.wal) > 0);
+          gate.classList.toggle('off', r(v.gate) < 1);
+          wal.classList.toggle('off', r(v.wal) < 1);
+          rungs.forEach((g, i) => paint(g, i === r(v.lv) ? LT[i] : 'mute'));
+          paint(db, r(v.lv) === 4 ? 'user' : 'db');
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '파일 하나', title: '프로세스 넷이 파일 하나를 연다',
+        body: ['같은 users.db를 프로세스 넷이 엽니다. reader 셋, writer 하나입니다. 서버가 없으니 누가 언제 읽고 쓸지는 <b>OS 파일 락</b>으로 정합니다.', 'connect는 파일을 열 뿐 락을 잡지 않습니다. 넷 모두 아직 UNLOCKED입니다. writer도 BEGIN 전까지는 reader와 다르지 않습니다.'],
+        code: ['open-connections.py', 6, 31, [10, 14, 15, 20, 30]],
+        v: S0, show: ACT, tags: ['readers', 'w1', 'conn', 'ladder'], spot: 'readers', flows: [],
+        board: { h: 'SQLite 파일 락 다섯 단계', l: 'UNLOCKED   락 없음\nSHARED     읽기 (여럿)\nRESERVED   쓰기 예약 (하나)\nPENDING    새 SHARED 차단\nEXCLUSIVE  혼자 쓰기' } },
+      { g: '원리', nm: 'SHARED', title: 'SELECT가 SHARED를 잡는다',
+        body: ['SELECT를 시작하면 <b>SHARED</b> 락이 저절로 잡힙니다. 따로 명령할 필요가 없습니다.', 'SHARED는 여럿이 함께 가질 수 있습니다. A가 쥐고 있어도 B와 C는 막히지 않습니다. reader 수에 락이 정한 상한은 없습니다.'],
+        code: ['shared-lock.sql', 3, 10, [4, 7, 10]],
+        v: S0, show: ACT, tags: ['readers', 'shared'], spot: 'file', flows: [],
+        board: { h: '동시에', l: 'A  SELECT … id = 1        <span class="ok">SHARED</span>\nB  SELECT COUNT(*)         <span class="ok">SHARED</span>\nC  SELECT … LIKE \'A%\'      <span class="ok">SHARED</span>' },
+        run: async (api) => {
+          await api.wait(400);
+          for (const k of ['A', 'B', 'C']) {
+            await api.shoot({ path: lane(k), tone: 'app', speed: 340 }); if (!api.alive()) return;
+            const n = { A: 1, B: 2, C: 3 }[k];
+            api.set({ ['r' + k]: 1, sh: n, lock: 'SHARED', lv: 1 }, 200);
+          }
+        } },
+      { g: '원리', nm: '짧게 쥐기', title: '잡고, 읽고, 바로 놓는다',
+        body: ['트랜잭션 밖의 SELECT는 SHARED를 잡고 읽은 뒤, 결과를 돌려주면 <b>바로 놓습니다</b>. 쥐는 시간이 짧아서 충돌이 드뭅니다.', 'SHARED를 쥔 동안에는 아무도 파일에 쓰지 못합니다. 쓰려면 한 단계 위의 락이 필요합니다.'],
+        code: ['shared-lock.sql', 12, 21, [13, 14, 18, 19, 20]],
+        v: SH, show: ACT, tags: ['short', 'shared'], spot: 'readers', flows: ['rA', 'rB', 'rC'],
+        board: { h: '트랜잭션 밖 SELECT', l: '1) SHARED 잡기\n2) 페이지 읽기\n3) 결과 반환 → <span class="ok">바로 해제</span>' } },
+      { g: '원리', nm: 'RESERVED', title: 'BEGIN IMMEDIATE는 쓰기 예약',
+        body: ['Writer 1이 <b>BEGIN IMMEDIATE</b>로 RESERVED를 잡습니다. 곧 쓰겠다는 예약입니다. 이어지는 UPDATE는 아직 메모리에서만 일어납니다.', 'RESERVED와 SHARED는 함께 있을 수 있습니다. reader는 계속 읽고, 새 reader도 들어옵니다.'],
+        code: ['reserved-lock.sql', 3, 5, [4, 5]],
+        v: SH, show: ACT, tags: ['flag', 'rd'], spot: 'w1', flows: ['rA', 'rB', 'rC'],
+        board: { h: 'Writer 1', l: 'BEGIN IMMEDIATE;   → <span class="hi">RESERVED</span>\nUPDATE users …;    → 메모리에서만' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: lane('W1', 246), tone: 'user', speed: 300 }); if (!api.alive()) return;
+          api.set({ w1: 1, res: 1, lock: 'RESERVED', lv: 2 }, 200);
+        } },
+      { g: '주의', nm: '두 번째 writer', title: '두 번째 writer는 바로 BUSY',
+        body: ['RESERVED는 한 연결만 가질 수 있습니다. Writer 2가 BEGIN IMMEDIATE를 하면 기다림 없이 <b>SQLITE_BUSY</b>를 받습니다. 메시지는 database is locked입니다.', '이때도 reader는 막히지 않습니다. 막히는 것은 다른 writer뿐입니다.'],
+        call: ['핵심', 'database is locked는 대개 writer끼리 부딪힌 결과입니다.'],
+        code: ['reserved-lock.sql', 7, 13, [7, 8, 9, 12, 13]],
+        v: RES, show: [...ACT, 'pW2', 'laneW2'], tags: ['flag', 'busy2', 'rd'], spot: 'w2', flows: ['rA', 'rB', 'rC'],
+        board: { h: 'Writer 2 (busy_timeout 0)', l: 'BEGIN IMMEDIATE;\n→ <span class="bad">database is locked</span>' },
+        run: async (api) => {
+          api.hide('busy2');
+          await api.wait(700);
+          await api.shoot({ path: stopAtFile('W2'), tone: 'user', speed: 320 }); if (!api.alive()) return;
+          api.burst([244, YT.W2, 10]); api.set({ w2: 2 }, 100); api.show('busy2');
+        } },
+      { g: '주의', nm: 'BEGIN 셋', title: '쓰는 트랜잭션은 IMMEDIATE로 시작한다',
+        body: ['그냥 BEGIN(DEFERRED)은 첫 쓰기 때 RESERVED를 잡습니다. 두 연결이 함께 읽다가 같이 쓰려 하면 한쪽은 그 자리에서 BUSY를 받습니다.', '먼저 RESERVED를 잡은 쪽도 상대가 SHARED를 놓을 때까지 커밋하지 못합니다. 그래서 쓰는 트랜잭션은 <b>BEGIN IMMEDIATE</b>로 처음부터 예약합니다.'],
+        code: ['reserved-lock.sql', 15, 18, [16, 17, 18]],
+        v: BUSY2, show: [...ACT, 'pW2', 'laneW2'], tags: ['ladder', 'flag'], spot: 'ladder', flows: ['rA', 'rB', 'rC'],
+        board: { h: 'BEGIN 셋 (롤백 저널 모드)', l: 'BEGIN            첫 쓰기 때 RESERVED\nBEGIN IMMEDIATE  즉시 RESERVED <span class="ok">권장</span>\nBEGIN EXCLUSIVE  즉시 EXCLUSIVE\n                 reader도 막음' } },
+      { g: '원리', nm: 'PENDING', title: 'COMMIT: PENDING이 새 reader를 막는다',
+        body: ['COMMIT을 부르면 Writer 1은 <b>PENDING</b>으로 올라갑니다. 이미 읽던 reader는 끝까지 읽게 두고, 새 SHARED는 받지 않습니다.', '새로 온 reader D는 BUSY를 받습니다. 이 문이 없으면 reader가 끝없이 들어와 writer가 영영 쓰지 못할 수 있습니다.'],
+        code: ['pending-exclusive.sql', 6, 8, [6, 7, 8]],
+        v: PEND, show: [...ACT, 'pD', 'laneD'], tags: ['gate', 'busyD'], spot: 'gate', flows: [],
+        board: { h: 'COMMIT 안에서', l: '1) RESERVED → <span class="hi">PENDING</span>\n2) 기존 reader가 끝날 때까지 대기\n   새 SELECT → <span class="bad">BUSY</span>' },
+        run: async (api) => {
+          api.hide('busyD');
+          await api.wait(600);
+          await api.shoot({ path: stopAtGate('D'), tone: 'app', speed: 320 }); if (!api.alive()) return;
+          api.burst([166, yc('D'), 10]); api.set({ rD: 2 }, 100); api.show('busyD');
+          for (const [k, n] of [['A', 2], ['B', 1], ['C', 0]]) {
+            await api.wait(700); if (!api.alive()) return;
+            api.set({ ['r' + k]: 0, sh: n }, 200);
+          }
+        } },
+      { g: '원리', nm: 'EXCLUSIVE', title: 'EXCLUSIVE: 혼자 쓰는 짧은 구간',
+        body: ['SHARED가 모두 풀리면 PENDING이 <b>EXCLUSIVE</b>로 올라갑니다. 이 구간에서 users.db에 쓰고, fsync하고, journal을 지운 뒤 락을 놓습니다.', 'EXCLUSIVE 동안은 읽기든 쓰기든 모두 BUSY입니다. 이 구간이 길수록 모두가 오래 기다립니다.'],
+        code: ['pending-exclusive.sql', 9, 15, [9, 10, 11, 14, 15]],
+        v: EXCL, show: [...ACT, 'pD', 'laneD', 'pW2', 'laneW2'], tags: ['excl', 'busyD', 'busy2'], spot: 'file', flows: ['w1'],
+        board: { h: 'EXCLUSIVE 동안', l: 'Writer 1   users.db 쓰기 + fsync\n           journal 삭제 → 해제\nReader D   SELECT   → <span class="bad">BUSY</span>\nWriter 2   BEGIN IMM → <span class="bad">BUSY</span>' } },
+      { g: '해법', nm: 'busy_timeout', title: 'busy_timeout이 대신 기다린다',
+        body: ['BUSY를 바로 에러로 돌려주지 않고, 잠깐 기다렸다 다시 시도하게 할 수 있습니다. <b>PRAGMA busy_timeout = 5000</b>이면 최대 5초까지 기다립니다.', 'EXCLUSIVE는 쓰기와 fsync 동안만 이어지므로 대개 기다리는 사이에 풀립니다. 파이썬 sqlite3는 timeout 기본값이 5초라서 처음부터 5000입니다.'],
+        call: ['핵심', 'busy_timeout 한 줄이 운영 중 database is locked를 크게 줄입니다.'],
+        code: ['pending-exclusive.sql', 17, 19, [18, 19]],
+        v: EXCL, show: [...ACT, 'pD', 'laneD'], tags: ['retry'], spot: 'd', flows: [],
+        board: { h: 'Reader D (busy_timeout 5000)', l: 'SELECT → BUSY\n… 기다렸다 다시 시도\n→ EXCLUSIVE 해제 뒤 <span class="ok">성공</span>' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: stopAtGate('D'), tone: 'app', speed: 320 }); if (!api.alive()) return;
+          api.burst([166, yc('D'), 10], 'warn');
+          await api.wait(900); if (!api.alive()) return;
+          api.set(AFTER, 500);
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: lane('D'), tone: 'app', speed: 320 }); if (!api.alive()) return;
+          api.burst([250, YT.D, 20], 'ok');
+        } },
+      { g: '해법', nm: 'WAL', title: 'WAL이면 읽기와 쓰기가 겹친다',
+        body: ['<b>journal_mode = WAL</b>로 바꾸면 writer는 users.db-wal에 덧붙여 씁니다. reader는 writer가 쓰는 동안에도 읽습니다. 이 설정은 파일에 저장돼 다음 접속에도 남습니다.', '그래도 writer는 한 번에 하나입니다. 두 번째 BEGIN IMMEDIATE는 여전히 BUSY입니다. 그래서 트랜잭션을 짧게 끝내는 게 핵심입니다.'],
+        code: ['safe-write.py', 11, 29, [13, 15, 17, 23, 28]],
+        v: WAL, show: [...ACT, 'pW2', 'laneW2', 'laneWal'], tags: ['wal', 'busy2'], spot: 'file', flows: ['rA', 'rB', 'rC', 'wal'],
+        board: { h: 'WAL에서 (실측)', l: 'Writer 1 쓰는 중\nReader   SELECT          <span class="ok">OK</span>\nWriter 2 BEGIN IMMEDIATE <span class="bad">BUSY</span>' } },
+      { g: '정리', nm: 'N + 1', title: 'reader 여럿, writer 하나',
+        body: ['SQLite의 동시성은 reader 여럿과 writer 하나로 정리됩니다. 조율은 서버가 아니라 파일 락이 맡습니다.', '운영에서는 세 가지를 기억하면 됩니다. 트랜잭션은 짧게, busy_timeout은 켜고, 읽기가 많으면 WAL을 씁니다.'],
+        call: ['정리', '짧은 트랜잭션 + busy_timeout + WAL. single-writer를 견디는 세 가지입니다.'],
+        code: ['safe-write.py', 31, 34, [32, 33, 34]],
+        v: SH, show: ACT, tags: ['ladder', 'shared', 'w1'], spot: 'ladder', flows: ['rA', 'rB', 'rC', 'w1'],
+        board: { h: '단계별로 막히는 것', l: 'SHARED     writer의 쓰기\nRESERVED   다른 writer\nPENDING    새 reader\nEXCLUSIVE  모두' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

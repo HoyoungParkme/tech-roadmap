@@ -36,6 +36,7 @@ const URL = `http://localhost:8766/${name}.html`;
       for (let x = 0; x < vis.length; x++) {
         for (let y = x + 1; y < vis.length; y++) if (ov(vis[x].r, vis[y].r)) res.push('꼬리표 겹침: ' + vis[x].t + ' | ' + vis[y].t);
         if (br && ov(vis[x].all, br)) res.push('설명 카드에 가림: ' + vis[x].t);
+        const tb = document.querySelector('.stage .tools'); if (tb && ov(vis[x].r, tb.getBoundingClientRect())) res.push('다시보기·멈춤 단추에 가림: ' + vis[x].t);
         const r = vis[x].all;
         if (r.left < st.left || r.right > st.right || r.top < st.top || r.bottom > st.bottom) res.push('무대 밖: ' + vis[x].t);
       }
@@ -47,6 +48,9 @@ const URL = `http://localhost:8766/${name}.html`;
         const w = Math.max(0, Math.min(r.right, br.right) - Math.max(r.left, br.left)), h = Math.max(0, Math.min(r.bottom, br.bottom) - Math.max(r.top, br.top));
         if ((w * h) / (r.width * r.height) > 0.3 && r.width * r.height < 200000) res.push('설명 카드가 장면을 가림');
       }
+      if (vis.length > 6) res.push('꼬리표가 6개를 넘음(' + vis.length + ')');
+      if (document.querySelectorAll('.tag.hand:not(.off)').length > 1) res.push('손글씨 꼬리표가 2개 이상');
+      if (document.querySelectorAll('.nr-body b').length > 3) res.push('본문 굵은 글씨가 3곳을 넘음');
       const narr = document.getElementById('narr').getBoundingClientRect();
       if (narr.bottom > innerHeight + 2) res.push('설명 패널이 화면 아래로 넘침(' + Math.round(narr.bottom) + 'px)');
       return [...new Set(res)];

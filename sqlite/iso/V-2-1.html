@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>대용량·벌크 처리 · SQLite</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* SQLite V-2-1. 대용량·벌크 처리 — 행 묶음 상자 → DB 파일(10만 행씩 블록 10개) → fsync 디스크, 뒤에 PRAGMA 스위치, 앞에 인덱스 기둥 */
+(() => {
+  const { el, box, cyl, link, paint, reshape, faceText } = ISO;
+
+  // 기존 챕터의 코드 (sqlite/part5/V-2-1.html 에서 그대로, SQL 문자열 따옴표 3줄만 고침)
+  const CODE = {
+    "bulk_insert.py": ["# Step 1. 행마다 커밋 vs 한 트랜잭션 벌크 INSERT","import sqlite3","import time","","rows = [(f\"user{n}@x.com\", f\"User{n}\", 20 + n % 50) for n in range(1_000_000)]","","conn = sqlite3.connect(\"bulk.db\")","conn.execute(\"CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT, name TEXT, age INT)\")","","# 나쁜 예 — 행마다 커밋 (autocommit + 반복 commit)","def insert_slow(conn, rows):","    for email, name, age in rows:","        conn.execute(\"INSERT INTO users(email, name, age) VALUES(?, ?, ?)\", (email, name, age))","        conn.commit()   # 매 행마다 fsync — 최악","","# 좋은 예 — 한 트랜잭션으로 묶고 executemany 재사용","def insert_fast(conn, rows):","    with conn:   # with 블록 = 하나의 트랜잭션(BEGIN~COMMIT)","        conn.executemany(","            \"INSERT INTO users(email, name, age) VALUES(?, ?, ?)\",","            rows,   # prepared statement 1개를 100만 번 재사용","        )","","t0 = time.perf_counter()","insert_fast(conn, rows)","print(f\"bulk insert: {time.perf_counter() - t0:.2f}s\")","","# 요점","# 1) COMMIT = fsync. 횟수를 줄이는 것이 곧 속도.","# 2) executemany 는 SQL 파싱/바인딩을 한 번만 준비해 재사용.","# 3) 초대용량이면 5만~10만 행 단위로 나눠 커밋(메모리/락 균형).","","# 청크 커밋 예 — 메모리 폭발 방지","def insert_chunked(conn, rows, chunk=50_000):","    it = iter(rows)","    while True:","        batch = [r for _, r in zip(range(chunk), it)]","        if not batch:","            break","        with conn:","            conn.executemany(\"INSERT INTO users(email, name, age) VALUES(?, ?, ?)\", batch)"],
+    "load_pragma.sql": ["-- Step 2. 초기 벌크 적재용 PRAGMA (오직 적재 구간)","","-- 적재 시작 전 — 안전을 잠시 희생해 속도를 얻는다","PRAGMA synchronous = OFF;      -- COMMIT마다 fsync 생략","PRAGMA journal_mode = MEMORY;  -- 롤백 저널을 메모리에 (디스크 X)","PRAGMA temp_store = MEMORY;    -- 임시 정렬/테이블을 메모리로","PRAGMA cache_size = -262144;   -- 페이지 캐시 256MB (음수 = KB 단위)","","BEGIN;","-- ... 여기서 수백만 행 executemany INSERT ...","COMMIT;","","-- 적재가 끝나면 반드시 안전값으로 되돌린다","PRAGMA synchronous = NORMAL;   -- WAL에서 권장되는 균형값","PRAGMA journal_mode = WAL;     -- 동시 읽기/쓰기에 유리","","-- 경고: synchronous=OFF 상태에서 크래시/전원차단 시","--       DB 파일 손상 가능. 운영 DB 상시 사용 금지.","--       적재는 복원 가능한 원본이 따로 있을 때만 이 조합 사용.","","-- 확인용 — 현재 설정 조회","PRAGMA synchronous;   -- 0=OFF, 1=NORMAL, 2=FULL","PRAGMA journal_mode;  -- memory / wal / delete ..."],
+    "index_after_load.sql": ["-- Step 3. 인덱스는 적재 후에 만든다","","-- 1) 인덱스 없는 빈 테이블","CREATE TABLE users (","    id    INTEGER PRIMARY KEY,","    email TEXT,","    name  TEXT,","    age   INTEGER",");","","-- 2) 순차 벌크 적재 (인덱스 없으니 재정렬 비용 0)","BEGIN;","-- ... 수백만 행 executemany INSERT ...","COMMIT;","","-- 3) 적재가 끝난 뒤 인덱스를 한 번에 생성","CREATE INDEX idx_users_email ON users(email);","CREATE INDEX idx_users_age   ON users(age);","--   정렬을 몰아서 처리 → 빠르고 트리가 조밀함","","-- 4) 통계 갱신 — planner가 새 인덱스를 제대로 쓰게","ANALYZE;","--   sqlite_stat1 갱신. 안 하면 잘못된 실행계획 위험","","-- 5) 검증 — SCAN이 아니라 SEARCH인지 확인","EXPLAIN QUERY PLAN","SELECT * FROM users WHERE email = 'user500000@x.com';","--   SEARCH users USING INDEX idx_users_email (email=?)","","-- 요점","-- 인덱스 유지 적재: 매 INSERT마다 B-Tree N개 갱신 → 느림","-- 적재 후 생성:     쓰기는 순차, 정렬은 한 번 → 빠름 + 조밀"],
+    "pagination.py": ["# Step 4. keyset(seek) 페이지네이션 — 깊은 페이지도 일정 속도","import sqlite3","","conn = sqlite3.connect(\"bulk.db\")","conn.row_factory = sqlite3.Row","PAGE = 20","","# 나쁜 예 — OFFSET: 깊어질수록 앞 행을 세고 버림 O(offset)","def page_by_offset(conn, page_no):","    off = page_no * PAGE","    return conn.execute(","        \"SELECT id, email FROM users ORDER BY id LIMIT ? OFFSET ?\",","        (PAGE, off),","    ).fetchall()","","# 좋은 예 — keyset: 마지막 id 이후만 인덱스로 바로 짚음 O(log N)","def page_by_keyset(conn, last_id=0):","    return conn.execute(","        \"SELECT id, email FROM users WHERE id > ? ORDER BY id LIMIT ?\",","        (last_id, PAGE),","    ).fetchall()","","# 전체 스트리밍 — fetchall 대신 커서 순회로 메모리 절약","def stream_all(conn):","    cur = conn.execute(\"SELECT id, email FROM users ORDER BY id\")","    for row in cur:            # 한 행씩 — 메모리 폭발 방지","        yield row[\"id\"], row[\"email\"]","","# keyset 페이지 순회 예","last = 0","while True:","    batch = page_by_keyset(conn, last)","    if not batch:","        break","    last = batch[-1][\"id\"]     # 다음 페이지 커서 = 마지막 id","","# 요점","# 1) keyset은 정렬 컬럼에 인덱스가 있어야 효과(여기선 PK id).","# 2) 임의 페이지 점프가 필요 없으면 항상 keyset.","# 3) 대용량 조회는 fetchall 금지 — 커서 순회로 스트리밍."],
+    "vacuum_and_pitfalls.sql": ["-- Step 5. VACUUM 으로 공간 회수 + 함정 점검","","-- 대량 삭제 후 — 파일은 그대로, 빈 페이지만 늘어남","DELETE FROM logs WHERE created_at < '2025-01-01';","-- 디스크 크기 변화 없음 (freelist 페이지로 재활용 대기)","","-- VACUUM — DB를 통째로 다시 써서 단편화 제거 + 공간 회수","VACUUM;","--   주의 1) 실행 중 DB 크기의 약 2배 여유 공간 필요","--   주의 2) 배타 락 — 다른 쓰기 차단. 한산한 시간에.","","-- 특정 DB로 압축 복사하며 회수 (백업 겸용)","VACUUM INTO 'compacted.db';","","-- 자동 회수 옵션 — 대량 삭제가 잦다면","PRAGMA auto_vacuum = FULL;   -- 새 DB에서만 유효(재빌드 필요)","PRAGMA auto_vacuum = INCREMENTAL;","PRAGMA incremental_vacuum(1000);  -- 1000 페이지씩 점진 회수","","-- 유지보수 후 통계 갱신","ANALYZE;","","-- 함정 체크리스트","-- 1) 행마다 COMMIT?      → BEGIN~COMMIT로 묶기","-- 2) 큰 OFFSET?          → keyset(WHERE id > ?)","-- 3) 적재 중 인덱스?      → 적재 후 CREATE INDEX","-- 4) fetchall 남발?       → 커서 스트리밍","-- 5) sync=OFF 상시?       → 적재 구간만, 후 원복","","-- 다음 챕터: V-2-2"],
+  };
+
+  // 세계 좌표의 주요 위치와 경로: 블록 k 는 id 순서대로 10만 행씩
+  const BX = (k) => 104 + k * 42, TOP = 44, DISK = [400, 128];
+  const R = {
+    load: [[10, 0], [96, 0]],
+    sync: [[400, 30], [400, DISK[1] - 30]],
+    offset: [[BX(0), 0, TOP], [BX(9) + 18, 0, TOP]],
+    keyset: [[60, 0, 0], [60, 0, 80], [BX(9) + 18, 0, 80], [BX(9) + 18, 0, TOP]],
+    copy: [[530, 0], [600, 0], [600, -170], [566, -170]],
+  };
+  const ms = (v) => (v >= 60000 ? '≈ ' + Math.floor(v / 60000) + '<small>분 (추정)</small>' : v >= 1000 ? (v / 1000).toFixed(2) + '<small>s</small>' : (v < 1 ? v.toFixed(3) : v.toFixed(1)) + '<small>ms</small>');
+
+  // 수치 묶음: commits·t·plan·mb 는 계기판, 나머지는 장면 상태
+  const BASE = { commits: 0, t: null, plan: null, mb: null, fill: 0, prag: 0, idx: 0, scan: 0, kset: 0, del: 0, vac: 0 };
+  const FULL = { ...BASE, fill: 10 };
+  const SCENE = ['src', 'file', 'disk', 'links'];
+  const OFF = ['commits', 't', 'plan', 'mb'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'SQLite', topicId: 'sqlite', part: 'Part V 실전 활용', id: 'V-2-1', kick: 'Part V · 실전 활용 · 챕터 3 / 4',
+      title: '대용량·벌크 처리', sub: '100만 행을 넣고, 읽고, 지울 때 어디서 시간이 새는가.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-2-1.html', next: './V-2-2.html',
+    },
+    hud: [
+      { k: 'commits', label: 'COMMIT 횟수', fmt: 'int', tone: (v) => (v >= 1000 ? 'bad' : v >= 1 && v <= 20 ? 'good' : '') },
+      { k: 't', label: '걸린 시간 (이 PC)', fmt: ms, tone: (v) => (v >= 30 && v < 1000 || v >= 60000 ? 'bad' : v < 2000 ? 'good' : '') },
+      { k: 'plan', label: '쿼리 계획', fmt: (v) => String(v), tone: (v) => (v === 'SCAN' ? 'bad' : v === 'SEARCH' ? 'good' : '') },
+      { k: 'mb', label: '파일 크기', fmt: (v) => v.toFixed(1) + '<small>MB</small>' },
+    ],
+    init: BASE,
+    viewBox: [-200, -120, 900, 430],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '넣을 행 · 세고 버린 행'], ['#d9ccf4', '채워진 페이지'], ['#c5e9b7', '돌려준 행 · 인덱스'], ['#e6e6e1', '빈 페이지 · 디스크'], ['#f8bdbd', '안전을 내려놓은 설정']],
+    code: CODE,
+    learn: [['COMMIT 횟수가 벌크 속도를 정하는 이유', 0], ['적재용 PRAGMA와 원복', 3], ['인덱스는 적재 후, 그리고 ANALYZE', 5], ['keyset 페이지네이션과 VACUUM', 8]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // 연결선
+      const lk = node('links', el('g', {}, L.link));
+      link(lk, [[10, 0], [96, 0]]); link(lk, R.sync, 'soft');
+      link(node('copyLink', el('g', {}, L.link)), R.copy, 'soft');
+      [...L.link.children].forEach((g) => g.classList.add('n'));
+
+      // 바닥 강조 고리
+      spot('src', [-35, 0], 64); spot('file', [310, 0], 150); spot('disk', DISK, 50); spot('prag', [300, -181], 110);
+      spot('idx', [230, 58], 110); spot('last', [BX(9) + 18, 0], 40);
+
+      // PRAGMA 스위치 네 개 (파일 뒤)
+      const pG = node('prag', el('g', { class: 'n' }, L.node));
+      const sw = ['sync', 'journal', 'temp', 'cache'].map((nm, k) => {
+        const b = box(pG, { x: 150 + k * 80, y: -200, w: 58, d: 38, h: 14, tone: 'mute' });
+        faceText(b, { at: [156 + k * 80, -162, 4], face: 'left', text: nm, size: 10 });
+        return b;
+      });
+
+      // 행 묶음 상자 (넣을 100만 행)
+      const sG = node('src', el('g', { class: 'n' }, L.node));
+      for (let zi = 0; zi < 3; zi++) for (const [i, j] of [[0, 0], [1, 0], [0, 1], [1, 1]]) box(sG, { x: -70 + i * 34, y: -34 + j * 34, w: 32, d: 32, h: 17, z: zi * 18, tone: 'user', noShadow: zi > 0 });
+
+      // DB 파일: 바닥판 + 블록 10개
+      const fG = node('file', el('g', { class: 'n' }, L.node));
+      const base = box(fG, { x: 96, y: -30, w: 434, d: 60, h: 6, tone: 'db', noShadow: true });
+      const blocks = [];
+      for (let k = 0; k < 10; k++) blocks.push(box(fG, { x: BX(k), y: -24, w: 36, d: 48, h: 2, z: 6, tone: 'db', noShadow: true }));
+
+      // 인덱스 기둥 두 줄 (email, age), sqlite_stat1 카드
+      const iG = node('idx', el('g', { class: 'n' }, L.node));
+      const pil = [];
+      for (let k = 0; k < 5; k++) pil.push([box(iG, { x: 112 + k * 22, y: 46, w: 16, d: 20, h: 2, tone: 'ok' }), 8 + k * 6]);
+      for (let k = 0; k < 5; k++) pil.push([box(iG, { x: 250 + k * 22, y: 46, w: 16, d: 20, h: 2, tone: 'ok' }), 8 + k * 6]);
+      const st = node('stat', box(L.node, { x: 380, y: 44, w: 46, d: 28, h: 10, tone: 'ok' }));
+      faceText(st, { at: [384, 72, 2], face: 'left', text: 'stat1', size: 9 });
+
+      // 디스크 (fsync)
+      node('disk', cyl(L.node, { x: DISK[0], y: DISK[1], r: 28, h: 24, tone: 'mute', bands: [0.5] }));
+
+      // VACUUM INTO 사본
+      const cG = node('compact', el('g', { class: 'n' }, L.node));
+      box(cG, { x: 470, y: -200, w: 96, d: 60, h: 6, tone: 'db' });
+      [0, 1].forEach((k) => box(cG, { x: 478 + k * 42, y: -194, w: 36, d: 48, h: 34, z: 6, tone: 'db', noShadow: true }));
+
+      // 꼬리표
+      tag('src', { at: [-2, -34, 40], text: '넣을 행 100만 건', dx: 80, dy: -20 });
+      tag('file', { at: [BX(9) + 36, -24, 40], text: 'bulk.db · users', dx: 90, dy: -80, tone: 'mono' });
+      tag('fsync', { at: [DISK[0] + 28, DISK[1], 12], text: 'fsync', dx: -90, dy: 26, tone: 'mono' });
+      tag('slow', { at: [DISK[0], DISK[1] - 28, 24], text: '매 행마다 COMMIT', dx: 150, dy: 50, hand: true, tone: 'bad' });
+      tag('one', { at: [DISK[0], DISK[1] - 28, 24], text: 'COMMIT 한 번', dx: 150, dy: 50, hand: true, tone: 'brand' });
+      tag('chunk', { at: [BX(4), 0, 40], text: '5만 행씩 × 20번', dx: 0, dy: -70, tone: 'mono' });
+      tag('p1', { at: [179, -181, 14], text: 'synchronous = OFF', dx: 0, dy: -40, tone: 'bad mono' });
+      tag('p2', { at: [259, -181, 14], text: 'journal_mode = MEMORY', dx: 0, dy: -40, tone: 'bad mono' });
+      tag('p3', { at: [339, -181, 14], text: 'temp_store = MEMORY', dx: 0, dy: -40, tone: 'mono' });
+      tag('p4', { at: [419, -181, 14], text: 'cache_size = -262144', dx: 0, dy: -40, tone: 'mono' });
+      tag('crash', { at: [DISK[0], DISK[1] - 28, 24], text: '전원 차단 → 손상', dx: 150, dy: 50, hand: true, tone: 'bad' });
+      tag('noidx', { at: [230, 66, 0], text: '인덱스 없음 · PK만', dx: 120, dy: 40, tone: 'mute' });
+      tag('idxE', { at: [168, 66, 30], text: 'idx_users_email', dx: -60, dy: 50, tone: 'brand mono' });
+      tag('idxA', { at: [306, 66, 30], text: 'idx_users_age', dx: 20, dy: 60, tone: 'brand mono' });
+      tag('stat', { at: [426, 58, 10], text: 'sqlite_stat1', dx: 80, dy: 30, tone: 'mono' });
+      tag('offset', { at: [BX(4) + 18, 0, TOP], text: 'OFFSET 900000 → 90만 행 세고 버림', dx: 0, dy: -80, tone: 'bad mono' });
+      tag('keyset', { at: [BX(9) + 18, 0, 80], text: 'WHERE id > ? → 바로 짚음', dx: 20, dy: -40, tone: 'brand mono' });
+      tag('stream', { at: [-36, 34, 30], text: 'for row in cur:  한 행씩', dx: -30, dy: 70, tone: 'mono' });
+      tag('freelist', { at: [BX(4), 24, 10], text: 'freelist · 빈 페이지', dx: -30, dy: 70, tone: 'mute' });
+      tag('vacuum', { at: [BX(1) + 36, 0, 40], text: '통째로 다시 써서 회수', dx: 60, dy: -70, hand: true, tone: 'brand' });
+      tag('compact', { at: [566, -170, 40], text: 'compacted.db', dx: 0, dy: -60, tone: 'brand mono' });
+      tag('auto', { at: [BX(5), 24, 10], text: 'auto_vacuum = INCREMENTAL', dx: 60, dy: 70, tone: 'mono' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        load: { path: R.load, rate: 6, speed: 260, tone: 'user' },
+        trickle: { path: R.load, rate: 1.2, speed: 200, tone: 'user' },
+      });
+
+      // 매 프레임: 수치 → 장면
+      const last = {};
+      const changed = (k, val) => (last[k] === val ? false : ((last[k] = val), true));
+      return {
+        draw(v) {
+          const del = v.del > 0.5, vac = v.vac > 0.5;
+          blocks.forEach((b, k) => {
+            let h = 2 + 32 * Math.max(0, Math.min(1, v.fill - k)), tone = 'db', off = false;
+            if (vac) { off = k >= 2; h = 34; }
+            else if (del && k < 8) { h = 4; tone = 'mute'; }
+            if (!vac && v.scan > k + 0.5) tone = k === 9 ? 'ok' : 'user';
+            if (!vac && v.kset > 0.5 && k === 9) tone = 'ok';
+            const key = Math.round(h) + tone + off;
+            if (changed('b' + k, key)) { reshape(b, { h: Math.round(h) }); paint(b, tone); b.classList.toggle('off', off); }
+          });
+          if (changed('base', vac)) reshape(base, { w: vac ? 96 : 434 });
+          const p = Math.round(v.prag);
+          if (changed('prag', p)) sw.forEach((s, k) => paint(s, p === 1 ? (k < 2 ? 'bad' : 'user') : p === 2 && k < 2 ? 'ok' : 'mute'));
+          const ix = Math.round(v.idx * 20);
+          if (changed('idx', ix)) pil.forEach(([b, hh]) => reshape(b, { h: 2 + (hh * ix) / 20 }));
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '행마다 커밋', title: '100만 행을 한 줄씩 커밋하면',
+        body: ['100만 행을 넣으면서 INSERT마다 commit()을 부르면 COMMIT이 100만 번 일어납니다. SQLite는 <b>COMMIT마다 fsync</b>로 디스크에 확실히 기록하니, 디스크를 기다리는 시간이 그대로 쌓입니다.', '이 PC(Windows)에서 재 보니 3,000행에 9.27초, 한 행에 약 3ms였습니다. 100만 행이면 50분이 넘는 속도입니다.'],
+        code: ['bulk_insert.py', 5, 14, [11, 12, 13, 14]],
+        v: { ...BASE, t: 3090000 }, show: SCENE, tags: ['src', 'file', 'fsync'], spot: 'disk', flows: [], hudOff: ['plan', 'mb'],
+        board: { h: 'insert_slow · 이 PC에서', l: '3,000행   9.27초\n한 행     약 3ms\n100만 행  <span class="bad">약 51분 (추정)</span>' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let k = 1; k <= 8; k++) {
+            await api.shoot({ path: R.load, tone: 'user', speed: 380 }); if (!api.alive()) return;
+            api.set({ fill: k * 0.05, commits: k }, 100);
+            await api.shoot({ path: R.sync, tone: 'db', speed: 420 }); if (!api.alive()) return;
+            api.burst([DISK[0], DISK[1], 24], 'warn');
+          }
+          api.show('slow'); api.set({ commits: 1000000 }, 2500);
+        } },
+      { g: '해법', nm: '한 트랜잭션', title: '한 트랜잭션으로 묶으면 COMMIT은 한 번',
+        body: ['with conn 블록이 BEGIN~COMMIT 하나가 되고, executemany가 준비된 문장 하나를 100만 번 재사용합니다. 디스크 동기화는 끝에서 한 번입니다.', '같은 100만 행이 이 PC에서 <b>1.03초</b>에 들어갔습니다. 벌크 속도는 대부분 여기서 정해집니다.'],
+        call: ['핵심', 'COMMIT 횟수가 곧 디스크 동기화 횟수입니다. 반복문 안의 commit()이 벌크를 죽입니다.'],
+        code: ['bulk_insert.py', 16, 26, [18, 19, 21, 25]],
+        v: { ...BASE, commits: 0, t: 0 }, show: SCENE, tags: ['src', 'file', 'fsync'], spot: 'file', flows: ['load'], hudOff: ['plan', 'mb'],
+        board: { h: '100만 행 · 이 PC (위는 추정)', cmp: [['행마다 커밋', 3090, 1.03, 's']] },
+        run: async (api) => {
+          await api.wait(300);
+          api.set({ fill: 10, t: 1030 }, 3200);
+          await api.wait(3400); if (!api.alive()) return;
+          api.flow('load', false);
+          await api.shoot({ path: R.sync, tone: 'db', speed: 300 }); if (!api.alive()) return;
+          api.burst([DISK[0], DISK[1], 24], 'ok'); api.set({ commits: 1 }, 200); api.show('one');
+        } },
+      { g: '해법', nm: '청크 커밋', title: '아주 크면 5만 행씩 끊어 커밋한다',
+        body: ['초대용량이면 트랜잭션 하나가 너무 커집니다. <b>5만 행씩</b> 잘라 커밋하면 100만 행에 COMMIT 20번입니다. 속도는 거의 같고 메모리와 잠금 점유가 안정됩니다.', 'insert_chunked는 iter와 zip으로 5만 개씩 떼어 내고, 빈 batch가 나오면 멈춥니다.'],
+        code: ['bulk_insert.py', 28, 41, [31, 34, 37, 38, 40, 41]],
+        v: { ...BASE }, show: SCENE, tags: ['chunk', 'fsync'], spot: 'file', flows: ['load'], hudOff: ['t', 'plan', 'mb'],
+        board: { h: 'insert_chunked(chunk=50_000)', l: '5만 행 → COMMIT\n5만 행 → COMMIT\n…\n<span class="ok">100만 행 = COMMIT 20번</span>' },
+        run: async (api) => {
+          await api.wait(300);
+          for (let k = 1; k <= 20; k++) {
+            api.set({ fill: k / 2 }, 280);
+            await api.wait(300); if (!api.alive()) return;
+            api.burst([DISK[0], DISK[1], 24], 'ok'); api.set({ commits: k }, 60);
+          }
+        } },
+      { g: '주의', nm: '적재용 PRAGMA', title: '적재하는 동안만 안전을 내려놓는다',
+        body: ['원본이 따로 있는 초기 적재라면 PRAGMA 네 줄로 디스크 왕복을 더 줄입니다. <b>synchronous=OFF</b>는 COMMIT의 fsync를 건너뛰고, journal_mode=MEMORY는 롤백 저널을 디스크 대신 메모리에 둡니다.', 'temp_store=MEMORY는 임시 정렬과 테이블을 메모리로, cache_size=-262144는 페이지 캐시를 256MB로 잡습니다. 음수는 KiB 단위입니다.'],
+        code: ['load_pragma.sql', 3, 11, [4, 5, 6, 7, 9, 11]],
+        v: { ...FULL, prag: 1 }, show: [...SCENE, 'prag'], tags: ['p1', 'p2', 'p3', 'p4'], spot: 'prag', flows: ['load'], hudOff: OFF,
+        board: { h: '적재 구간만', l: 'BEGIN;\n-- 수백만 행 executemany\nCOMMIT;\n이 사이에 <span class="bad">fsync 없음</span>' } },
+      { g: '주의', nm: '원복', title: '끝나면 바로 되돌리고 값을 확인한다',
+        body: ['synchronous=OFF인 동안 전원이 나가면 DB 파일이 깨질 수 있습니다. 그래서 적재가 끝나면 곧바로 <b>NORMAL</b>과 WAL로 되돌립니다.', 'synchronous는 연결마다의 설정이라 그 연결을 계속 쓰면 위험도 이어집니다. journal_mode는 파일에 남아서, MEMORY로 바꾼 채 닫으면 WAL이 풀린 채로 열립니다. 값 없이 조회해 synchronous는 1, journal_mode는 wal인지 봅니다.'],
+        call: ['주의', 'synchronous=OFF는 속도를 사고 내구성을 팝니다. 복원할 원본이 있을 때만 씁니다.'],
+        code: ['load_pragma.sql', 13, 23, [14, 15, 18, 22, 23]],
+        v: { ...FULL, prag: 2 }, say: { p1: 'synchronous = NORMAL', p2: 'journal_mode = WAL' }, show: [...SCENE, 'prag'], tags: ['p1', 'p2', 'crash'], spot: 'prag', flows: [], hudOff: OFF,
+        board: { h: '값 없이 조회', l: 'PRAGMA synchronous\n  → <span class="ok">1</span>  (NORMAL)\nPRAGMA journal_mode\n  → <span class="ok">wal</span>' } },
+      { g: '원리', nm: '인덱스 없이', title: '적재할 때는 PK 말고 인덱스를 두지 않는다',
+        body: ['인덱스가 있는 채 적재하면 INSERT마다 인덱스 B-tree에도 자리를 찾아 끼워 넣어야 합니다. 인덱스가 없으면 INSERT는 테이블 끝에 붙이는 일이 됩니다.', '그래서 PK만 있는 빈 테이블을 만들고, BEGIN~COMMIT으로 먼저 다 넣습니다.'],
+        code: ['index_after_load.sql', 3, 14, [4, 5, 12, 13, 14]],
+        v: { ...FULL, idx: 0 }, show: [...SCENE, 'idx'], tags: ['file', 'noidx'], spot: 'file', flows: ['load'], hudOff: OFF,
+        board: { h: '적재 순서', l: '1) CREATE TABLE  (PK만)\n2) BEGIN · INSERT … · COMMIT\n3) CREATE INDEX   ← 나중에\n4) ANALYZE' } },
+      { g: '해법', nm: '인덱스 후생성', title: '다 넣은 뒤 CREATE INDEX를 한 번에',
+        body: ['다 넣은 다음 CREATE INDEX를 돌리면 정렬을 한 번에 몰아서 하므로 빠르고, 트리도 조밀하게 만들어집니다.', '이 PC에서 100만 행으로 재 보니 인덱스 두 개를 둔 채 적재하면 <b>2.93초</b>, 먼저 넣고 인덱스를 만들면 만드는 시간까지 합쳐 <b>1.82초</b>였습니다.'],
+        code: ['index_after_load.sql', 16, 19, [17, 18, 19]],
+        v: { ...FULL, idx: 1 }, show: [...SCENE, 'idx'], tags: ['idxE', 'idxA'], spot: 'idx', flows: [], hudOff: OFF,
+        board: { h: '100만 행 · 이 PC에서', cmp: [['적재 시간', 2.93, 1.82, 's']] } },
+      { g: '결과', nm: 'ANALYZE', title: 'ANALYZE와 계획 확인까지가 한 세트',
+        body: ['ANALYZE는 sqlite_stat1에 통계를 채웁니다. 통계가 비어 있으면 planner가 새 인덱스를 제대로 쓰지 못할 수 있습니다.', '마지막으로 EXPLAIN QUERY PLAN을 봅니다. SCAN이 아니라 <b>SEARCH users USING INDEX idx_users_email (email=?)</b>가 보이면 성공입니다.'],
+        code: ['index_after_load.sql', 21, 28, [22, 23, 26, 27, 28]],
+        v: { ...FULL, idx: 1, plan: 'SEARCH' }, show: [...SCENE, 'idx', 'stat'], tags: ['idxE', 'stat'], spot: 'idx', flows: [], hudOff: ['commits', 't', 'mb'],
+        board: { h: 'sqlite_stat1 (이 PC)', l: 'idx_users_email  1000000 1\nidx_users_age    1000000 20000\n(행 수 · 값 하나당 평균 행 수)' } },
+      { g: '문제', nm: 'OFFSET', title: 'OFFSET은 깊어질수록 느리다',
+        body: ['LIMIT 20 OFFSET 900000은 앞의 90만 행을 세고 버린 뒤 20행을 줍니다. 페이지가 깊어질수록 버리는 양이 늘어납니다.', '이 PC의 100만 행 테이블에서 이 쿼리는 <b>39ms</b>가 걸렸고, 계획은 SCAN users였습니다.'],
+        code: ['pagination.py', 4, 14, [6, 10, 12, 13]],
+        v: { ...FULL, plan: 'SCAN', t: 39.36 }, show: SCENE, tags: ['offset'], spot: 'last', flows: [], hudOff: ['commits', 'mb'],
+        board: { h: 'page_by_offset(conn, 45000)', l: 'SELECT id, email FROM users\nORDER BY id LIMIT 20\nOFFSET 900000\n→ <span class="bad">SCAN users</span>' },
+        run: async (api) => {
+          await api.wait(400);
+          api.shoot({ path: R.offset, tone: 'app', speed: 160, front: true });
+          api.set({ scan: 10 }, 2600);
+        } },
+      { g: '해법', nm: 'keyset', title: 'keyset은 마지막 id에서 바로 시작한다',
+        body: ['마지막으로 본 id를 기억해 <b>WHERE id > ?</b>로 다음 20행을 찾습니다. PK B-tree로 바로 짚으니 페이지가 깊어도 속도가 같습니다. 같은 자리를 이 PC에서 0.18ms에 읽었습니다.', '전체를 훑을 때는 fetchall 대신 커서를 순회해 한 행씩 흘려보냅니다. 임의 페이지로 건너뛸 일이 없다면 무한 스크롤과 배치는 keyset으로 합니다.'],
+        code: ['pagination.py', 16, 35, [19, 26, 27, 35]],
+        v: { ...FULL, plan: 'SEARCH', t: 0.181, kset: 1 }, show: SCENE, tags: ['keyset', 'stream'], spot: 'last', flows: [], hudOff: ['commits', 'mb'],
+        board: { h: '같은 자리 · 이 PC에서', cmp: [['OFFSET', 39.36, 0.181, 'ms']] },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: R.keyset, tone: 'app', speed: 360, front: true }); if (!api.alive()) return;
+          api.burst([BX(9) + 18, 0, TOP], 'ok');
+        } },
+      { g: '해법', nm: 'VACUUM', title: '지워도 파일은 줄지 않는다. VACUUM이 회수한다',
+        body: ['대량 DELETE 뒤에도 파일 크기는 그대로입니다. 비운 페이지는 freelist로 남아 재사용을 기다립니다. 이 PC에서 100만 행 중 80만 행을 지워도 73.2MB 그대로였습니다.', '<b>VACUUM</b>은 DB를 통째로 다시 써서 공간을 돌려줍니다. 같은 파일이 14.7MB가 됐습니다. 대신 원본 크기의 최대 2배 여유 공간이 필요하고 쓰기를 막으니, 한산한 시간에 돌립니다.'],
+        code: ['vacuum_and_pitfalls.sql', 3, 10, [4, 5, 8, 9, 10]],
+        v: { ...FULL, mb: 73.2 }, show: SCENE, tags: ['freelist'], spot: 'file', flows: [], hudOff: ['commits', 't', 'plan'],
+        board: { h: '이 PC에서 (80만 행 DELETE)', l: 'DELETE 전  73.2MB\nDELETE 후  73.2MB\n  freelist 14,083쪽\nVACUUM 후  <span class="ok">14.7MB</span>' },
+        run: async (api) => {
+          await api.wait(700);
+          api.set({ del: 1 }, 100);
+          await api.wait(2600); if (!api.alive()) return;
+          api.show('vacuum'); api.hide('freelist');
+          api.set({ vac: 1, mb: 14.7 }, 1200);
+        } },
+      { g: '정리', nm: '함정 점검', title: '사본으로 회수하고, 함정을 훑는다',
+        body: ['VACUUM INTO는 압축된 사본을 새 파일로 만들고 원본은 그대로 둡니다. 삭제가 잦으면 auto_vacuum=INCREMENTAL과 incremental_vacuum(1000)으로 조금씩 회수합니다. 테이블이 이미 있는 DB에서 이 설정을 켜면 VACUUM을 한 번 돌려야 적용됩니다.', '유지보수 뒤에는 ANALYZE로 통계를 다시 맞춥니다.'],
+        call: ['정리', '넣을 때는 트랜잭션과 인덱스 후생성, 읽을 때는 keyset과 스트리밍, 정리는 VACUUM입니다.'],
+        code: ['vacuum_and_pitfalls.sql', 12, 30, [13, 17, 18, 21, 24, 25, 26, 27, 28]],
+        v: { ...FULL, mb: 73.2, del: 1 }, show: [...SCENE, 'compact', 'copyLink'], tags: ['compact', 'auto'], spot: 'file', flows: [], hudOff: ['commits', 't', 'plan'],
+        board: { h: '벌크 함정 다섯', l: '행마다 COMMIT  → BEGIN~COMMIT\n큰 OFFSET      → keyset\n적재 중 인덱스 → 적재 후 생성\nfetchall 남발  → 커서 순회\nsync=OFF 상시  → 적재 구간만' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

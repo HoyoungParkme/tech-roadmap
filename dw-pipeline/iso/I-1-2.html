@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>스테이징 설계 — 원본 보존·적재 전략 · DW Pipeline</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* DW Pipeline I-1-2. 스테이징 설계 — 원본 보존·적재 전략 */
+(() => {
+  const { el, box, cyl, server, link, paint, reshape, mixTone, TONES } = ISO;
+
+  // 기존 챕터의 코드 (dw-pipeline/part1/I-1-2.html 에서 그대로).
+  // 고친 줄: staging_load.py ① 15·25–29·31–35줄, ③ 28줄 — SQLAlchemy 2.0 에서 Engine.execute() 가 없어져 connect()/begin() 으로 감쌌다(줄 수 유지)
+  const CODE = {
+    "staging.sql ①": ["-- staging.sql : 원천을 \"그대로\" 받는 착지 테이블(landing zone)","-- 원칙: 변환 금지. 타입도 최대한 원천과 동일하게, 원본을 훼손하지 않는다.","","CREATE SCHEMA IF NOT EXISTS staging;","","-- 운영 DB의 orders 를 \"있는 그대로\" 받는 스테이징 테이블","CREATE TABLE IF NOT EXISTS staging.orders_raw (","    order_id      BIGINT,","    customer_id   BIGINT,","    status        VARCHAR(32),","    amount        NUMERIC(18, 2),","    ordered_at    TIMESTAMP,     -- 원천 값 그대로","    updated_at    TIMESTAMP,     -- 증분 적재의 기준이 될 컬럼","","    -- 착지 메타데이터(Step 3에서 상세) : 원본 컬럼과 섞지 않는다","    _loaded_at    TIMESTAMP DEFAULT now(),  -- 언제 착지했나","    _source       VARCHAR(64),              -- 어느 원천에서 왔나","    _batch_id     VARCHAR(64)               -- 어느 적재 배치인가",");","","-- ⚠️ 하지 말아야 할 것: 착지 단계에서 JOIN·집계·타입 강제 변환","--    → 변환은 다음 단계(cleansed/ODS)에서. 여기선 원본 보존이 전부."],
+    "staging_load.py ①": ["\"\"\"staging_load.py — 원천 → 스테이징 적재.","","full load  : 소량 마스터성 데이터 (매번 통째로 교체)","incremental: 대량 트랜잭션성 데이터 (워터마크 이후 변경분만)","\"\"\"","from datetime import datetime","import sqlalchemy as sa","","src = sa.create_engine(\"postgresql://user:pw@src-db/app\")","stg = sa.create_engine(\"postgresql://user:pw@dw/staging\")","","","def full_load(table: str) -> int:","    \"\"\"소량 테이블: 비우고 전체 다시 적재(truncate-insert).\"\"\"","    with src.connect() as c: rows = c.execute(sa.text(f\"SELECT * FROM {table}\")).mappings().all()","    with stg.begin() as tx:","        tx.execute(sa.text(f\"TRUNCATE staging.{table}_raw\"))","        if rows:","            tx.execute(sa.text(f\"INSERT INTO staging.{table}_raw ...\"), rows)","    return len(rows)","","","def incremental_load(table: str, watermark_col: str) -> int:","    \"\"\"대량 테이블: 마지막 적재 시각 이후 변경분만 가져온다.\"\"\"","    with stg.connect() as c:  # 1) 지난번 어디까지 읽었는지(워터마크) 조회","        last = c.execute(sa.text(","            \"SELECT COALESCE(MAX(watermark), '1970-01-01') \"","            \"FROM staging.load_state WHERE table_name = :t\"","        ), {\"t\": table}).scalar()","","    with src.connect() as c:  # 2) 워터마크보다 뒤에 바뀐 행만 추출 (원천 부하 최소화)","        changed = c.execute(sa.text(","            f\"SELECT * FROM {table} WHERE {watermark_col} > :last \"","            f\"ORDER BY {watermark_col}\"","        ), {\"last\": last}).mappings().all()","    if not changed:","        return 0","","    new_watermark = changed[-1][watermark_col]","    # 3) 스테이징 적재 + 워터마크 전진 (Step 5에서 멱등 처리)","    with stg.begin() as tx:","        tx.execute(sa.text(f\"INSERT INTO staging.{table}_raw ...\"), changed)","        tx.execute(sa.text(","            \"INSERT INTO staging.load_state(table_name, watermark) \"","            \"VALUES (:t, :w)\"","        ), {\"t\": table, \"w\": new_watermark})","    return len(changed)"],
+    "staging.sql ②": ["-- Step 3 : raw(불변) → cleansed(파생) 2단 구조 + 적재 메타데이터","","-- ① raw : 원천 그대로. INSERT 만 하고 UPDATE/변환 금지 (append-only).","--    _loaded_at/_source/_batch_id 로 \"언제·어디서·어느 배치\" 를 추적한다.","SELECT _batch_id, _source, count(*)","FROM staging.orders_raw","GROUP BY _batch_id, _source;   -- 배치별 적재 건수 감사","","-- ② 특정 배치만 골라 재처리 : batch_id 가 있어야 가능하다","DELETE FROM staging.orders_raw WHERE _batch_id = 'b-0807-02';","--    → 그 배치만 지우고 다시 적재. 나머지 원본은 그대로 보존.","","-- ③ cleansed : raw 에서 파생. 버그 나면 이 테이블만 다시 만든다.","CREATE TABLE staging.orders_cleansed AS","SELECT","    order_id,","    customer_id,","    upper(trim(status))              AS status,      -- 표준화","    COALESCE(amount, 0)              AS amount,      -- 결측 정리","    ordered_at::date                 AS order_date,  -- 타입 정리","    _batch_id,","    row_number() OVER (              -- 중복 제거: 최신 1건만","        PARTITION BY order_id ORDER BY updated_at DESC","    ) AS _rn","FROM staging.orders_raw;","","DELETE FROM staging.orders_cleansed WHERE _rn > 1;  -- 중복 제거 확정","","-- 원칙: raw 는 절대 손대지 않는다(성역). cleansed 는 언제든 재생성 가능."],
+    "staging_load.py ②": ["\"\"\"파일 기반 스테이징 : 원천을 Parquet 로 S3 에 날짜 파티션 착지.","","스키마 온 리드 : 착지 시 스키마를 강제하지 않고, 읽을 때 해석한다.","                → 원천 컬럼이 늘어도 착지는 실패하지 않는다.","\"\"\"","from datetime import date","import pandas as pd","import pyarrow as pa","import pyarrow.parquet as pq","import s3fs","","BUCKET = \"s3://dw-lake/staging/orders\"","","","def land_as_parquet(df: pd.DataFrame, batch_id: str) -> str:","    \"\"\"DataFrame 을 날짜 파티션 폴더에 Parquet 로 착지시킨다.","","    Args:","        df: 원천에서 추출한 원본(변환 금지)","        batch_id: 이 적재 배치 식별자","    Returns:","        기록된 S3 경로","    \"\"\"","    # 적재 메타데이터 부착 (Step 3 과 동일한 원칙)","    df = df.assign(_batch_id=batch_id, _source=\"app.orders\")","","    # 날짜 파티션 : dt=YYYY-MM-DD 폴더로 분리 → 부분 재처리·만료 쉬움","    dt = date.today().isoformat()","    path = f\"{BUCKET}/dt={dt}/{batch_id}.parquet\"","","    # Parquet : 컬럼 지향(높은 압축·필요한 컬럼만 스캔)","    table = pa.Table.from_pandas(df, preserve_index=False)","    with s3fs.S3FileSystem().open(path, \"wb\") as f:","        pq.write_table(table, f, compression=\"snappy\")","    return path","","","# 읽을 때(스키마 온 리드) : 필요한 파티션만, 필요한 컬럼만","df = pd.read_parquet(","    f\"{BUCKET}/dt=2026-08-07/\",","    columns=[\"order_id\", \"amount\", \"status\"],  # 컬럼 프루닝",")"],
+    "staging_load.py ③": ["\"\"\"Step 5 : 멱등 적재 + 원천 표준 템플릿 + 보관 주기.","","어떤 원천이 와도 이 한 함수로 착지시킨다 (설정만 교체).","멱등성: 같은 batch_id 를 몇 번 실행해도 결과가 동일해야 한다.","\"\"\"","import sqlalchemy as sa","","","def idempotent_load(stg, table: str, batch_id: str, rows: list) -> int:","    \"\"\"batch_id 단위 delete-insert 로 멱등 적재.","","    재실행/중복 수신에도 결과가 같다 (append 였다면 중복 2배).","    자세한 멱등 패턴은 III-2-2 에서 다룬다.","    \"\"\"","    with stg.begin() as tx:","        # 1) 같은 배치가 이미 있으면 먼저 제거 → 재실행 안전","        tx.execute(sa.text(","            f\"DELETE FROM staging.{table}_raw WHERE _batch_id = :b\"","        ), {\"b\": batch_id})","        # 2) 다시 적재 (몇 번 돌려도 최종 상태 동일)","        if rows:","            tx.execute(sa.text(f\"INSERT INTO staging.{table}_raw ...\"), rows)","    return len(rows)","","","def apply_retention(stg, table: str, keep_days: int) -> None:","    \"\"\"보관 주기 초과분 정리 : 비용 vs 재처리 여력의 균형.\"\"\"","    with stg.begin() as tx: tx.execute(sa.text(","        f\"DELETE FROM staging.{table}_raw \"","        f\"WHERE _loaded_at < now() - make_interval(days => :d)\"","    ), {\"d\": keep_days})","","","# ── 원천 표준 템플릿 : 새 원천은 이 dict 만 추가하면 끝 ──","SOURCES = {","    \"orders\":   {\"mode\": \"incremental\", \"watermark\": \"updated_at\", \"keep\": 90},","    \"products\": {\"mode\": \"full\",        \"watermark\": None,         \"keep\": 30},","    \"payments\": {\"mode\": \"incremental\", \"watermark\": \"paid_at\",    \"keep\": 90},","}","# 추출 → 메타데이터 부착 → idempotent_load → 워터마크 전진","# 원천이 100개여도 파이프라인 코드는 하나. 다음 장: ODS/DW 분리(I-2-1)."],
+  };
+
+  // 세계 좌표: 원천(왼쪽 위) → 적재기 → 스테이징 판(raw·products·cleansed·load_state) → 오른쪽 앞에 파일 레이크
+  const RAW_X = 160, ROW_Y = (k) => -152 + k * 14;
+  const R = {
+    o2L: [[28, -90], [50, -90], [50, -50], [70, -50]],
+    p2L: [[18, -12], [50, -12], [50, -30], [70, -30]],
+    y2L: [[18, 48], [50, 48], [50, -30], [70, -30]],
+    L2raw: [[110, -50], [132, -50], [132, -104], [156, -104]],
+    L2prod: [[110, -30], [132, -30], [132, -26], [156, -26]],
+    L2st: [[90, -20], [90, 6], [283, 6], [283, -10]],
+    L2lake: [[90, -20], [90, 75], [200, 75]],
+    raw2cln: [[246, -112], [267, -112]],
+    direct: [[28, -90], [170, -90]],
+    toRep: [[226, -90], [286, -90]],
+    read: [[340, 75], [368, 75]],
+    order: () => [...R.o2L, ...R.L2raw.slice(1)],
+  };
+  const BT = ['app', 'app', 'app', 'user', 'user', 'user', 'ok'];   // 배치 색: 이전 배치 · b-0807-02 · 다음 배치
+
+  const S0 = { src: null, moved: null, ratio: null, raw: 0, meta: 0, prod: 0, wm: 0, cln: 0, p7: 0, prune: 0, dup: 0, ret: 0 };
+  const LAND = { ...S0, raw: 6 };
+  const META = { ...LAND, meta: 1 };
+  const FULL = { ...META, prod: 3, src: 12000, moved: 12000, ratio: 100 };
+  const INCR = { ...FULL, raw: 7, wm: 1, src: 12000000, moved: 34000, ratio: 0.3 };
+  const KEEP = { ...INCR, src: null, moved: null, ratio: null };
+  const CLN = { ...KEEP, cln: 3 };
+  const LAKE = { ...CLN, p7: 3 };
+  const BASE = ['srcs', 'loader', 'lLoad', 'plat', 'raw'];
+  const MID = [...BASE, 'prodT', 'state', 'lState'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'DW Pipeline', topicId: 'dw-pipeline', part: 'Part I 데이터 계층 아키텍처', id: 'I-1-2', kick: 'Part I · 데이터 계층 아키텍처 · 챕터 2 / 4',
+      title: '스테이징 설계 — 원본 보존·적재 전략', sub: '원천을 그대로 착지시키고, 몇 번 다시 돌려도 같은 결과가 나오게.',
+      chips: ['입문'], back: '../index.html', old: '../part1/I-1-2.html', next: './I-2-1.html',
+    },
+    hud: [
+      { k: 'src', label: '원천 행 수', fmt: 'int' },
+      { k: 'moved', label: '이번에 옮긴 행', fmt: 'int' },
+      { k: 'ratio', label: '원천 대비', fmt: (v) => (v < 10 ? v.toFixed(1) : Math.round(v)) + '<small>%</small>', tone: (v) => (v < 10 ? 'good' : '') },
+    ],
+    init: S0,
+    viewBox: [-170, -160, 700, 420],
+    boardPos: 'tr',
+    legend: [['#c2d5f7', '이전 배치'], ['#fde0a8', 'b-0807-02 배치'], ['#d9ccf4', '적재 메타데이터'], ['#a3e1d5', 'cleansed'], ['#c5e9b7', 'Parquet 파일']],
+    code: CODE,
+    learn: [['원천을 변환 없이 착지시키는 이유', 1], ['full load와 워터마크 증분 적재', 4], ['raw는 그대로, cleansed는 다시 만든다', 7], ['파일 착지와 멱등 적재', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 연결선
+      const lLoad = node('lLoad', el('g', {}, L.link));
+      link(lLoad, R.o2L); link(lLoad, R.p2L); link(lLoad, R.L2raw); link(lLoad, R.L2prod);
+      link(node('lState', el('g', {}, L.link)), R.L2st, 'soft');
+      link(node('lPay', el('g', {}, L.link)), R.y2L);
+      link(node('lLake', el('g', {}, L.link)), R.L2lake);
+      link(node('lRead', el('g', {}, L.link)), R.read, 'soft');
+      const lDir = node('lDir', el('g', {}, L.link));
+      link(lDir, R.direct); link(lDir, R.toRep);
+      [...L.link.children].forEach((g) => g.classList.add('n'));
+
+      spot('srcs', [0, -40], 70); spot('loader', [90, -40], 40); spot('raw', [204, -104], 66); spot('prod', [204, -26], 44);
+      spot('state', [283, -37], 30); spot('cln', [285, -114], 40); spot('lake', [270, 75], 84); spot('ret', [235, -221], 44);
+
+      // 원천: orders(대량) · products(소량) · payments
+      const srcs = node('srcs', el('g', { class: 'n' }, L.node));
+      cyl(srcs, { x: 0, y: -90, r: 28, h: 56, tone: 'app', bands: [0.5] });
+      box(srcs, { x: -18, y: -30, w: 36, d: 36, h: 24, tone: 'mute' });
+      node('pay', box(L.node, { x: -18, y: 30, w: 36, d: 36, h: 24, tone: 'user' }));
+
+      // 적재기 (staging_load.py)
+      node('loader', server(L.node, { x: 70, y: -62, w: 40, d: 42, h: 52, tone: 'mute' }));
+
+      // 바로 변환하는 길 (나쁜 예): 변환 상자 → 리포트
+      const direct = node('direct', el('g', { class: 'n' }, L.node));
+      box(direct, { x: 170, y: -112, w: 56, d: 44, h: 34, tone: 'bad' });
+      box(direct, { x: 286, y: -106, w: 6, d: 32, h: 40, tone: 'mute' });
+
+      // 보관 주기: raw 90일 · cleansed 14일 · DM 7일 (판 뒤쪽)
+      const ret = node('ret', el('g', { class: 'n' }, L.node));
+      box(ret, { x: 196, y: -236, w: 78, d: 30, h: 4, tone: 'mute' });
+      const DAYS = [90, 14, 7], RT = ['app', 'cache', 'ok'];
+      const pillars = DAYS.map((d, j) => box(ret, { x: 202 + j * 24, y: -230, w: 16, d: 18, h: 1, z: 4, tone: RT[j], noShadow: true }));
+
+      // 스테이징 판
+      node('plat', box(L.node, { x: 148, y: -160, w: 164, d: 164, h: 6, tone: 'mute' }));
+      // orders_raw: 행 = 원본 칸(배치 색) + 메타 칸(보라)
+      const raw = node('raw', el('g', { class: 'n' }, L.node));
+      box(raw, { x: 154, y: -158, w: 98, d: 104, h: 3, z: 6, tone: 'mute', noShadow: true });
+      const rows = [], metas = [], dups = [];
+      for (let k = 0; k < 7; k++) {
+        rows.push(box(raw, { x: RAW_X, y: ROW_Y(k), w: 60, d: 11, h: 6, z: 9, tone: BT[k], noShadow: true }));
+        metas.push(box(raw, { x: 224, y: ROW_Y(k), w: 22, d: 11, h: 6, z: 9, tone: 'db', noShadow: true }));
+      }
+      for (let k = 3; k < 6; k++) dups.push(box(raw, { x: RAW_X, y: ROW_Y(k), w: 60, d: 11, h: 6, z: 17, tone: 'bad', noShadow: true }));
+      // cleansed: raw 에서 다시 만든 정제본
+      const cln = node('cln', el('g', { class: 'n' }, L.node));
+      box(cln, { x: 262, y: -160, w: 46, d: 92, h: 3, z: 6, tone: 'mute', noShadow: true });
+      const clns = [0, 1, 2].map((k) => box(cln, { x: 267, y: -154 + k * 28, w: 36, d: 20, h: 6, z: 9, tone: 'cache', noShadow: true }));
+      node('lCln', link(el('g', { class: 'n' }, L.node), [[246, -112, 12], [267, -112, 12]], 'dash').parentNode);
+      // products_raw (소량)
+      const prodT = node('prodT', el('g', { class: 'n' }, L.node));
+      box(prodT, { x: 154, y: -46, w: 98, d: 42, h: 3, z: 6, tone: 'mute', noShadow: true });
+      const prods = [0, 1, 2].map((k) => box(prodT, { x: RAW_X, y: -42 + k * 12, w: 86, d: 9, h: 6, z: 9, tone: 'mute', noShadow: true }));
+      // load_state: 워터마크 기둥
+      const state = node('state', el('g', { class: 'n' }, L.node));
+      box(state, { x: 266, y: -60, w: 34, d: 46, h: 3, z: 6, tone: 'mute', noShadow: true });
+      const wmBar = box(state, { x: 276, y: -44, w: 14, d: 14, h: 12, z: 9, tone: 'user', noShadow: true });
+
+      // 파일 레이크: s3://dw-lake/staging/orders/dt=…/ 파티션 3개, 파일은 컬럼 5개짜리 Parquet
+      const lake = node('lake', el('g', { class: 'n' }, L.node));
+      box(lake, { x: 200, y: 39, w: 140, d: 72, h: 5, tone: 'mute' });
+      const files = [];
+      for (let p = 0; p < 3; p++) {
+        box(lake, { x: 205 + p * 44, y: 45, w: 40, d: 60, h: 3, z: 5, tone: p === 2 ? 'user' : 'mute', noShadow: true });
+        files.push([]);
+        for (let f = 0; f < 3; f++) {
+          const cols = [], fg = el('g', {}, lake);
+          for (let c = 0; c < 5; c++) cols.push(box(fg, { x: 209 + p * 44 + c * 3.2, y: 51 + f * 18, w: 2.6, d: 12, h: 16, z: 8, tone: 'ok', noShadow: true }));
+          fg.cols = cols; files[p].push(fg);
+        }
+      }
+      node('reader', ISO.pawn(L.node, { x: 380, y: 75, tone: 'db' }));
+
+      // 꼬리표
+      tag('orders', { at: [0, -90, 56], text: 'app.orders · 원천 DB', dx: -80, dy: -24 });
+      tag('prodS', { at: [-18, -12, 12], text: 'products · 소량', dx: -70, dy: 6 });
+      tag('tx', { at: [198, -90, 34], text: 'JOIN·집계·정제', dx: 10, dy: -50, tone: 'bad' });
+      tag('fail', { at: [198, -90, 34], text: '변환 실패 → 그 시점 원본은 없다', dx: -20, dy: 96, hand: true, tone: 'bad' });
+      tag('rep', { at: [289, -90, 40], text: '리포트', dx: 40, dy: -30 });
+      tag('loader', { at: [90, -62, 52], text: 'staging_load.py', dx: 0, dy: -40, tone: 'mono' });
+      tag('raw', { at: [254, -158, 9], text: 'staging.orders_raw', dx: -10, dy: -40, tone: 'brand mono' });
+      tag('same', { at: [190, -54, 15], text: '원천 컬럼·타입 그대로', dx: 120, dy: 60 });
+      tag('once', { at: [50, -90, 0], text: '원천은 한 번만 읽는다', dx: -150, dy: 70, hand: true });
+      tag('meta', { at: [246, -80, 15], text: '_loaded_at · _source · _batch_id', dx: 60, dy: 60, tone: 'mono' });
+      tag('noTx', { at: [204, -54, 9], text: 'JOIN·집계·형변환 금지', dx: 130, dy: 90, tone: 'bad' });
+      tag('prod', { at: [254, -26, 9], text: 'products_raw · 12,000행', dx: 120, dy: 30, tone: 'mono' });
+      tag('trunc', { at: [204, -26, 15], text: 'TRUNCATE → 전체 INSERT', dx: 120, dy: 96, hand: true });
+      tag('big', { at: [0, -90, 56], text: 'orders · 1,200만 행', dx: -80, dy: -24, tone: 'mono' });
+      tag('state', { at: [283, -14, 12], text: 'load_state.watermark', dx: 30, dy: 50, tone: 'mono' });
+      tag('only', { at: [190, ROW_Y(6) + 6, 15], text: 'updated_at > :last 만', dx: 150, dy: -60, hand: true });
+      tag('del', { at: [0, -90, 30], text: 'hard delete → 워터마크로는 못 봄', dx: 70, dy: -70, tone: 'bad' });
+      tag('cdc', { at: [50, -70, 0], text: 'CDC · binlog/WAL 구독', dx: -60, dy: 120, tone: 'mono' });
+      tag('batch', { at: [190, ROW_Y(4) + 6, 15], text: "_batch_id = 'b-0807-02'", dx: 160, dy: 60, tone: 'mono' });
+      tag('audit', { at: [246, ROW_Y(1) + 6, 15], text: '배치별 건수 감사', dx: 120, dy: -10 });
+      tag('cln', { at: [308, -160, 9], text: 'orders_cleansed', dx: 50, dy: -24, tone: 'brand mono' });
+      tag('rules', { at: [287, -68, 15], text: 'upper(trim) · COALESCE · ::date', dx: 60, dy: 70, tone: 'mono' });
+      tag('rn', { at: [287, -100, 15], text: 'order_id별 최신 1건', dx: 100, dy: 20, tone: 'mono' });
+      tag('sacred', { at: [204, -158, 15], text: 'raw는 성역', dx: -40, dy: -50, hand: true });
+      tag('bucket', { at: [340, 110, 5], text: 's3://dw-lake/staging/orders/', dx: 80, dy: 20, tone: 'mono' });
+      tag('today', { at: [316, 46, 8], text: 'dt=2026-08-07', dx: 90, dy: -60, tone: 'brand mono' });
+      tag('snappy', { at: [316, 76, 24], text: 'Parquet · snappy · 3파일', dx: 110, dy: 20, tone: 'mono' });
+      tag('sor', { at: [90, 75, 0], text: '스키마 온 리드', dx: -80, dy: 20, hand: true });
+      tag('prune', { at: [316, 76, 24], text: '파티션 1개 · 컬럼 3개만', dx: 110, dy: 20, tone: 'brand' });
+      tag('reader', { at: [380, 75, 20], text: 'read_parquet', dx: 60, dy: 30, tone: 'mono' });
+      tag('append', { at: [190, -90, 23], text: 'append 재실행 → 중복 2배', dx: 160, dy: 40, tone: 'bad' });
+      tag('idem', { at: [190, -90, 15], text: 'DELETE 배치 → INSERT', dx: 160, dy: 50, tone: 'brand' });
+      tag('ret', { at: [210, -221, 56], text: 'raw 90일', dx: -40, dy: -30, tone: 'mono' });
+      tag('ret2', { at: [234, -221, 9], text: 'cleansed 14일', dx: 60, dy: -50, tone: 'mono' });
+      tag('ret3', { at: [258, -212, 4], text: 'DM 7일', dx: 60, dy: 20, tone: 'mono' });
+      tag('pay', { at: [-18, 48, 12], text: 'payments', dx: -60, dy: 10 });
+      tag('cfg', { at: [90, -62, 52], text: 'SOURCES 설정 3줄 · 코드 1벌', dx: 0, dy: -40, tone: 'brand' });
+
+      Object.assign(FLOW, {
+        direct: { path: R.direct, rate: 0.9, speed: 120, tone: 'app' },
+        rep: { path: R.toRep, rate: 0.7, speed: 120, tone: 'bad' },
+        land: { path: R.order(), rate: 1, speed: 150, tone: 'app' },
+        prod: { path: [...R.p2L, ...R.L2prod.slice(1)], rate: 0.7, speed: 150, tone: 'mute' },
+        pay: { path: [...R.y2L, ...R.L2raw.slice(1)], rate: 0.6, speed: 150, tone: 'user' },
+        cln: { path: R.raw2cln.map((p) => [...p, 10]), rate: 1, speed: 60, tone: 'cache', front: true },
+        lake: { path: R.L2lake, rate: 0.8, speed: 150, tone: 'ok' },
+        read: { path: R.read, rate: 0.9, speed: 110, tone: 'ok' },
+      });
+
+      let last = {};
+      const tog = (arr, n, key) => { if (n !== last[key]) { arr.forEach((b, k) => b.classList.toggle('off', k >= n)); last[key] = n; } };
+      return {
+        draw(v) {
+          tog(rows, Math.round(v.raw), 'raw');
+          tog(metas, Math.round(v.raw * v.meta), 'meta');
+          tog(dups, Math.round(v.dup * 3), 'dup');
+          tog(prods, Math.round(v.prod), 'prod');
+          tog(clns, Math.round(v.cln), 'cln');
+          tog(files[2], Math.round(v.p7), 'p7');
+          if (Math.abs(v.wm - (last.wmv ?? -1)) > 0.005) { reshape(wmBar, { h: 12 + 26 * v.wm }); last.wmv = v.wm; }
+          if (Math.abs(v.ret - (last.ret ?? -1)) > 0.005) { pillars.forEach((p, j) => reshape(p, { h: Math.max(1, DAYS[j] * 0.62 * v.ret) })); last.ret = v.ret; }
+          if (Math.abs(v.prune - (last.pr ?? -1)) > 0.01) {
+            files.forEach((fs, p) => fs.forEach((fg) => fg.cols.forEach((c, i) => paint(c, p === 2 && i < 3 ? 'ok' : mixTone('ok', 'mute', v.prune)))));
+            last.pr = v.prune;
+          }
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '바로 변환', title: '원천에서 곧장 변환하고 싶어진다',
+        body: ['파이프라인을 처음 짜면 원천 DB에서 SELECT 해서 바로 JOIN·집계·정제하고 싶어집니다. 운영 원천에 무거운 쿼리가 가니 서비스 DB가 느려집니다.', '더 큰 문제는 변환이 도중에 실패할 때입니다. 그사이 원천 데이터가 바뀌어서 <b>그 시점 그대로</b> 다시 뽑을 수 없습니다. 재처리도 원인 추적도 막힙니다.'],
+        code: ['staging.sql ①', 1, 2, [1, 2]],
+        v: S0, show: ['srcs', 'direct', 'lDir'], tags: ['orders', 'tx', 'rep'], spot: 'srcs', flows: ['direct', 'rep'],
+        board: null,
+        run: async (api) => {
+          await api.wait(2600); if (!api.alive()) return;
+          api.burst([198, -90, 34]); api.flow('rep', false); api.show('fail');
+        } },
+      { g: '해법', nm: '착지 테이블', title: '변환하지 말고 일단 착지시킨다',
+        body: ['원칙은 하나입니다. 원천 모습 그대로 일단 내려앉힙니다. 이 착지장이 스테이징이고, 첫 자리가 <b>staging.orders_raw</b>입니다.', '컬럼 6개를 원천 타입 그대로 받습니다. 타입을 고쳐서 받고 싶어도 참습니다. 다르게 받는 순간 이미 원본이 아닙니다. 원천은 하루 한 번 가볍게 읽고 끝납니다.'],
+        code: ['staging.sql ①', 4, 13, [4, 7, 8, 9, 10, 11, 12, 13]],
+        v: LAND, show: BASE, tags: ['orders', 'loader', 'raw', 'same', 'once'], spot: 'raw', flows: ['land'],
+        board: { h: 'CREATE TABLE staging.orders_raw', l: 'order_id · customer_id · status\namount · ordered_at\nupdated_at  <span class="hi">← 증분 기준</span>' } },
+      { g: '해법', nm: '메타데이터', title: '언제·어디서·어느 배치로 왔는지 붙인다',
+        body: ['원본 컬럼 옆에 적재 메타데이터 세 개를 덧붙입니다. 언제 착지했나(<b>_loaded_at</b>), 어느 원천에서 왔나(_source), 어느 적재 배치인가(_batch_id)입니다.', '원본 컬럼과 섞지 않고 따로 둡니다. 착지 단계에서 JOIN·집계·타입 강제 변환은 하지 않습니다. 변환은 다음 계층에서 합니다.'],
+        code: ['staging.sql ①', 15, 22, [16, 17, 18, 21, 22]],
+        v: META, show: BASE, tags: ['raw', 'meta', 'noTx'], spot: 'raw', flows: ['land'],
+        board: { h: '착지 메타데이터', l: '_loaded_at  DEFAULT now()  <span class="hi">언제</span>\n_source     VARCHAR(64)    <span class="hi">어디서</span>\n_batch_id   VARCHAR(64)    <span class="hi">어느 배치</span>' } },
+      { g: '원리', nm: 'full load', title: '소량 테이블은 통째로 바꾼다',
+        body: ['full load는 매번 스테이징을 비우고 원천 전체를 다시 넣습니다. 한 트랜잭션 안에서 <b>TRUNCATE</b> 후 INSERT 합니다. 코드표나 상품 카탈로그 같은 소량 마스터성 데이터에 맞습니다.', '원천과 언제나 100% 일치하고, 원천에서 지워진 행도 저절로 반영됩니다. 대신 적재 시간과 원천 부하가 데이터 크기에 그대로 비례합니다.'],
+        code: ['staging_load.py ①', 13, 20, [15, 16, 17, 18, 19]],
+        v: FULL, show: [...MID, 'prodT'], tags: ['prodS', 'prod', 'trunc'], spot: 'prod', flows: [],
+        board: { h: 'full_load(table)', l: 'rows = SELECT * FROM {table}\nwith stg.begin():\n    TRUNCATE staging.{table}_raw\n    INSERT … rows  <span class="hi">12,000행</span>' },
+        run: async (api) => {
+          await api.wait(600); if (!api.alive()) return;
+          api.set({ prod: 0 }, 400); api.burst([204, -26, 12]);
+          await api.wait(700); if (!api.alive()) return;
+          for (let k = 0; k < 3; k++) { api.shoot({ path: [...R.p2L, ...R.L2prod.slice(1)], tone: 'mute', speed: 240 }); await api.wait(220); }
+          await api.wait(1000); if (!api.alive()) return;
+          api.set({ prod: 3 }, 600);
+        } },
+      { g: '해법', nm: '워터마크 증분', title: '대량 테이블은 바뀐 행만 가져온다',
+        body: ['1,200만 행짜리 orders를 매일 통째로 뽑을 수는 없습니다. incremental은 load_state에서 지난번 어디까지 읽었는지, 즉 <b>워터마크</b>를 꺼냅니다.', '원천에서 updated_at이 그보다 뒤인 행만 읽어 34,000행, 0.3%만 옮깁니다. 스테이징 적재와 새 워터마크 기록은 한 트랜잭션으로 커밋합니다. 적재 시간이 총량이 아니라 하루 변경량에 비례합니다.'],
+        code: ['staging_load.py ①', 23, 47, [25, 26, 31, 32, 33, 39, 41, 42, 43]],
+        v: INCR, show: MID, tags: ['big', 'state', 'only'], spot: 'state', flows: [],
+        board: { h: 'incremental_load(orders)', l: 'last = MAX(watermark)\nSELECT * WHERE updated_at > :last\n→ <span class="hi">34,000행</span> · new_watermark\n한 트랜잭션: INSERT + 워터마크 전진' },
+        run: async (api) => {
+          api.set({ raw: 6, wm: 0 }, 10);
+          await api.wait(700); if (!api.alive()) return;
+          await api.shoot({ path: R.L2st, tone: 'mute', speed: 200 }); if (!api.alive()) return;
+          api.burst([283, -37, 20], 'ok');
+          await api.shoot({ path: R.L2st.slice().reverse(), tone: 'user', speed: 200 }); if (!api.alive()) return;
+          api.shoot({ path: R.order(), tone: 'ok', speed: 260 });
+          await api.wait(300);
+          await api.shoot({ path: R.order(), tone: 'ok', speed: 260 }); if (!api.alive()) return;
+          api.set({ raw: 7 }, 300); api.burst([215, ROW_Y(6) + 6, 15], 'ok');
+          await api.shoot({ path: R.L2st, tone: 'user', speed: 220 }); if (!api.alive()) return;
+          api.set({ wm: 1 }, 700);
+        } },
+      { g: '주의', nm: '증분의 사각', title: '지워진 행은 워터마크에 안 잡힌다',
+        body: ['원천에서 행이 아예 삭제되면(hard delete) updated_at도 함께 사라집니다. 워터마크 쿼리는 그 행을 <b>절대 보지 못합니다</b>. 워터마크 값이 틀리면 누락이나 중복도 생깁니다.', '삭제까지 정확히 필요하면 원천의 변경 로그(binlog/WAL)를 구독하는 CDC나 소프트 삭제 플래그가 있어야 합니다. 원천 DB에 직접 붙을 수 없으면 원천이 덤프한 배치 파일을 받습니다.'],
+        code: ['staging_load.py ①', 31, 39, [31, 32, 33, 36, 37, 39]],
+        v: KEEP, show: MID, tags: ['del', 'cdc', 'state'], spot: 'srcs', flows: ['land'],
+        board: { h: '추출 방식 세 가지', l: '워터마크  WHERE updated_at > :last\n          <span class="hi">가장 흔함</span>\nCDC       binlog/WAL 구독\n          <span class="hi">삭제·순서까지</span>\n파일 수신 원천이 덤프한 배치 파일' },
+        run: async (api) => {
+          await api.wait(900); if (!api.alive()) return;
+          api.burst([0, -90, 30]);
+          await api.wait(900); if (!api.alive()) return;
+          api.burst([0, -90, 30]);
+        } },
+      { g: '해법', nm: '배치 재처리', title: 'raw는 쌓기만 하고, 배치 단위로 고친다',
+        body: ['raw는 원천 그대로 쌓기만 하는 append-only 테이블입니다. UPDATE나 변환은 하지 않습니다. 대신 _batch_id·_source로 묶어 <b>배치별 적재 건수</b>를 감사합니다. "어제 리포트가 왜 틀렸지?"의 첫 단서가 이것입니다.', '문제가 된 배치가 있으면 그 배치만 지우고 다시 넣습니다. 나머지 원본은 그대로입니다. _batch_id가 없었다면 전체 재적재밖에 방법이 없습니다.'],
+        code: ['staging.sql ②', 3, 11, [5, 6, 7, 10, 11]],
+        v: KEEP, show: MID, tags: ['raw', 'audit', 'batch'], spot: 'raw', flows: [],
+        board: { h: '배치 감사 → 부분 재처리', l: 'count(*) GROUP BY _batch_id\nDELETE … WHERE _batch_id\n  = <span class="hi">\'b-0807-02\'</span>' },
+        run: async (api) => {
+          await api.wait(1200); if (!api.alive()) return;
+          api.set({ raw: 3 }, 600); api.burst([202, ROW_Y(4) + 6, 12]);
+          await api.wait(1300); if (!api.alive()) return;
+          for (let k = 0; k < 3; k++) { api.shoot({ path: R.order(), tone: 'user', speed: 260 }); await api.wait(200); }
+          await api.wait(1100); if (!api.alive()) return;
+          api.set({ raw: 7 }, 600);
+        } },
+      { g: '해법', nm: 'cleansed', title: '정제본은 raw에서 다시 만든다',
+        body: ['정제는 원본을 고치지 않고 새 테이블 <b>orders_cleansed</b>를 만들어서 합니다. status는 upper(trim())로 통일하고, 비어 있는 금액은 0으로, 주문 시각은 날짜 타입으로 바꿉니다.', '증분 적재는 같은 행을 여러 번 받을 수 있어서, order_id마다 updated_at이 가장 늦은 1건만 남기고 나머지는 지웁니다. 정제 로직에 버그가 있어도 raw가 살아 있으니 cleansed만 다시 만들면 됩니다.'],
+        call: ['핵심', 'raw는 성역이고, cleansed는 언제든 버리고 다시 만들 수 있습니다.'],
+        code: ['staging.sql ②', 13, 29, [14, 18, 19, 20, 22, 23, 27, 29]],
+        v: CLN, show: [...MID, 'cln', 'lCln'], tags: ['cln', 'rules', 'rn', 'sacred'], spot: 'cln', flows: ['cln'],
+        board: null },
+      { g: '해법', nm: '파일 착지', title: 'S3에 날짜 파티션으로 Parquet를 떨군다',
+        body: ['대규모·반정형 데이터는 S3 같은 객체스토리지에 파일로 착지시키는 편이 싸고 유연합니다. 파일에도 _batch_id와 _source를 똑같이 붙입니다.', '경로를 <b>dt=YYYY-MM-DD</b> 폴더로 나누면 특정 날짜만 다시 처리하거나 오래된 파티션만 지우기 쉽습니다. 포맷은 컬럼 지향인 Parquet이고 snappy로 압축합니다. 적재할 때 스키마를 강제하지 않으니 원천 컬럼이 늘어도 착지는 실패하지 않습니다.'],
+        code: ['staging_load.py ②', 24, 35, [25, 28, 29, 32, 33, 34]],
+        v: { ...LAKE, p7: 0 }, show: [...MID, 'cln', 'lake', 'lLake'], tags: ['bucket', 'today', 'snappy', 'sor'], spot: 'lake', flows: [],
+        board: { h: 's3://dw-lake/staging/orders/', l: 'dt=2026-08-05/  3파일  210 MB\ndt=2026-08-06/  3파일  198 MB\ndt=2026-08-07/  <span class="hi">3파일  221 MB</span>' },
+        run: async (api) => {
+          await api.wait(800); if (!api.alive()) return;
+          for (let f = 1; f <= 3; f++) { await api.shoot({ path: R.L2lake, tone: 'ok', speed: 260 }); if (!api.alive()) return; api.set({ p7: f }, 200); }
+          api.burst([316, 75, 10], 'ok');
+        } },
+      { g: '원리', nm: '골라 읽기', title: '읽을 때는 필요한 파티션과 컬럼만',
+        body: ['읽는 쪽은 <b>dt=2026-08-07</b> 폴더 하나만 열고, order_id·amount·status 세 컬럼만 읽습니다. 파티션 프루닝과 컬럼 프루닝입니다.', 'DB 스테이징은 즉시 SQL 조회·조인과 트랜잭션에 강하고, 파일 스테이징은 대용량 저비용 보관과 스키마 변경, JSON·로그 같은 다양한 포맷에 강합니다.'],
+        code: ['staging_load.py ②', 38, 42, [39, 40, 41]],
+        v: { ...LAKE, prune: 1 }, show: [...MID, 'cln', 'lake', 'lLake', 'reader', 'lRead'], tags: ['today', 'prune', 'reader'], spot: 'lake', flows: ['read'],
+        board: { h: 'DB vs 파일 스테이징', l: '<span class="hi">DB</span>   즉시 SQL·조인\n     트랜잭션·정합성\n<span class="hi">파일</span> 대용량·저비용 보관\n     스키마 변경 · JSON·로그' } },
+      { g: '해법', nm: '멱등 적재', title: '몇 번 다시 돌려도 결과가 같게',
+        body: ['배치는 반드시 다시 돌게 됩니다. 실패해서든 사람이 다시 눌러서든 그렇습니다. 그냥 INSERT로 덧붙이면 재실행할 때마다 <b>중복이 2배</b>가 됩니다.', 'idempotent_load는 한 트랜잭션 안에서 같은 _batch_id를 먼저 지우고 다시 넣습니다. 중간에 죽어도 반만 지워진 상태가 남지 않고, 몇 번을 돌려도 최종 상태가 같습니다.'],
+        call: ['핵심', '멱등의 단위를 배치로 잡으면 batch_id 하나로 지우고 다시 넣으면 끝납니다.'],
+        code: ['staging_load.py ③', 9, 23, [9, 15, 17, 18, 21, 22]],
+        v: LAKE, show: [...MID, 'cln', 'lake', 'lLake'], tags: ['raw', 'append'], spot: 'raw', flows: [],
+        board: { h: '같은 배치를 두 번 돌리면', l: 'INSERT (append)    → <span class="bad">중복 2배</span>\nDELETE WHERE batch\n  → INSERT         → <span class="ok">결과 같음</span>' },
+        run: async (api) => {
+          await api.wait(700); if (!api.alive()) return;
+          for (let k = 0; k < 3; k++) { api.shoot({ path: R.order(), tone: 'user', speed: 260 }); await api.wait(200); }
+          await api.wait(1100); if (!api.alive()) return;
+          api.set({ dup: 1 }, 500);
+          await api.wait(1800); if (!api.alive()) return;
+          api.hide('append'); api.show('idem');
+          api.set({ dup: 0, raw: 3 }, 600); api.burst([202, ROW_Y(4) + 6, 12]);
+          await api.wait(1000); if (!api.alive()) return;
+          for (let k = 0; k < 3; k++) { api.shoot({ path: R.order(), tone: 'user', speed: 260 }); await api.wait(200); }
+          await api.wait(1100); if (!api.alive()) return;
+          api.set({ raw: 7 }, 600); api.burst([202, ROW_Y(4) + 6, 12], 'ok');
+        } },
+      { g: '정리', nm: '보관·템플릿', title: '보관 주기와 원천 표준 템플릿',
+        body: ['스테이징을 영원히 쌓으면 비용이 커지고, 너무 짧으면 문제가 생겼을 때 되돌릴 원본이 없습니다. 그래서 계층마다 다르게 잡습니다. raw는 90일, raw로 다시 만들 수 있는 cleansed는 14일, 다시 계산하기 쉬운 DM은 7일 같은 식입니다.', '원천마다 코드를 새로 짜지 않고 <b>SOURCES</b> 설정에 적재 방식·워터마크·보관일만 적습니다. 추출 → 메타데이터 부착 → 멱등 적재 → 워터마크 전진, 코드는 하나입니다.'],
+        call: ['정리', '원본 보존, 멱등, 표준화. 이 셋이 서면 다음 계층은 사본 위에서 마음껏 실험할 수 있습니다.'],
+        code: ['staging_load.py ③', 26, 41, [26, 28, 30, 35, 36, 37, 38, 40]],
+        v: { ...LAKE, ret: 1 }, show: [...MID, 'cln', 'lake', 'lLake', 'ret', 'pay', 'lPay'], tags: ['cfg', 'pay', 'ret', 'ret2', 'ret3'], spot: 'ret', flows: ['land', 'prod', 'pay', 'lake'],
+        board: null },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

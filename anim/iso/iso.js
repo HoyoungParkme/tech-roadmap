@@ -45,13 +45,14 @@
     const g = el('g', { class: 'n ' + (o.cls || '') }, par);
     const { x, y, w, d, h } = o, z = o.z || 0;
     const t = TONES[o.tone || 'mute'];
-    if (!o.dash && !o.noShadow) el('polygon', { class: 'shadow', points: pts([P(x + 7, y + 7), P(x + w + 7, y + 7), P(x + w + 7, y + d + 7), P(x + 7, y + d + 7)]) }, g);
+    const sh = !o.dash && !o.noShadow ? el('polygon', { class: 'shadow', points: pts([P(x + 7, y + 7), P(x + w + 7, y + 7), P(x + w + 7, y + d + 7), P(x + 7, y + d + 7)]) }, g) : null;
     const st = o.dash ? { fill: 'none', class: 'face dash' } : { class: 'face' };
     const q = boxPts(x, y, w, d, h, z);
     const left = el('polygon', { ...st, fill: st.fill || t[1], points: q.left }, g);
     const right = el('polygon', { ...st, fill: st.fill || t[2], points: q.right }, g);
     const top = el('polygon', { ...st, fill: st.fill || t[0], points: q.top }, g);
     g._faces = { top, left, right };
+    g._shadow = sh;
     g._box = { x, y, w, d, h, z };
     g._at = [x + w / 2, y + d / 2, z + h];
     return g;
@@ -61,6 +62,7 @@
     const b = Object.assign(g._box, o);
     const q = boxPts(b.x, b.y, b.w, b.d, b.h, b.z);
     g._faces.left.setAttribute('points', q.left); g._faces.right.setAttribute('points', q.right); g._faces.top.setAttribute('points', q.top);
+    if (g._shadow) g._shadow.setAttribute('points', pts([P(b.x + 7, b.y + 7), P(b.x + b.w + 7, b.y + 7), P(b.x + b.w + 7, b.y + b.d + 7), P(b.x + 7, b.y + b.d + 7)])); // 바닥 그림자도 따라간다
     g._at = [b.x + b.w / 2, b.y + b.d / 2, b.z + b.h];
   }
   /* 다시 칠하기: box·server·cyl 모두 */
@@ -74,8 +76,10 @@
   function faceText(par, o) {
     const [sx, sy] = P(o.at[0], o.at[1], o.at[2] || 0);
     const M = { left: [C, 0.5, 0, 1], right: [C, -0.5, 0, 1], top: [C, 0.5, -C, 0.5] }[o.face || 'left'];
-    const t = el('text', { class: 'face-t ' + (/[가-힣]/.test(o.text) ? 'sans ' : '') + (o.cls || ''), transform: `matrix(${M.join(',')},${sx.toFixed(1)},${sy.toFixed(1)})`, 'font-size': o.size || 11 }, par);
+    const t = el('text', { class: 'face-t ' + (/[가-힣]/.test(o.text) ? 'sans ' : '') + (o.cls || ''), transform: `matrix(${M.join(',')},${sx.toFixed(1)},${sy.toFixed(1)})`, 'font-size': o.size || 11, 'text-anchor': o.anchor || null }, par);
     t.textContent = o.text;
+    // fit: 세계 길이(면의 폭). 글자가 더 길면 글자 크기를 줄여 맞춘다
+    if (o.fit) { try { const w = t.getBBox().width; if (w > o.fit) t.setAttribute('font-size', ((o.size || 11) * o.fit / w).toFixed(2)); } catch (e) { /* 그려지기 전 */ } }
     return t;
   }
 
@@ -120,8 +124,9 @@
   function pawn(par, o) {
     const g = el('g', { class: 'n pawn ' + (o.cls || '') }, par);
     const { x, y } = o;
+    g._at = [x, y, (o.z || 0) + 20];
     const t = TONES[o.tone || 'user'];
-    const [cx, cb] = P(x, y, 0);
+    const [cx, cb] = P(x, y, o.z || 0);
     const r = 6, h = 12, rx = r * Math.SQRT2 * C, ry = (r * Math.SQRT2) / 2;
     el('ellipse', { class: 'shadow', cx: cx + 3, cy: cb + 2, rx: rx + 1, ry: ry + 1 }, g);
     el('path', { class: 'face', fill: t[2], d: `M${cx - rx},${cb - h} L${cx - rx},${cb} A${rx},${ry} 0 0 0 ${cx + rx},${cb} L${cx + rx},${cb - h} Z` }, g);
@@ -290,10 +295,27 @@
   /* 옮길 수 있는 묶음: 안에 부품을 그리고 m.to(dx, dy, dz) 로 세계 좌표만큼 옮긴다 (CSS 등장 효과와 겹치지 않게 안쪽 g 에 건다) */
   function mover(par, cls) {
     const outer = el('g', { class: cls || '' }, par), g = el('g', {}, outer);
-    g.to = (dx = 0, dy = 0, dz = 0) => { const [x, y] = P(dx, dy, dz); g.setAttribute('transform', `translate(${x.toFixed(1)},${y.toFixed(1)})`); };
+    g.pos = [0, 0, 0];
+    g.to = (dx = 0, dy = 0, dz = 0) => { g.pos = [dx, dy, dz]; const [x, y] = P(dx, dy, dz); g.setAttribute('transform', `translate(${x.toFixed(1)},${y.toFixed(1)})`); };
     g.outer = outer;
     return g;
   }
 
-  window.ISO = { P, el, TONES, mixTone, box, reshape, paint, faceText, mover, server, cyl, pawn, link, tag, spot, Flows, Tween, grid };
+  /* 무대 글자: 세계 좌표 at 에 바로 선 글자(축 눈금·구역 이름 등). 꼬리표가 아니라 점검의 꼬리표 개수에 들지 않는다 */
+  function label(par, o) {
+    const [x, y] = P(o.at[0], o.at[1], o.at[2] || 0);
+    const t = el('text', { class: 'stage-t ' + (o.cls || ''), x: (x + (o.dx || 0)).toFixed(1), y: (y + (o.dy || 0)).toFixed(1), 'text-anchor': o.anchor || 'middle' }, par);
+    t.textContent = o.text;
+    return t;
+  }
+
+  /* 앞뒤 정렬: par 의 자식 중 _at(세계 좌표)이 있는 것을 뒤(x+y 작음)→앞, 같은 줄이면 낮은 것→높은 것 순으로 다시 놓는다.
+     위치를 바꾼 뒤(mover·reshape) 부르면 가림이 맞는다. key(g) 로 다른 기준을 줄 수 있다. */
+  function sortDepth(par, key) {
+    const k = key || ((g) => (g._at ? g._at[0] + g._at[1] + (g._at[2] || 0) * 0.01 : null));
+    const kids = [...par.children].filter((g) => k(g) != null);
+    kids.sort((a, b) => k(a) - k(b)).forEach((g) => par.appendChild(g));
+  }
+
+  window.ISO = { P, el, TONES, mixTone, box, reshape, paint, faceText, label, mover, sortDepth, server, cyl, pawn, link, tag, spot, Flows, Tween, grid };
 })();

@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>종합: 프로덕션 체크리스트 · SQLite</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* SQLite V-2-2. 종합: 프로덕션 체크리스트 — 앱 → connect() 관문(PRAGMA 램프 6개) → DB 파일(테이블·인덱스 기둥·FTS5) → 백업 선반·상태 점검함, 끝에 쓰기 주체가 늘면 서버 DB 신호 */
+(() => {
+  const { el, box, server, cyl, link, paint, faceText } = ISO;
+
+  // 기존 챕터의 코드 (sqlite/part5/V-2-2.html 에서 그대로, schema.sql 따옴표 5줄·bulk_write.py 주석 4줄만 고침)
+  const CODE = {
+    "db_connect.py": ["\"\"\"프로덕션 SQLite 연결 — 여는 순간 PRAGMA를 박는다.\"\"\"","import sqlite3","","def connect(db_path: str) -> sqlite3.Connection:","    \"\"\"PRAGMA를 적용한 연결을 반환한다. 연결마다 매번 실행해야 한다.\"\"\"","    conn = sqlite3.connect(db_path, timeout=5.0)","","    # 1) WAL — 읽기와 쓰기가 서로를 막지 않는다 (IV장)","    conn.execute(\"PRAGMA journal_mode = WAL\")","","    # 2) synchronous=NORMAL — WAL과 짝. FULL보다 빠르고 여전히 안전","    conn.execute(\"PRAGMA synchronous = NORMAL\")","","    # 3) foreign_keys — 연결마다 OFF가 기본! 반드시 켠다 (I장)","    conn.execute(\"PRAGMA foreign_keys = ON\")","","    # 4) busy_timeout — 잠금 충돌 시 즉시 실패 대신 5초 재시도","    conn.execute(\"PRAGMA busy_timeout = 5000\")","","    # 5) cache_size — 음수는 KB 단위. -20000 = 약 20MB 캐시","    conn.execute(\"PRAGMA cache_size = -20000\")","","    # (선택) mmap — 읽기 많은 워크로드에서 페이지 접근 가속","    conn.execute(\"PRAGMA mmap_size = 134217728\")  # 128MB","","    conn.row_factory = sqlite3.Row","    return conn","","# 자가 점검: 설정이 실제로 먹었는지 확인","if __name__ == \"__main__\":","    c = connect(\"app.db\")","    for key in (\"journal_mode\", \"synchronous\", \"foreign_keys\",","                \"busy_timeout\", \"cache_size\"):","        row = c.execute(f\"PRAGMA {key}\").fetchone()","        print(key, \"=\", row[0])","    # journal_mode = wal / foreign_keys = 1 이면 통과"],
+    "schema.sql": ["-- Step 2. 프로덕션 스키마 — 쿼리 패턴에서 인덱스를 역설계","","CREATE TABLE users (","    id         INTEGER PRIMARY KEY,   -- rowid 별칭 (자동 covering 포함)","    email      TEXT NOT NULL UNIQUE,  -- UNIQUE = 자동 인덱스","    created_at TEXT NOT NULL DEFAULT (datetime('now'))",");","","CREATE TABLE orders (","    id       INTEGER PRIMARY KEY,","    user_id  INTEGER NOT NULL REFERENCES users(id),  -- FK (PRAGMA로 강제됨)","    status   TEXT NOT NULL CHECK (status IN ('PENDING','PAID','CANCELED')),","    total    REAL NOT NULL,","    created_at TEXT NOT NULL DEFAULT (datetime('now'))",");","","-- 자주 쓰는 쿼리: WHERE user_id=? AND status=?","-- 복합 인덱스 — 좌측 prefix 규칙 (user_id 단독도 커버)","CREATE INDEX idx_orders_user_status ON orders(user_id, status);","","-- 대시보드 쿼리: SELECT total ... WHERE user_id=? AND status=?","-- covering 인덱스 — total까지 담아 테이블 fetch 제거","CREATE INDEX idx_orders_covering ON orders(user_id, status, total);","","-- 전문 검색이 필요하면 LIKE 대신 FTS5 (IV장)","CREATE VIRTUAL TABLE docs_fts USING fts5(title, body);","-- SELECT * FROM docs_fts WHERE docs_fts MATCH 'sqlite';","","-- 함정: 낮은 카디널리티 컬럼엔 인덱스 만들지 마라","-- CREATE INDEX idx_gender ON users(gender);  -- M/F 2종 → SCAN이 빠름","","-- 설계 끝나면 통계를 채운다 → planner가 올바른 인덱스 선택","ANALYZE;","","-- 검증: 계획에 SEARCH ... USING INDEX / COVERING 이 보이는지","EXPLAIN QUERY PLAN","SELECT total FROM orders WHERE user_id = 42 AND status = 'PAID';","-- SEARCH orders USING COVERING INDEX idx_orders_covering (user_id=? AND status=?)"],
+    "bulk_write.py": ["\"\"\"쓰기 묶기 — 트랜잭션 하나가 처리량을 수백 배 바꾼다.\"\"\"","from db_connect import connect","","def insert_orders_batched(rows, batch_size: int = 5000) -> int:","    \"\"\"orders를 배치 트랜잭션으로 적재한다. 커밋된 건수를 반환한다.\"\"\"","    conn = connect(\"app.db\")","    inserted = 0","    try:","        for start in range(0, len(rows), batch_size):","            chunk = rows[start:start + batch_size]","            # 배치 하나 = 트랜잭션 하나 = COMMIT 한 번","            conn.execute(\"BEGIN\")","            conn.executemany(","                \"INSERT INTO orders(user_id, status, total) VALUES (?, ?, ?)\",","                chunk,","            )","            conn.commit()","            inserted += len(chunk)","    except Exception:","        conn.rollback()  # 반쯤 쓰인 데이터를 남기지 않는다","        raise","    finally:","        conn.close()","    return inserted","","# 안티패턴: 자동 커밋 — 건마다 트랜잭션을 열고 닫는다 (수십~수백 배 느림)","# for r in rows:","#     conn.execute(\"INSERT INTO orders(...) VALUES (?, ?, ?)\", r)","#     conn.commit()   # 1만 건 = 1만 번 COMMIT","","if __name__ == \"__main__\":","    data = [(1, \"PAID\", 10.0)] * 10000","    print(\"inserted:\", insert_orders_batched(data))","    # 이 PC(WAL·NORMAL): 자동 커밋 0.30s vs 배치 0.008s"],
+    "backup_monitor.py": ["\"\"\"백업·모니터링 — 살아있는 DB를 안전하게 뜨고 상태를 감시한다.\"\"\"","import sqlite3","from db_connect import connect","","def online_backup(src_path: str, dst_path: str) -> None:","    \"\"\"Online Backup API로 실행 중 DB를 일관되게 복제한다.\"\"\"","    src = connect(src_path)","    dst = sqlite3.connect(dst_path)","    with dst:","        src.backup(dst)          # 잠금·일관성 유지하며 페이지 복사","    dst.close()","    src.close()","","def vacuum_into(src_path: str, dst_path: str) -> None:","    \"\"\"VACUUM INTO — 복제하며 조각 모음까지. 결과 파일이 작아진다.\"\"\"","    conn = connect(src_path)","    conn.execute(\"VACUUM INTO ?\", (dst_path,))","    conn.close()","","def health_check(db_path: str) -> dict:","    \"\"\"무결성과 파일 크기를 점검해 딕셔너리로 반환한다.\"\"\"","    conn = connect(db_path)","    integrity = conn.execute(\"PRAGMA integrity_check\").fetchone()[0]","    page_count = conn.execute(\"PRAGMA page_count\").fetchone()[0]","    page_size = conn.execute(\"PRAGMA page_size\").fetchone()[0]","    conn.close()","    return {","        \"integrity\": integrity,            # \"ok\" 여야 정상","        \"size_mb\": page_count * page_size / 1_048_576,","    }","","if __name__ == \"__main__\":","    vacuum_into(\"app.db\", \"backup.db\")","    print(health_check(\"app.db\"))","    # 백업은 복원 테스트로 검증해야 진짜 백업이다"],
+    "production_checklist.py": ["\"\"\"프로덕션 SQLite 최종 체크리스트 — 배포 전 한 번에 점검한다.\"\"\"","from db_connect import connect","","CHECKLIST = [","    # (PRAGMA 키, 기대값) — IV장 WAL, I장 무결성","    (\"journal_mode\", \"wal\"),","    (\"foreign_keys\", 1),","    (\"synchronous\", 1),      # 1 == NORMAL","]","","def verify_production_ready(db_path: str) -> bool:","    \"\"\"PRAGMA 세팅과 무결성을 점검한다. 모두 통과하면 True.\"\"\"","    conn = connect(db_path)","    ok = True","    for key, expected in CHECKLIST:","        actual = conn.execute(f\"PRAGMA {key}\").fetchone()[0]","        passed = str(actual).lower() == str(expected).lower()","        print((\"PASS\" if passed else \"WARN\"), key, \"=\", actual)","        ok = ok and passed","","    integrity = conn.execute(\"PRAGMA integrity_check\").fetchone()[0]","    print((\"PASS\" if integrity == \"ok\" else \"WARN\"), \"integrity =\", integrity)","    conn.close()","    return ok and integrity == \"ok\"","","def should_use_server_db(concurrent_writers: int, write_qps: int) -> bool:","    \"\"\"동시 쓰기 경합이 크면 서버 DB로 이전할 신호를 준다.\"\"\"","    # 규모가 아니라 \"동시 쓰기 경합\"이 판단 기준","    return concurrent_writers > 1 and write_qps > 200","","if __name__ == \"__main__\":","    print(\"ready:\", verify_production_ready(\"app.db\"))","    print(\"go server DB?:\", should_use_server_db(4, 500))","    # SQLite 완주 — 본질·SQL·인덱스·WAL·실전을 하나로 꿰었다"],
+  };
+
+  // 세계 좌표의 주요 위치와 경로
+  const DBX = 300, EX = [[60, -150], [140, -175], [220, -200]]; // 나중에 늘어나는 쓰기 서버 3대
+  const R = {
+    main: [[30, 0], [DBX + 10, 0]],
+    back: [[DBX + 10, 0], [30, 0]],
+    backup: [[469, -110], [469, -194]],
+    mon: [[520, -60], [555, -60], [555, -160]],
+    ex: EX.map(([x, y]) => [[x + 50, y + 25], [280, y + 25], [280, -90], [DBX + 10, -90]]),
+  };
+
+  // 수치 묶음: prag·plan·t·w 는 계기판, 나머지는 장면 상태
+  const BASE = { prag: 0, plan: null, t: null, w: 1, idx: 0, cov: 0, bk: 0, rb: 0, ok: 0 };
+  const ALL = { ...BASE, prag: 6, idx: 1, cov: 1 };
+  const SCENE = ['app', 'gate', 'db', 'tables', 'links'];
+  const FULLS = [...SCENE, 'idx', 'fts'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'SQLite', topicId: 'sqlite', part: 'Part V 실전 활용', id: 'V-2-2', kick: 'Part V · 실전 활용 · 챕터 4 / 4',
+      title: '종합: 프로덕션 체크리스트', sub: '배포 전에 연결, 스키마, 쓰기, 백업을 한 번에 점검한다.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-2-2.html',
+    },
+    hud: [
+      { k: 'prag', label: '적용한 PRAGMA', fmt: (v) => Math.min(5, Math.round(v)) + '<small>/ 5</small>', tone: (v) => (v >= 4.5 ? 'good' : '') },
+      { k: 'plan', label: '쿼리 계획', fmt: (v) => String(v), tone: (v) => (/SCAN/.test(v) ? 'bad' : v ? 'good' : '') },
+      { k: 't', label: '1만 건 쓰기 (이 PC)', fmt: (v) => (v / 1000).toFixed(v >= 100 ? 2 : 3) + '<small>s</small>', tone: (v) => (v >= 100 ? 'bad' : 'good') },
+      { k: 'w', label: '동시 쓰기 주체', fmt: 'int', tone: (v) => (v > 1.5 ? 'bad' : '') },
+    ],
+    init: BASE,
+    viewBox: [-220, -150, 1000, 470],
+    boardPos: 'bl',
+    legend: [['#c2d5f7', '쿼리 · 쓰기'], ['#c5e9b7', '켜진 설정 · 인덱스 · 통과'], ['#fde0a8', 'covering 에 담은 total'], ['#d9ccf4', 'DB 페이지'], ['#f8bdbd', '롤백 · 경합']],
+    code: CODE,
+    learn: [['연결마다 거는 PRAGMA', 0], ['쿼리 패턴에서 거꾸로 짜는 인덱스', 4], ['배치 쓰기, 백업, 모니터링', 7], ['SQLite로 충분한지 가르는 기준', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // 연결선
+      const lk = node('links', el('g', {}, L.link));
+      link(lk, [[30, 0], [DBX, 0]]);
+      link(node('bkLink', el('g', {}, L.link)), R.backup, 'soft');
+      link(node('monLink', el('g', {}, L.link)), R.mon, 'soft');
+      const xl = node('exLinks', el('g', {}, L.link));
+      R.ex.forEach((p) => link(xl, p.slice(0, 3), 'soft'));
+      link(node('pgLink', el('g', { class: 'ghost' }, L.link)), [[360, -110], [360, -300]], 'dash');
+      [...L.link.children].forEach((g) => g.classList.add('n'));
+
+      // 바닥 강조 고리
+      spot('gate', [145, 0], 70); spot('tables', [410, -72], 110); spot('idx', [372, 24], 66); spot('fts', [465, 16], 46);
+      spot('bk', [469, -216], 50); spot('mon', [555, -180], 46); spot('ex', [160, -150], 130); spot('db', [410, -20], 140);
+
+      // 늘어나는 쓰기 서버 3대 (마지막 단계)
+      const exG = node('ex', el('g', { class: 'n' }, L.node));
+      EX.forEach(([x, y]) => server(exG, { x, y, w: 50, d: 50, h: 60, tone: 'app' }));
+      // 서버 DB (옮겨 갈 곳, 점선)
+      node('pg', cyl(L.node, { x: 330, y: -330, r: 32, h: 64, dash: true, cls: 'ghost' }));
+
+      // 앱과 connect() 관문, 관문 위 PRAGMA 램프 6개
+      node('app', server(L.node, { x: -40, y: -35, w: 70, d: 70, h: 80, tone: 'app' }));
+      const gate = node('gate', box(L.node, { x: 100, y: -24, w: 90, d: 48, h: 28, tone: 'mute' }));
+      faceText(gate, { at: [108, 24, 9], face: 'left', text: 'connect()', size: 11 });
+      const lamps = [];
+      for (let k = 0; k < 6; k++) lamps.push(box(gate, { x: 108 + (k % 3) * 26, y: -18 + Math.floor(k / 3) * 20, w: 20, d: 14, h: 6, z: 28, tone: 'mute', noShadow: true }));
+
+      // DB 파일과 테이블
+      node('db', box(L.node, { x: DBX, y: -110, w: 220, d: 180, h: 8, tone: 'db' }));
+      const tG = node('tables', el('g', { class: 'n' }, L.node));
+      for (let k = 0; k < 4; k++) box(tG, { x: 314, y: -100 + k * 14, w: 80, d: 10, h: 8, z: 8, tone: 'mute', noShadow: true });
+      const orders = [];
+      for (let k = 0; k < 6; k++) orders.push(box(tG, { x: 410, y: -100 + k * 14, w: 96, d: 10, h: 8, z: 8, tone: 'mute', noShadow: true }));
+
+      // 인덱스 기둥: 복합 (user_id, status) 와 covering (+ total 덮개)
+      const iG = node('idx', el('g', { class: 'n' }, L.node));
+      const comp = [], cov = [];
+      for (let k = 0; k < 5; k++) comp.push(box(iG, { x: 330 + k * 18, y: 4, w: 14, d: 14, h: 8 + k * 4, z: 8, tone: 'ok', noShadow: true }));
+      for (let k = 0; k < 5; k++) {
+        box(iG, { x: 330 + k * 18, y: 26, w: 14, d: 14, h: 8 + k * 4, z: 8, tone: 'ok', noShadow: true });
+        cov.push(box(iG, { x: 330 + k * 18, y: 26, w: 14, d: 14, h: 6, z: 16 + k * 4, tone: 'user', noShadow: true }));
+      }
+      // FTS5 가상 테이블 (점선)
+      node('fts', box(L.node, { x: 436, y: -2, w: 60, d: 36, h: 20, z: 8, dash: true, cls: 'ghost' }));
+      // 쓰기 잠금 (단일 writer)
+      const lock = node('lock', box(L.node, { x: 446, y: 44, w: 30, d: 20, h: 14, z: 8, tone: 'user' }));
+      faceText(lock, { at: [450, 64, 4], face: 'left', text: 'lock', size: 9 });
+
+      // 백업 선반과 상태 점검함
+      const bG = node('bk', el('g', { class: 'n' }, L.node));
+      box(bG, { x: 430, y: -250, w: 80, d: 68, h: 4, tone: 'mute', noShadow: true });
+      const bkP = [];
+      for (let k = 0; k < 6; k++) bkP.push(box(bG, { x: 444, y: -238, w: 50, d: 44, h: 5, z: 4 + k * 7, tone: 'db', noShadow: k > 0 }));
+      const mon = node('mon', box(L.node, { x: 530, y: -200, w: 50, d: 40, h: 26, tone: 'mute' }));
+      faceText(mon, { at: [535, -160, 9], face: 'left', text: 'health', size: 10 });
+
+      // 꼬리표
+      tag('app', { at: [-5, 35, 80], text: '앱 프로세스', dx: -50, dy: -36 });
+      tag('gate', { at: [145, -24, 34], text: 'connect(timeout=5.0)', dx: 10, dy: -60, tone: 'mono' });
+      tag('wal', { at: [121, -11, 34], text: 'journal_mode = WAL\nsynchronous = NORMAL', dx: 150, dy: -150, tone: 'mono' });
+      tag('fk', { at: [173, -11, 34], text: 'foreign_keys = ON\nbusy_timeout = 5000', dx: 100, dy: -95, tone: 'mono' });
+      tag('cache', { at: [173, 9, 34], text: 'cache_size = -20000  (≈20MB)\nmmap_size = 128MB', dx: 120, dy: -50, tone: 'mono' });
+      tag('fkoff', { at: [173, -11, 34], text: '연결마다 OFF가 기본', dx: 70, dy: 40, hand: true, tone: 'bad' });
+      tag('users', { at: [394, -100, 16], text: 'users', dx: 0, dy: -40, tone: 'mono' });
+      tag('orders', { at: [506, -100, 16], text: 'orders · FK · CHECK', dx: 50, dy: -30, tone: 'mono' });
+      tag('comp', { at: [402, 11, 24], text: '(user_id, status)', dx: 130, dy: 26, tone: 'brand mono' });
+      tag('cov', { at: [402, 33, 30], text: '+ total = covering', dx: 130, dy: 76, tone: 'mono' });
+      tag('fts', { at: [496, 16, 28], text: 'docs_fts · FTS5', dx: 80, dy: -20, tone: 'mono' });
+      tag('batch', { at: [DBX + 10, 0, 0], text: '5,000건 = COMMIT 1번', dx: 0, dy: 60, tone: 'brand mono' });
+      tag('rb', { at: [458, -65, 16], text: '예외 → rollback', dx: 60, dy: -60, hand: true, tone: 'bad' });
+      tag('auto', { at: [DBX + 10, 0, 0], text: '자동 커밋 = 건마다 COMMIT', dx: 0, dy: 60, tone: 'bad mono' });
+      tag('bk', { at: [469, -216, 46], text: 'backup.db', dx: 60, dy: -40, tone: 'mono' });
+      tag('integ', { at: [580, -180, 26], text: 'integrity = ok\nsize_mb = 크기 추세', dx: 0, dy: 64, tone: 'brand mono' });
+      tag('pass', { at: [145, -24, 34], text: 'PASS journal_mode = wal\nPASS foreign_keys = 1\nPASS synchronous = 1\nPASS integrity = ok', dx: 80, dy: -80, tone: 'brand mono' });
+      tag('busy', { at: [476, 54, 22], text: '쓰기는 한 번에 한 연결', dx: 140, dy: 40, hand: true, tone: 'bad' });
+      tag('pg', { at: [362, -330, 64], text: '서버 DB (예: Postgres)', dx: 70, dy: -30, tone: 'mute' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        main: { path: R.main, rate: 1.2, speed: 230, tone: 'app', back: true, backTone: 'ok' },
+        drip: { path: R.main, rate: 7, speed: 300, tone: 'app', size: 6 },
+      });
+      R.ex.forEach((p, i) => (FLOW['ex' + i] = { path: p, rate: 1.4, speed: 230, tone: 'app' }));
+
+      // 매 프레임: 수치 → 장면
+      const last = {};
+      const changed = (k, val) => (last[k] === val ? false : ((last[k] = val), true));
+      return {
+        draw(v) {
+          const p = Math.round(v.prag);
+          if (changed('prag', p)) lamps.forEach((l, k) => paint(l, k < p ? 'ok' : 'mute'));
+          const c = v.cov > 0.5;
+          if (changed('cov', c)) cov.forEach((b) => b.classList.toggle('off', !c));
+          const b = Math.round(v.bk);
+          if (changed('bk', b)) bkP.forEach((s, k) => s.classList.toggle('off', k >= b));
+          const r = v.rb > 0.5;
+          if (changed('rb', r)) orders.forEach((o, k) => paint(o, r && k >= 3 ? 'bad' : 'mute'));
+          const ok = v.ok > 0.5;
+          if (changed('ok', ok)) paint(mon, ok ? 'ok' : 'mute');
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '연결부터', title: 'PRAGMA는 연결을 여는 곳에서 건다',
+        body: ['프로덕션 SQLite는 연결을 열자마자 PRAGMA로 성격을 정합니다. 대부분의 PRAGMA는 파일이 아니라 <b>연결</b>의 설정이라, 새 연결마다 다시 걸어야 합니다.', '그래서 connect() 함수 하나를 만들고 모든 코드가 이 함수로만 연결을 엽니다. timeout=5.0도 여기서 줍니다. 아직 PRAGMA는 하나도 걸리지 않았습니다.'],
+        code: ['db_connect.py', 4, 6, [4, 5, 6]],
+        v: BASE, show: SCENE, tags: ['app', 'gate'], spot: 'gate', flows: ['main'], hudOff: ['plan', 't', 'w'],
+        board: { h: 'connect(db_path)', l: 'sqlite3.connect(db_path, timeout=5.0)\nPRAGMA  <span class="bad">0개</span>' } },
+      { g: '해법', nm: 'WAL · NORMAL', title: 'WAL과 synchronous=NORMAL은 한 쌍',
+        body: ['<b>journal_mode=WAL</b>이면 읽기와 쓰기가 서로를 막지 않습니다. WAL과 짝을 이루는 synchronous=NORMAL은 FULL보다 빠르고, 파일이 깨지지 않습니다.', 'NORMAL에서는 커밋마다 디스크 동기화를 하지 않고 체크포인트 때 몰아서 합니다. 그래서 전원이 나가면 마지막 몇 개의 커밋은 되돌려질 수 있습니다.'],
+        code: ['db_connect.py', 8, 12, [9, 12]],
+        v: { ...BASE, prag: 2 }, show: SCENE, tags: ['gate', 'wal'], spot: 'gate', flows: ['main'], hudOff: ['plan', 't', 'w'],
+        board: { h: 'WAL · NORMAL', l: '읽기 ↔ 쓰기  서로 안 막음\n커밋마다 fsync  <span class="ok">안 함</span>\n파일 손상      <span class="ok">없음</span>\n정전 시 마지막 커밋은 잃을 수 있음' } },
+      { g: '해법', nm: 'FK · busy', title: 'foreign_keys는 연결마다 꺼져 있다',
+        body: ['foreign_keys는 <b>연결마다 OFF</b>가 기본입니다. 켜지 않으면 REFERENCES를 적어 둬도 검사하지 않습니다.', 'busy_timeout=5000은 잠금이 걸려 있을 때 곧바로 SQLITE_BUSY로 실패하지 않고 5초까지 기다리며 다시 시도하게 합니다.'],
+        code: ['db_connect.py', 14, 18, [15, 18]],
+        v: { ...BASE, prag: 4 }, show: SCENE, tags: ['wal', 'fk', 'fkoff'], spot: 'gate', flows: ['main'], hudOff: ['plan', 't', 'w'],
+        board: { h: 'PRAGMA foreign_keys', l: '새 연결     → <span class="bad">0</span>  (OFF)\nON 을 건 뒤 → <span class="ok">1</span>' } },
+      { g: '해법', nm: '캐시 · 확인', title: '캐시를 넉넉히 주고, 먹었는지 찍어 본다',
+        body: ['cache_size=-20000은 음수라 KiB 단위로 약 20MB 페이지 캐시입니다. 읽기가 많으면 mmap_size로 128MB를 메모리 매핑합니다. 마지막에 row_factory로 Row를 붙입니다.', 'PRAGMA를 값 없이 부르면 지금 값이 나옵니다. <b>journal_mode는 wal, foreign_keys는 1</b>이 나와야 통과입니다.'],
+        code: ['db_connect.py', 20, 36, [21, 24, 26, 34, 35, 36]],
+        v: { ...BASE, prag: 6 }, show: SCENE, tags: ['wal', 'fk', 'cache'], spot: 'gate', flows: ['main'], hudOff: ['plan', 't', 'w'],
+        board: { h: '자가 점검 출력 (이 PC)', l: 'journal_mode = <span class="ok">wal</span>\nsynchronous = 1\nforeign_keys = <span class="ok">1</span>\nbusy_timeout = 5000\ncache_size = -20000' } },
+      { g: '원리', nm: '스키마', title: '제약은 스키마에서 막는다',
+        body: ['INTEGER PRIMARY KEY는 rowid의 별칭이고, UNIQUE는 인덱스를 저절로 만듭니다. 같은 컬럼에 인덱스를 또 만들 필요가 없습니다.', 'orders.user_id에는 <b>REFERENCES users(id)</b>를, status에는 CHECK를 겁니다. FK는 foreign_keys=ON인 연결에서만 강제됩니다. 날짜 기본값처럼 SQL 문자열은 작은따옴표로 씁니다.'],
+        code: ['schema.sql', 3, 15, [4, 5, 6, 11, 12]],
+        v: { ...BASE, prag: 6 }, show: SCENE, tags: ['users', 'orders'], spot: 'tables', flows: ['main'], hudOff: ['plan', 't', 'w'],
+        board: { h: '자동으로 생기는 것', l: 'users.id      → rowid 별칭\nemail UNIQUE  → 자동 인덱스\n  (sqlite_autoindex_users_1)\nCHECK status IN (\'PENDING\', …)' } },
+      { g: '해법', nm: '복합 · covering', title: '쿼리 패턴에서 거꾸로 인덱스를 짠다',
+        body: ['자주 쓰는 쿼리가 WHERE user_id=? AND status=?라면 <b>(user_id, status)</b> 순서로 복합 인덱스를 만듭니다. 왼쪽부터 이어 쓰는 규칙이라 user_id 하나만 걸어도 탑니다.', 'SELECT하는 total까지 넣은 (user_id, status, total)은 covering 인덱스입니다. 인덱스만 읽고 끝나 테이블을 찾아가지 않습니다. 대신 인덱스가 커집니다.'],
+        code: ['schema.sql', 17, 23, [19, 23]],
+        v: { ...BASE, prag: 6, idx: 1, cov: 1, plan: 'SEARCH' }, show: [...SCENE, 'idx'], tags: ['comp', 'cov'], spot: 'idx', flows: ['main'], hudOff: ['t', 'w'],
+        board: { h: '좌측 prefix', l: 'user_id · status  → <span class="ok">탄다</span>\nuser_id 만        → <span class="ok">탄다</span>\nstatus 만         → <span class="bad">SEARCH 못 함</span>' } },
+      { g: '결과', nm: 'FTS5 · 계획', title: '검색은 FTS5로, 마지막은 계획으로 확인',
+        body: ["LIKE '%x%'처럼 앞이 열린 검색은 인덱스를 못 탑니다. 전문 검색은 <b>FTS5</b> 가상 테이블로 뺍니다. 값이 두 종류뿐인 컬럼에는 인덱스를 만들지 않습니다.", 'ANALYZE로 통계를 채우고 EXPLAIN QUERY PLAN을 봅니다. 이 PC에서는 SEARCH orders USING COVERING INDEX idx_orders_covering이 나왔습니다.'],
+        code: ['schema.sql', 25, 38, [26, 30, 33, 36, 37, 38]],
+        v: { ...BASE, prag: 6, idx: 1, cov: 1, plan: 'COVERING' }, show: FULLS, tags: ['fts', 'cov'], spot: 'fts', flows: ['main'], hudOff: ['t', 'w'],
+        board: { h: 'EXPLAIN QUERY PLAN (이 PC)', l: '<span class="ok">SEARCH orders USING\n COVERING INDEX idx_orders_covering\n (user_id=? AND status=?)</span>' } },
+      { g: '해법', nm: '배치 쓰기', title: '쓰기는 5,000건씩 묶고, 실패하면 되돌린다',
+        body: ['rows를 5,000건씩 잘라 BEGIN으로 열고 executemany로 넣은 뒤 <b>한 번만 커밋</b>합니다. 1만 건이면 커밋 두 번입니다. 너무 크게 묶으면 잠금을 오래 쥐고, 너무 작으면 커밋이 늘어납니다.', '예외가 나면 rollback으로 그 배치를 통째로 지우고, finally에서 연결을 닫습니다. 배치 단위가 곧 복구 단위입니다.'],
+        code: ['bulk_write.py', 4, 24, [4, 9, 10, 12, 13, 17, 20]],
+        v: { ...ALL }, show: FULLS, tags: ['batch'], spot: 'tables', flows: [], hudOff: ['plan', 't', 'w'],
+        board: { h: 'insert_orders_batched', l: 'BEGIN\n  executemany(5,000건)\nCOMMIT          ← 배치마다 한 번\n예외 → <span class="bad">rollback</span>' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let k = 0; k < 2; k++) {
+            await api.shoot({ path: R.main, tone: 'app', speed: 300, size: 15 }); if (!api.alive()) return;
+            api.burst([410, -60, 16], 'ok');
+            await api.wait(500); if (!api.alive()) return;
+          }
+          await api.shoot({ path: R.main, tone: 'bad', speed: 300, size: 15 }); if (!api.alive()) return;
+          api.set({ rb: 1 }, 100); api.burst([458, -65, 16]); api.show('rb');
+          await api.wait(1200); if (!api.alive()) return;
+          api.set({ rb: 0 }, 100);
+        } },
+      { g: '주의', nm: '자동 커밋', title: '자동 커밋은 건마다 트랜잭션을 연다',
+        body: ['반복문 안에서 commit()을 부르면 1만 건에 커밋이 1만 번입니다. 느린 원인이 SQLite가 아니라 커밋 위치인 경우가 대부분입니다.', '이 PC에서 같은 connect()로 1만 건을 재 보니 자동 커밋 <b>0.30초</b>, 배치 0.008초였습니다. synchronous=FULL로 바꾸면 커밋마다 fsync를 해서 8.05초와 0.017초로 차이가 더 벌어집니다.'],
+        code: ['bulk_write.py', 26, 34, [26, 29, 34]],
+        v: { ...ALL, t: 300 }, show: FULLS, tags: ['auto'], spot: 'tables', flows: ['drip'], hudOff: ['plan', 'w'],
+        board: { h: '1만 건 · 이 PC (초)', cmp: [['WAL·NORMAL', 0.30, 0.008, 's'], ['WAL·FULL', 8.05, 0.017, 's']] } },
+      { g: '해법', nm: '백업 · 감시', title: '살아 있는 DB를 뜨고, 상태를 숫자로 본다',
+        body: ['실행 중 cp는 WAL과 어긋난 사본을 만듭니다. <b>src.backup(dst)</b>나 VACUUM INTO가 잠금과 일관성을 지키며 복제합니다. VACUUM INTO는 빈 페이지를 정리하니 사본이 더 작을 수 있습니다.', 'health_check는 integrity_check가 ok인지 보고, page_count × page_size로 파일 크기를 MB로 냅니다. 크기는 추세로 봅니다. 백업은 복원해 봐야 진짜입니다.'],
+        code: ['backup_monitor.py', 5, 30, [10, 17, 23, 24, 25, 29]],
+        v: { ...ALL, bk: 0 }, show: [...FULLS, 'bk', 'mon', 'bkLink', 'monLink'], tags: ['bk', 'integ'], spot: 'bk', flows: ['main'], hudOff: ['plan', 't', 'w'],
+        board: { h: 'health_check(app.db)', l: '{"integrity": "ok",\n "size_mb": page_count × page_size\n             / 1_048_576}' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let k = 1; k <= 6; k++) {
+            await api.shoot({ path: R.backup, tone: 'db', speed: 260 }); if (!api.alive()) return;
+            api.set({ bk: k }, 80);
+          }
+          await api.shoot({ path: R.mon, tone: 'app', speed: 260 }); if (!api.alive()) return;
+          api.set({ ok: 1 }, 100); api.burst([555, -180, 26], 'ok');
+        } },
+      { g: '결과', nm: '체크리스트', title: '배포 전 점검은 코드로 둔다',
+        body: ['CHECKLIST에 PRAGMA 키와 기대값을 모아 두고, 같은 connect()로 열어 실제 값과 하나씩 대조합니다. 하나라도 WARN이면 배포를 멈춥니다.', '설정이 맞아도 파일이 성하지 않으면 소용없으니 integrity_check가 ok인지까지 봅니다. 둘 다 통과해야 <b>True</b>를 돌려줍니다.'],
+        code: ['production_checklist.py', 4, 24, [6, 7, 8, 16, 17, 19, 21, 24]],
+        v: { ...ALL, bk: 6, ok: 1, w: 1 }, show: [...FULLS, 'bk', 'mon', 'bkLink', 'monLink'], tags: ['pass'], spot: 'gate', flows: ['main'], hudOff: ['plan', 't'],
+        board: { h: 'verify_production_ready', l: 'PRAGMA 전부 PASS\nintegrity_check = ok\n→ <span class="ok">ready: True</span>' } },
+      { g: '정리', nm: '서버 DB로?', title: '기준은 데이터 크기가 아니라 동시 쓰기 경합',
+        body: ['SQLite의 쓰기는 DB 전체를 한 번에 한 연결만 잠급니다. 읽기 위주에 쓰기가 순간 하나인 단일 서버, 엣지, 데스크톱, 모바일이라면 SQLite가 최고의 선택입니다.', '여러 서버가 동시에 자주 쓰면 줄이 길어지고 busy_timeout을 넘깁니다. 예제의 should_use_server_db(4, 500)은 쓰기 주체 4개, 초당 500건이라 <b>True</b>입니다. 이때 Postgres 같은 서버 DB로 갑니다.'],
+        call: ['정리', '본질, SQL, 인덱스, WAL, 실전을 하나로 꿰었습니다. SQLite 완주입니다.'],
+        code: ['production_checklist.py', 26, 34, [27, 28, 29, 33]],
+        v: { ...ALL, bk: 6, ok: 1, w: 4 }, show: [...FULLS, 'bk', 'mon', 'bkLink', 'monLink', 'ex', 'exLinks', 'lock', 'pg', 'pgLink'], tags: ['busy', 'pg'], spot: 'ex', flows: ['main', 'ex0', 'ex1', 'ex2'], hudOff: ['plan', 't'],
+        board: { h: '고르는 기준', l: 'SQLite   읽기 위주 · 쓰기 순간 1명\n         단일 서버 · 엣지 · 모바일\n서버 DB  여러 서버의 고빈도 쓰기\n         수평 확장 · 복제 필요' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

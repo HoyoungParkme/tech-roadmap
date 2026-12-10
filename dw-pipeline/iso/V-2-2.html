@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>종합 — 주문 데이터 원천→DM 파이프라인 · DW Pipeline</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* DW Pipeline V-2-2. 종합 — 운영 DB → CDC 로그 → 스테이징 → ODS → 스타 스키마 → 품질 게이트 → 매출 마트 → 대시보드, 위에는 Airflow DAG 네 칸 */
+(() => {
+  const { el, box, cyl, link, faceText, paint, reshape, TONES } = ISO;
+
+  // 기존 챕터의 코드 (dw-pipeline/part5/V-2-2.html). ① 19·20·22줄, ② 34–39줄, ③ 13줄, ④ 1·11줄, ⑤ 12줄은 고쳤다 (보고 참고)
+  const CODE = {
+    "① schema.sql": ["-- warehouse/schema.sql","-- 요구사항: \"일별 · 카테고리별 매출 대시보드\"","--   지표(매출)  → 팩트(fct_order_items)","--   축(날짜·카테고리·고객) → 디멘전(dim_date/product/customer)","","-- 팩트: 그레인 = \"주문 항목 1건\" (가장 잘게 — II-2-2)","CREATE TABLE dw.fct_order_items (","    order_item_id   BIGINT PRIMARY KEY,   -- 그레인 키","    order_id        BIGINT NOT NULL,","    date_key        INT    NOT NULL,       -- → dim_date","    product_key     BIGINT NOT NULL,       -- → dim_product","    customer_key    BIGINT NOT NULL,       -- → dim_customer(SCD2)","    qty             INT    NOT NULL,","    unit_price      NUMERIC(12,2) NOT NULL,","    amount          NUMERIC(14,2) NOT NULL  -- qty * unit_price",");","","-- 디멘전: 대시보드가 \"쪼개 보는 축\" 이 그대로 테이블이 된다","CREATE TABLE dw.dim_date     (date_key INT PRIMARY KEY, d DATE, ym CHAR(7));","CREATE TABLE dw.dim_product  (product_key BIGINT PRIMARY KEY, product_id BIGINT, name TEXT, category TEXT);","CREATE TABLE dw.dim_customer (             -- SCD Type 2 (II-2-1)","    customer_key BIGINT PRIMARY KEY, customer_id BIGINT, grade TEXT,","    valid_from DATE, valid_to DATE, is_current BOOL);","","-- ✅ 그레인이 order_item 이므로:","--    일별 매출  = SUM(amount) GROUP BY date_key","--    카테고리별 = JOIN dim_product GROUP BY category","--    둘 다, 그리고 그 조합까지 \"나중에\" 자유롭게 파생된다."],
+    "② cdc_ingest.py": ["\"\"\"","ingest/cdc_ingest.py — 주문 변경을 CDC 로 포착해 멱등 적재한다.","  1) 워터마크 이후 변경분만 읽고 (증분 · III-1-2)","  2) 스테이징에 원본 착지 후 (I-1-2)","  3) ODS 로 비즈니스 키 MERGE (멱등 · III-2-2)","\"\"\"","from datetime import datetime","import sqlalchemy as sa","","engine = sa.create_engine(\"postgresql://etl@dw/warehouse\")","","","def read_watermark(conn) -> datetime:","    \"\"\"마지막으로 처리한 변경 시각 — 여기부터 이어서 읽는다.\"\"\"","    row = conn.execute(sa.text(","        \"SELECT last_ts FROM etl.watermark WHERE tbl = 'orders'\"","    )).first()","    return row.last_ts if row else datetime(2000, 1, 1)","","","def ingest_orders() -> None:","    with engine.begin() as conn:","        since = read_watermark(conn)","        # 1) CDC: 워터마크 이후 바뀐 주문만 (풀스캔 금지)","        conn.execute(sa.text(\"\"\"","            INSERT INTO stg.orders","            SELECT *, now() AS load_ts","            FROM   src_shop.orders_changelog","            WHERE  changed_at > :since","        \"\"\"), {\"since\": since})","","        # 2) 멱등 적재: 같은 order_id 는 덮어쓴다 (재시도 안전)","        conn.execute(sa.text(\"\"\"","            MERGE INTO ods.orders AS t USING (   -- 이번 배치 · 주문당 최신 1건만","              SELECT DISTINCT ON (order_id) * FROM stg.orders WHERE changed_at > :since","              ORDER BY order_id, changed_at DESC) AS s ON t.order_id = s.order_id","            WHEN MATCHED THEN UPDATE SET status = s.status, amount = s.amount","            WHEN NOT MATCHED THEN INSERT VALUES (s.*)","        \"\"\"), {\"since\": since})","","        # 3) 워터마크 전진 — 다음 실행은 여기서 이어진다","        conn.execute(sa.text(","            \"UPDATE etl.watermark SET last_ts = now() WHERE tbl='orders'\"","        ))"],
+    "③ fct_order_items.sql": ["-- models/marts/fct_order_items.sql  (dbt · III-2-1)","{{ config(materialized=\"incremental\", unique_key=\"order_item_id\") }}","","-- 그레인 유지: 주문 항목 1건 = 1행 (집계하지 않는다)","WITH items AS (","    SELECT oi.order_item_id, oi.order_id, oi.product_id,","           oi.qty, oi.unit_price,","           oi.qty * oi.unit_price AS amount,","           o.customer_id, o.ordered_at","    FROM   {{ ref(\"stg_order_items\") }} oi","    JOIN   {{ ref(\"stg_orders\") }}      o USING (order_id)","    {% if is_incremental() %}","      WHERE to_char(o.ordered_at, 'YYYYMMDD')::int >= (SELECT MAX(date_key) FROM {{ this }})","    {% endif %}",")","SELECT i.order_item_id, i.order_id,","       to_char(i.ordered_at, 'YYYYMMDD')::int AS date_key,","       p.product_key,","       -- SCD2: 주문 시점에 유효했던 고객 행에 조인 (II-2-1)","       c.customer_key,","       i.qty, i.unit_price, i.amount","FROM   items i","JOIN   {{ ref(\"dim_product\") }}  p ON p.product_id = i.product_id","JOIN   {{ ref(\"dim_customer\") }} c","       ON c.customer_id = i.customer_id","      AND i.ordered_at >= c.valid_from   -- 그 시점의 등급","      AND i.ordered_at <  c.valid_to;"],
+    "④ order_pipeline_dag.py": ["\"\"\"dags/order_pipeline_dag.py — 전체 파이프라인 스케줄 (IV-1-1 · Airflow 2.x)\"\"\"","from datetime import datetime, timedelta","from airflow import DAG","from airflow.operators.python import PythonOperator","from airflow.operators.bash import BashOperator","from ingest.cdc_ingest import ingest_orders","","default_args = {","    \"retries\": 3,                       # 실패 시 재시도 (IV-1-2)","    \"retry_delay\": timedelta(minutes=5),","    \"sla\": timedelta(hours=3),          # 02시 시작 + 3h = 05시까지 미완이면 알림","}","","with DAG(\"order_pipeline\", schedule=\"0 2 * * *\",","         start_date=datetime(2024, 1, 1),","         default_args=default_args, catchup=False) as dag:","","    ingest = PythonOperator(task_id=\"cdc_ingest\",","                            python_callable=ingest_orders)","","    # dbt 변환: staging → fct/dim (III-2-1)","    transform = BashOperator(task_id=\"dbt_run\",","        bash_command=\"dbt run --select marts\")","","    # 품질 게이트: 깨지면 다운스트림 정지 (V-1-1)","    quality = BashOperator(task_id=\"dbt_test\",","        bash_command=\"dbt test --select marts\")","","    # 대시보드 집계 마트 + 날짜 파티션 (V-2-1)","    mart = BashOperator(task_id=\"build_sales_mart\",","        bash_command=\"dbt run --select dm_sales_daily\")","","    # 의존성 = 실행 순서. 품질 통과해야 마트로 넘어간다.","    ingest >> transform >> quality >> mart"],
+    "⑤ sales_dashboard.sql": ["-- marts/sales_dashboard.sql","-- 졸업 쿼리: 요구했던 \"일별 · 카테고리별 매출\" 이 몇 줄로 답한다.","-- 앞의 모든 층(계층·모델링·ETL·오케스트레이션·운영)이 있었기에 가능하다.","","SELECT d.d                       AS sales_date,   -- dim_date","       p.category               AS category,     -- dim_product","       SUM(f.amount)            AS revenue,       -- 팩트 집계","       COUNT(DISTINCT f.order_id) AS orders","FROM   dw.fct_order_items f          -- 상세 그레인 (Step1·3)","JOIN   dw.dim_date     d ON d.date_key    = f.date_key","JOIN   dw.dim_product  p ON p.product_key = f.product_key","WHERE  f.date_key >= to_char(CURRENT_DATE - 30, 'YYYYMMDD')::int  -- 팩트 날짜 키로 → 프루닝 (V-2-1)","GROUP  BY d.d, p.category","ORDER  BY d.d, revenue DESC;","","-- ── 이 한 쿼리가 답할 수 있는 이유 ──────────────────","--   그레인이 상세(order_item)라 어떤 축으로도 집계된다 (II-2-2)","--   SCD2 로 그 시점 진실이 보존돼 과거도 정확하다   (II-2-1)","--   멱등 적재라 매일 돌려도 숫자가 튀지 않는다        (III-2-2)","--   품질 게이트가 나쁜 데이터를 막아 믿을 수 있다     (V-1-1)","--","-- 🎓 데이터 엔지니어링 = \"신뢰할 수 있는 데이터\" 를 만드는 일.","-- 다음 길: data-engineering · kafka · airflow 실무 · observability"],
+  };
+
+  // 세계 좌표: 파이프는 y=0 을 따라 흐른다
+  const TAPE = { x: 40, n: 10, cw: 7 };                 // CDC 변경 로그 테이프
+  const GX = 362;                                       // 품질 게이트
+  const P = {
+    cdc: [[40, 0], [150, 0]],
+    merge: [[200, 0], [225, 0]],
+    model: [[240, 0], [270, 0]],
+    mart: [[330, 0], [410, 0]],
+    dash: [[410, 0], [495, 0], [495, -26]],
+    stop: [[330, 0], [GX - 6, 0]],
+  };
+  const TASKS = ['cdc_ingest', 'dbt_run', 'dbt_test', 'build_sales_mart'];
+  const TY = -262, TX = (k) => 40 + k * 100, TWD = 80;
+  const V0 = { grain: null, load: null, sched: null, gate: null, wm: 3, odsN: 0.5, t: 0, fail: 0 };
+  const DIMS = ['dimD', 'dimP', 'dimC', 'starLink'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'DW Pipeline', topicId: 'dw-pipeline', part: 'Part V 품질과 운영', id: 'V-2-2', kick: 'Part V · 품질과 운영 · 챕터 4 / 4',
+      title: '종합 — 주문 데이터 원천→DM 파이프라인', sub: '요구 한 줄에서 시작해 원천부터 매출 대시보드까지 한 줄로 조립한다.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-2-2.html',
+    },
+    hud: [
+      { k: 'grain', label: '그레인', fmt: (v) => v, tone: () => 'good' },
+      { k: 'load', label: '적재', fmt: (v) => v, tone: () => 'good' },
+      { k: 'sched', label: '실행', fmt: (v) => v, tone: () => 'good' },
+      { k: 'gate', label: '품질 게이트', fmt: (v) => v, tone: (v) => (v === '실패 → 정지' ? 'bad' : 'good') },
+    ],
+    init: V0,
+    viewBox: [-130, -135, 740, 395],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '주문 변경'], ['#d9ccf4', '운영 DB · ODS · 마트'], ['#c2d5f7', 'DW 팩트·디멘전'], ['#c5e9b7', '성공한 태스크'], ['#f8bdbd', '실패']],
+    code: CODE,
+    learn: [['요구에서 그레인·스키마를 역산하기', 0], ['CDC 증분 수집과 멱등 적재', 3], ['dbt 증분 모델과 SCD2 시점 조인', 5], ['DAG·품질 게이트로 매일 안전하게', 7]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 파이프 선
+      const pipe = node('pipe', el('g', { class: 'n' }, L.link));
+      link(pipe, [[0, 0], [270, 0]]);
+      const pipe2 = node('pipe2', el('g', { class: 'n' }, L.link));
+      link(pipe2, [[330, 0], [495, 0], [495, -26]]);
+      const starLink = node('starLink', el('g', { class: 'n' }, L.link));
+      link(starLink, [[300, -30], [300, -60]]); link(starLink, [[330, -10], [355, -10], [355, -60]]); link(starLink, [[330, 20], [350, 20], [350, 44]]);
+      const dagLink = node('dagLink', el('g', { class: 'n' }, L.link));
+      [0, 1, 2].forEach((k) => link(dagLink, [[TX(k) + TWD, TY + 15], [TX(k + 1), TY + 15]]));
+
+      spot('dash', [495, -40], 64); spot('fct', [300, 0], 52); spot('dims', [320, 0], 110); spot('cdc', [75, 0], 54);
+      spot('ods', [225, 0], 46); spot('dimC', [366, 62], 46); spot('dag', [200, TY + 15], 180); spot('gate', [GX + 4, 0], 46);
+
+      // 운영 DB, CDC 테이프 + 워터마크 깃발, 스테이징, ODS
+      node('src', cyl(L.node, { x: -10, y: 0, r: 26, h: 48, tone: 'db', bands: [0.5] }));
+      const tape = node('tape', el('g', { class: 'n' }, L.node));
+      const cells = [];
+      for (let k = 0; k < TAPE.n; k++) cells.push(box(tape, { x: TAPE.x + k * TAPE.cw, y: -9, w: TAPE.cw - 1, d: 18, h: 4, tone: 'mute' }));
+      const pole = box(tape, { x: TAPE.x, y: -14, w: 2, d: 2, h: 30, tone: 'bad', noShadow: true });
+      const flag = box(tape, { x: TAPE.x + 2, y: -14, w: 10, d: 2, h: 8, z: 22, tone: 'bad', noShadow: true });
+      node('stg', box(L.node, { x: 140, y: -26, w: 50, d: 52, h: 20, tone: 'mute' }));
+      node('ods', cyl(L.node, { x: 225, y: 0, r: 22, h: 40, tone: 'db' }));
+      const odsBarG = node('odsBar', el('g', { class: 'n' }, L.node));
+      const odsBar = box(odsBarG, { x: 210, y: -42, w: 10, d: 10, h: 10, tone: 'user' });
+
+      // 스타 스키마: 팩트 + 디멘전 셋 (고객은 SCD2 두 버전)
+      const fct = node('fct', el('g', { class: 'n' }, L.node));
+      box(fct, { x: 270, y: -30, w: 60, d: 60, h: 14, tone: 'app' });
+      for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) box(fct, { x: 276 + i * 18, y: -24 + j * 18, w: 12, d: 12, h: 8, z: 14, tone: 'user', noShadow: true });
+      node('dimD', box(L.node, { x: 276, y: -100, w: 48, d: 40, h: 24, tone: 'app' }));
+      node('dimP', box(L.node, { x: 334, y: -100, w: 48, d: 40, h: 24, tone: 'app' }));
+      const dimC = node('dimC', el('g', { class: 'n' }, L.node));
+      const ver = [box(dimC, { x: 336, y: 44, w: 29, d: 36, h: 24, tone: 'mute' }), box(dimC, { x: 367, y: 44, w: 29, d: 36, h: 24, tone: 'app' })];
+      faceText(ver[0], { at: [340, 80, 8], face: 'left', text: 'v1', size: 11 });
+      faceText(ver[1], { at: [371, 80, 8], face: 'left', text: 'v2', size: 11 });
+
+      // 게이트, 매출 마트, 대시보드
+      const gate = node('gateG', el('g', { class: 'n' }, L.node));
+      const gParts = [box(gate, { x: GX, y: -34, w: 8, d: 8, h: 44, tone: 'mute' }), box(gate, { x: GX, y: -34, w: 8, d: 70, h: 7, z: 44, tone: 'mute', noShadow: true }), box(gate, { x: GX, y: 28, w: 8, d: 8, h: 44, tone: 'mute' })];
+      const bar = node('bar', el('g', { class: 'n' }, L.node));
+      box(bar, { x: GX + 1, y: -26, w: 6, d: 54, h: 7, z: 12, tone: 'bad', noShadow: true });
+      const mart = node('mart', cyl(L.node, { x: 420, y: 0, r: 22, h: 38, tone: 'db' }));
+      const dash = node('dash', el('g', { class: 'n' }, L.node));
+      box(dash, { x: 450, y: -52, w: 96, d: 10, h: 84, tone: 'mute' });
+      const dbars = [30, 46, 38, 52].map((h, i) => box(dash, { x: 458 + i * 22, y: -40, w: 14, d: 9, h, tone: i % 2 ? 'cache' : 'db', noShadow: true }));
+
+      // Airflow DAG: 태스크 넷
+      const dag = node('dag', el('g', { class: 'n' }, L.node));
+      const tasks = TASKS.map((t, k) => {
+        const x = TX(k);
+        const b = box(dag, { x, y: TY, w: TWD, d: 30, h: 16, tone: 'mute' });
+        faceText(b, { at: [x + 4, TY + 30, 4], face: 'left', text: t, size: 8.5 });
+        return b;
+      });
+
+      // 꼬리표
+      tag('req', { at: [495, -46, 84], text: '일별 · 카테고리별 매출', dx: -40, dy: -60, hand: true, tone: 'brand' });
+      tag('dash', { at: [546, -47, 60], text: '매출 대시보드', dx: 40, dy: -20 });
+      tag('src', { at: [-10, 26, 24], text: '주문 운영 DB', dx: -50, dy: 40 });
+      tag('grain', { at: [300, 0, 22], text: '1행 = 주문 항목 1건', dx: 40, dy: -80, tone: 'brand' });
+      tag('fct', { at: [330, 30, 7], text: 'fct_order_items', dx: 10, dy: 60, tone: 'mono' });
+      tag('dimD', { at: [300, -80, 24], text: 'dim_date', dx: -50, dy: -40, tone: 'mono' });
+      tag('dimP', { at: [358, -80, 24], text: 'dim_product · category', dx: 40, dy: -50, tone: 'mono' });
+      tag('dimC', { at: [396, 62, 12], text: 'dim_customer · SCD2', dx: 70, dy: 30, tone: 'mono' });
+      tag('derive', { at: [495, -46, 84], text: '일별 · 카테고리별 모두 파생', dx: -20, dy: -50, tone: 'brand' });
+      tag('cdc', { at: [75, 9, 4], text: 'changelog', dx: -50, dy: 46, tone: 'mono' });
+      tag('wm', { at: [TAPE.x + 1, -13, 30], text: '워터마크', dx: -10, dy: -44, tone: 'bad' });
+      tag('stg', { at: [165, 26, 10], text: 'stg.orders', dx: -10, dy: 50, tone: 'mono' });
+      tag('ods', { at: [225, 22, 20], text: 'ods.orders', dx: 30, dy: 56, tone: 'mono' });
+      tag('only', { at: [110, 0, 4], text: '바뀐 행만', dx: 60, dy: -50, tone: 'brand' });
+      tag('same', { at: [215, -37, 24], text: '두 번 돌려도 같은 결과', dx: -60, dy: -80, hand: true, tone: 'brand' });
+      tag('merge', { at: [235, -12, 40], text: 'MERGE ON order_id', dx: 80, dy: -40, tone: 'mono' });
+      tag('incr', { at: [300, -30, 22], text: 'incremental · ref()', dx: 40, dy: -70, tone: 'brand mono' });
+      tag('scd', { at: [350, 62, 24], text: '주문 시점에 유효한 행', dx: -50, dy: 56, tone: 'brand' });
+      tag('wrong', { at: [381, 80, 12], text: '현재 등급 X', dx: 100, dy: 16, tone: 'bad' });
+      tag('cron', { at: [TX(0), TY + 15, 16], text: '매일 02:00 · catchup=False', dx: -120, dy: 6, tone: 'mono' });
+      tag('retry', { at: [TX(1) + 40, TY + 30, 0], text: 'retries 3 · 5분', dx: -60, dy: 40, tone: 'mono' });
+      tag('sla', { at: [TX(3) + 40, TY, 16], text: 'SLA 3h → 05시', dx: -20, dy: -40, tone: 'mono' });
+      tag('fail', { at: [GX + 4, 0, 51], text: 'dbt test 실패 → 정지', dx: 30, dy: -60, tone: 'bad' });
+      tag('fast', { at: [420, 0, 38], text: '빨리 실패', dx: 50, dy: 30, hand: true, tone: 'bad' });
+      tag('prune', { at: [300, 0, 22], text: '최근 30일 → 파티션 프루닝', dx: 40, dy: -80, tone: 'mono' });
+      tag('join', { at: [330, -60, 24], text: '팩트 ⋈ dim_date · dim_product', dx: 80, dy: -30, tone: 'mono' });
+      tag('four', { at: [TX(1) + 40, TY, 16], text: '그레인 · SCD2 · 멱등 · 품질', dx: -40, dy: -36, tone: 'brand' });
+      tag('next', { at: [495, -46, 84], text: '다음: kafka · airflow · observability', dx: -60, dy: -50, tone: 'mute' });
+
+      Object.assign(FLOW, {
+        cdc: { path: P.cdc, rate: 1.1, speed: 120, tone: 'user' },
+        merge: { path: [[40, 0], [225, 0]], rate: 0.9, speed: 140, tone: 'user' },
+        model: { path: [[225, 0], [300, 0]], rate: 0.9, speed: 120, tone: 'user' },
+        all: { path: [[40, 0], [495, 0], [495, -26]], rate: 1.2, speed: 170, tone: 'user' },
+        toGate: { path: P.stop, rate: 1.1, speed: 120, tone: 'bad' },
+        serve: { path: [[300, 0], [495, 0], [495, -26]], rate: 1, speed: 150, tone: 'ok' },
+      });
+
+      // 수치 → 장면
+      const key = {};
+      const once = (id, k, fn) => { if (key[id] !== k) { key[id] = k; fn(); } };
+      return {
+        draw(v) {
+          const w = Math.round(v.wm * 4) / 4;
+          once('wm', w, () => {
+            cells.forEach((c, k) => paint(c, k >= w ? 'user' : 'mute'));
+            reshape(pole, { x: TAPE.x + w * TAPE.cw - 1 }); reshape(flag, { x: TAPE.x + w * TAPE.cw + 1 });
+          });
+          const n = Math.round(v.odsN * 20);
+          once('ods', n, () => reshape(odsBar, { h: 4 + n * 2 }));
+          const t = Math.round(v.t), f = v.fail > 0.5;
+          once('tasks', t + ':' + f, () => {
+            tasks.forEach((b, k) => paint(b, f && k === 2 ? 'bad' : k < t ? 'ok' : k === t && t < 4 && !f ? 'app' : 'mute'));
+            gParts.forEach((g) => paint(g, f ? 'bad' : t >= 3 ? 'ok' : 'mute'));
+          });
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '요구 한 줄', title: '설계는 "무엇을 보고 싶은가"에서 시작한다',
+        body: ['현업 요구는 "일별·카테고리별 매출 대시보드" 한 줄입니다. 여기서 파이프라인 전체를 거꾸로 짚어 냅니다.', '측정하려는 값(매출)은 <b>팩트</b>가 되고, 쪼개 보는 축(날짜·카테고리·고객)은 디멘전이 됩니다. 둘이 만나 스타 스키마가 됩니다.'],
+        code: ['① schema.sql', 1, 4, [2, 3, 4]],
+        v: V0, show: ['src', 'dash'], tags: ['req', 'dash', 'src'], spot: 'dash', flows: [],
+        board: { h: '요구 → 설계', l: '지표  매출       → 팩트\n축    날짜·카테고리·고객 → 디멘전' } },
+      { g: '원리', nm: '그레인', title: '팩트의 한 행을 가장 잘게, 주문 항목 1건으로 못 박는다',
+        body: ['fct_order_items의 한 행은 주문 항목 1건이고, 그레인 키 order_item_id가 PK입니다. 수량·단가·금액(qty × unit_price)을 그 상세 그대로 저장합니다.', '상세를 두면 일별이든 카테고리별이든 나중에 다 만들 수 있습니다. 처음부터 일별로 집계해 저장하면 <b>카테고리 드릴다운</b>은 영영 불가능합니다.'],
+        call: ['핵심', '상세를 저장하면 어떤 집계든 파생되지만, 미리 집계하면 상세는 다시 복원되지 않습니다.'],
+        code: ['① schema.sql', 6, 16, [6, 8, 13, 14, 15]],
+        v: { ...V0, grain: '주문 항목 1건' }, show: ['src', 'dash', 'fct'], tags: ['grain', 'fct'], spot: 'fct', flows: [],
+        board: { h: 'fct_order_items', l: 'order_item_id  PK (그레인 키)\ndate_key · product_key · customer_key\nqty · unit_price · <span class="hi">amount</span>' } },
+      { g: '원리', nm: '디멘전', title: '쪼개 보는 축이 그대로 디멘전 테이블이 된다',
+        body: ['팩트는 날짜·상품·고객 세 축의 키를 들고 있고, 각 축은 dim_date, dim_product, dim_customer가 됩니다. 들고 있는 키의 수가 곧 쪼개 볼 수 있는 축의 수입니다.', '고객 등급처럼 값이 변하는 축은 <b>SCD Type 2</b>로 유효기간(valid_from·valid_to)을 두고 버전을 쌓습니다.'],
+        code: ['① schema.sql', 18, 28, [19, 20, 21, 23, 26, 27]],
+        v: { ...V0, grain: '주문 항목 1건' }, show: ['src', 'dash', 'fct', ...DIMS], tags: ['dimD', 'dimP', 'dimC', 'derive'], spot: 'dims', flows: [],
+        board: { h: '그레인이 order_item 이라서', l: '일별      SUM(amount) GROUP BY date_key\n카테고리  JOIN dim_product\n→ 둘의 조합도 <span class="ok">나중에</span>' } },
+      { g: '해법', nm: 'CDC 증분', title: '워터마크 이후 바뀐 행만 스테이징에 내려놓는다',
+        body: ['매일 주문 테이블 전체를 다시 읽으면 운영 DB가 버티지 못합니다. CDC 변경 로그에서 마지막으로 처리한 시각(워터마크) 이후의 행만 읽습니다.', '읽은 행은 가공하지 않고 stg.orders에 원본 그대로 착지시킵니다. 수집·적재·워터마크 전진은 <b>한 트랜잭션</b>으로 묶어 중간에 끊겨도 어중간한 상태가 남지 않게 합니다.'],
+        code: ['② cdc_ingest.py', 13, 30, [18, 22, 23, 29]],
+        v: { ...V0, grain: '주문 항목 1건', load: 'CDC 증분' }, show: ['src', 'dash', 'fct', ...DIMS, 'pipe', 'tape', 'stg'], tags: ['cdc', 'wm', 'stg', 'only'], spot: 'cdc', flows: ['cdc'],
+        board: { h: 'read_watermark → 증분', l: 'SELECT last_ts FROM etl.watermark\n...\nWHERE changed_at > <span class="hi">:since</span>' } },
+      { g: '해법', nm: '멱등 MERGE', title: '같은 배치를 두 번 돌려도 결과가 같아야 한다',
+        body: ['파이프라인은 반드시 실패하고 재시도됩니다. append로 쌓으면 재시도 한 번에 매출이 두 배가 됩니다.', 'ODS에는 order_id 기준 MERGE로 적재합니다. 있으면 갱신, 없으면 삽입이라 <b>몇 번을 돌려도 같은 결과</b>가 나옵니다. 이번 배치에서 주문당 최신 변경 1건만 쓰고, 끝나면 워터마크를 앞으로 옮깁니다.'],
+        code: ['② cdc_ingest.py', 32, 44, [34, 35, 36, 37, 38, 43]],
+        v: { ...V0, grain: '주문 항목 1건', load: 'CDC + MERGE', odsN: 0.5 }, show: ['src', 'dash', 'fct', ...DIMS, 'pipe', 'tape', 'stg', 'ods', 'odsBar'], tags: ['ods', 'merge'], spot: 'ods', flows: [],
+        board: { h: 'MERGE INTO ods.orders', l: 'WHEN MATCHED     → UPDATE\nWHEN NOT MATCHED → INSERT\n→ 재실행해도 <span class="ok">같은 결과</span>' },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: [[40, 0], [225, 0]], tone: 'user', speed: 220 }); if (!api.alive()) return;
+          api.set({ odsN: 1 }, 500); api.burst([225, 0, 40], 'ok');
+          await api.wait(900); if (!api.alive()) return;
+          await api.shoot({ path: [[40, 0], [225, 0]], tone: 'user', speed: 220 }); if (!api.alive()) return;
+          api.burst([225, 0, 40], 'ok'); api.show('same');
+          await api.wait(700); if (!api.alive()) return;
+          api.set({ wm: 10 }, 1200);
+        } },
+      { g: '해법', nm: 'dbt 모델', title: 'dbt 증분 모델이 그레인 그대로 팩트를 만든다',
+        body: ['fct_order_items.sql 파일 하나가 곧 모델입니다. materialized="incremental"과 unique_key를 선언하면 dbt가 증분 갱신 방식으로 만들어 줍니다.', '집계하지 않고 주문 항목 1건을 그대로 한 행으로 뽑습니다. ref()로 staging 모델을 참조하니 실행 순서와 리니지는 dbt가 계산합니다. 증분 실행에서는 <b>마지막 적재일 이후</b>만 다시 읽습니다.'],
+        code: ['③ fct_order_items.sql', 1, 15, [2, 4, 8, 10, 11, 13]],
+        v: { ...V0, grain: '주문 항목 1건', load: 'CDC + MERGE', wm: 10, odsN: 1 }, show: ['src', 'dash', 'fct', ...DIMS, 'pipe', 'tape', 'stg', 'ods', 'odsBar'], tags: ['incr', 'ods'], spot: 'fct', flows: ['merge', 'model'],
+        board: { h: '증분 조건', l: '{% if is_incremental() %}\n  WHERE 주문일 <span class="hi">≥ MAX(date_key)</span>\n{% endif %}\n→ 겹친 날은 unique_key 로 덮어쓴다' } },
+      { g: '원리', nm: 'SCD2 조인', title: '주문 시점에 유효했던 고객 행에 붙인다',
+        body: ['팩트 한 행은 그레인 키, 축 키, 더할 수 있는 측정값으로 이뤄집니다. 고객 키는 dim_customer에서 가져옵니다.', '이때 주문 시각이 valid_from 이상, valid_to 미만인 버전에 조인합니다. 덮어쓴 현재 등급에 붙이면 3월 매출이 지금 등급으로 잘못 집계됩니다. SCD2는 <b>과거를 과거의 진실로</b> 남깁니다.'],
+        code: ['③ fct_order_items.sql', 16, 27, [20, 24, 25, 26, 27]],
+        v: { ...V0, grain: '주문 항목 1건', load: 'CDC + MERGE', wm: 10, odsN: 1 }, show: ['src', 'dash', 'fct', ...DIMS, 'pipe', 'tape', 'stg', 'ods', 'odsBar'], tags: ['scd', 'wrong'], spot: 'dimC', flows: ['merge'],
+        board: { h: 'SCD2 조인 조건', l: 'c.customer_id = i.customer_id\nAND i.ordered_at >= c.valid_from\nAND i.ordered_at <  c.valid_to' },
+        run: async (api) => {
+          await api.wait(600);
+          await api.shoot({ path: [[330, 20], [350, 20], [350, 44]], tone: 'user', speed: 120 }); if (!api.alive()) return;
+          api.burst([350, 62, 24], 'ok');
+        } },
+      { g: '해법', nm: 'Airflow DAG', title: 'DAG가 매일 02시에 네 태스크를 순서대로 돌린다',
+        body: ['Airflow DAG에 수집 → 변환 → 품질 → 마트 순서를 >>로 선언합니다. 사람이 실행하지 않아도 매일 02시에 돌고, catchup=False로 과거분 몰아 실행을 막습니다.', '실패는 당연하다고 보고 5분 간격 3회 재시도를 겁니다. 재시도는 멱등 MERGE가 있어야 안전합니다. SLA 3시간은 실행 시작(02시) 기준이라 <b>05시</b>까지 안 끝나면 알림이 뜹니다(Airflow 2.x 기능).'],
+        code: ['④ order_pipeline_dag.py', 1, 23, [9, 10, 11, 14, 16, 18, 22]],
+        v: { ...V0, grain: '주문 항목 1건', load: 'CDC + MERGE', sched: '매일 02:00 · 재시도 3', wm: 10, odsN: 1, t: 0 }, show: ['src', 'dash', 'fct', ...DIMS, 'pipe', 'tape', 'stg', 'ods', 'odsBar', 'dag', 'dagLink'], tags: ['cron', 'retry', 'sla'], spot: 'dag', flows: [],
+        board: { h: 'default_args', l: 'retries      3\nretry_delay  5분\nsla          3h → <span class="hi">05시</span>' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let k = 1; k <= 2; k++) {
+            api.set({ t: k - 1 + 0.01 }, 10);
+            await api.shoot({ path: k === 1 ? [[40, 0], [225, 0]] : [[225, 0], [300, 0]], tone: 'user', speed: 200 }); if (!api.alive()) return;
+            api.set({ t: k }, 10);
+          }
+        } },
+      { g: '주의', nm: '품질 게이트', title: '테스트가 깨지면 마트로 넘어가지 않는다',
+        body: ['dbt_test 태스크가 not_null·unique·합계 검증을 돌립니다. 하나라도 깨지면 거기서 멈추고, 의존성 >> 때문에 build_sales_mart는 실행되지 않습니다.', '잘못된 대시보드는 대시보드가 없는 것보다 위험합니다. 사람들이 그 숫자를 믿고 결정하기 때문입니다. 그래서 나쁜 데이터는 <b>빨리 실패</b>시킵니다.'],
+        call: ['주의', '게이트가 없으면 잘못된 숫자가 그대로 대시보드에 오릅니다. 빨리 실패시키는 쪽이 훨씬 쌉니다.'],
+        code: ['④ order_pipeline_dag.py', 25, 34, [26, 27, 30, 31, 34]],
+        v: { ...V0, grain: '주문 항목 1건', load: 'CDC + MERGE', sched: '매일 02:00 · 재시도 3', gate: 'dbt test', wm: 10, odsN: 1, t: 2 }, show: ['src', 'dash', 'fct', ...DIMS, 'pipe', 'tape', 'stg', 'ods', 'odsBar', 'dag', 'dagLink', 'gateG', 'pipe2', 'mart'], tags: ['fail'], spot: 'gate', flows: [],
+        board: { h: '의존성 = 실행 순서', l: 'ingest >> transform\n       >> <span class="bad">quality</span> >> mart' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: P.stop, tone: 'bad', speed: 140 }); if (!api.alive()) return;
+          api.node('bar', true); api.burst([GX + 4, 0, 30]); api.set({ fail: 1, gate: '실패 → 정지' }, 10);
+        } },
+      { g: '결과', nm: '졸업 쿼리', title: '요구했던 대시보드에 몇 줄로 답한다',
+        body: ['테스트를 통과하면 build_sales_mart가 돌고, 매출 마트 쿼리가 대시보드에 답합니다. 축은 날짜와 카테고리, 지표는 매출과 주문 수입니다.', '상세 그레인 팩트에 dim_date와 dim_product를 붙이는 스타 스키마의 전형적인 조인입니다. 팩트의 날짜 키로 <b>최근 30일</b>만 거르면 날짜 파티션 테이블에서는 프루닝이 걸립니다.'],
+        code: ['⑤ sales_dashboard.sql', 1, 14, [5, 6, 7, 8, 9, 12, 13]],
+        v: { ...V0, grain: '주문 항목 1건', load: 'CDC + MERGE', sched: '매일 02:00 · 재시도 3', gate: 'dbt test 통과', wm: 10, odsN: 1, t: 4 }, show: ['src', 'dash', 'fct', ...DIMS, 'pipe', 'tape', 'stg', 'ods', 'odsBar', 'dag', 'dagLink', 'gateG', 'pipe2', 'mart'], tags: ['join', 'prune', 'dash'], spot: 'dash', flows: ['merge', 'serve'],
+        board: { h: 'sales_dashboard', l: 'SELECT d.d, p.category,\n       SUM(f.amount), COUNT(DISTINCT f.order_id)\nFROM fct ⋈ dim_date ⋈ dim_product\nGROUP BY d.d, p.category' } },
+      { g: '정리', nm: '네 기둥', title: '신뢰할 수 있는 데이터를 받치는 네 기둥',
+        body: ['그레인을 잘게 잡고(설계), 멱등하게 쌓고(수집), 시점을 보존해 모델링하고(SCD2), 매일 품질 게이트로 지킵니다(운영). 하나만 빠져도 이 숫자는 믿을 수 없게 됩니다.', '계층(I) → 모델링(II) → ETL(III) → 오케스트레이션(IV) → 운영(V)이 이 한 줄로 조립됐습니다. 다음 길은 data-engineering, kafka, airflow 실무, <b>observability</b>입니다.'],
+        call: ['정리', '데이터 엔지니어링은 화려한 기술보다, 남들이 믿고 결정할 수 있는 데이터를 만드는 일입니다.'],
+        code: ['⑤ sales_dashboard.sql', 16, 23, [17, 18, 19, 20, 22]],
+        v: { ...V0, grain: '주문 항목 1건', load: 'CDC + MERGE', sched: '매일 02:00 · 재시도 3', gate: 'dbt test 통과', wm: 10, odsN: 1, t: 4 }, show: ['src', 'dash', 'fct', ...DIMS, 'pipe', 'tape', 'stg', 'ods', 'odsBar', 'dag', 'dagLink', 'gateG', 'pipe2', 'mart'], tags: ['four', 'next'], spot: null, flows: ['all'],
+        board: { h: '이 쿼리를 믿을 수 있는 이유', l: '그레인  상세 order_item   II-2-2\nSCD2    그 시점의 진실   II-2-1\n멱등    매일 돌려도 같음 III-2-2\n품질    게이트로 차단    V-1-1' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

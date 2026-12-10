@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>멱등성·재처리 설계(backfill) · DW Pipeline</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* DW Pipeline III-2-2. 멱등성·재처리 설계(backfill) */
+(() => {
+  const { el, box, server, cyl, link, faceText, paint } = ISO;
+
+  // 기존 챕터의 코드 (dw-pipeline/part3/III-2-2.html 에서 그대로, idempotent.py ① 6·7·28행만 고침)
+  const CODE = /*@CODE@*/ {
+    "idempotent.py ①": ["\"\"\"","idempotent.py — 몇 번을 돌려도 결과가 같은 파이프라인","멱등성(idempotency): f(f(x)) == f(x)","파이프라인은 반드시 실패한다 → 재실행이 안전해야 한다.","\"\"\"","import sys","from datetime import date, timedelta","# 재실행이 일상인 이유 (실무에서 늘 벌어진다)","RERUN_CAUSES = [","    \"원천 지연: 새벽 배치가 09시에야 도착 → 다시 실행\",","    \"코드 버그: 변환 로직 오류 발견 → 고치고 재실행\",","    \"인프라 장애: 워커 OOM·네트워크 끊김 → 자동 재시도\",","    \"성공 여부 불확실: 로그가 애매 → 그냥 한 번 더 실행\",","]","","","def run_for_date(run_date: date) -> None:","    \"\"\"실행일(run_date)을 주입받아 그 하루치만 처리한다.","    어떤 날짜든, 몇 번을 돌리든 결과가 같아야 한다(멱등).","    \"\"\"","    extract(run_date)","    rows = transform(run_date)","    load(run_date, rows)   # ← 여기서 \"어떻게 쓰느냐\" 가 멱등성을 가른다","","","if __name__ == \"__main__\":","    # 오케스트레이터(Airflow 등)가 매일 이 진입점을 호출한다","    run_for_date(date.fromisoformat(sys.argv[1]))   # 실행일은 밖에서 받는다"],
+    "idempotent.py ②": ["# idempotent.py (계속)","","def load(run_date, rows):","    \"\"\"❌ 비멱등: 무조건 append(INSERT) 만 한다.\"\"\"","    for r in rows:","        db.execute(","            \"INSERT INTO dm.sales(dt, order_id, amount) \"","            \"VALUES (%s, %s, %s)\",","            (run_date, r.order_id, r.amount),","        )","","# 같은 run_date 를 두 번 실행하면?","#   1회차: 3건 적재 → 합계 1,000,000  (정상)","#   2회차: 또 3건 적재 → 합계 2,000,000 (중복!)","#   3회차: 또 3건 적재 → 합계 3,000,000 (…계속 불어난다)","#","# 원장의 실제 하루 매출은 1,000,000 그대로인데","# 리포트만 N배로 부풀려진다. 게다가 에러 없이 \"성공\" 한다.","#","# append 는 \"새 이벤트\" 에는 맞지만,","# \"하루치 스냅샷\" 을 다시 만드는 배치엔 재앙이다."],
+    "backfill.sql ③": ["-- backfill.sql","-- ✅ 멱등 패턴 ①: delete-insert (파티션 덮어쓰기)","--    대상 구간을 먼저 \"비우고\" 다시 채운다 → 몇 번 돌려도 동일","","BEGIN;","DELETE FROM dm.sales WHERE dt = :run_date;    -- 이 하루치를 통째로 삭제","INSERT INTO dm.sales (dt, order_id, amount)","SELECT :run_date, o.id, o.amount","FROM   dw.fact_orders o","WHERE  o.ordered_date = :run_date;            -- 같은 구간을 다시 채움","COMMIT;   -- 트랜잭션으로 묶어 \"지우다 만\" 중간 상태를 막는다","","-- ✅ 멱등 패턴 ②: MERGE(upsert) — 키 있으면 UPDATE, 없으면 INSERT","MERGE INTO dm.sales t","USING staged_sales s","   ON t.dt = s.dt AND t.order_id = s.order_id","WHEN MATCHED THEN UPDATE SET amount = s.amount","WHEN NOT MATCHED THEN INSERT (dt, order_id, amount)","     VALUES (s.dt, s.order_id, s.amount);","","-- 왜 파티션(날짜) 단위인가?","--   · 재처리 범위를 \"하루\" 로 좁혀 blast radius 를 제한","--   · DELETE 대신 파티션 교체(TRUNCATE/EXCHANGE)로 빠르게","--   · 병렬 백필 시 날짜끼리 충돌하지 않는다"],
+    "idempotent.py ④": ["# idempotent.py (개선판)","","def load(run_date, rows):","    \"\"\"✅ 멱등: 대상 파티션을 지우고 다시 채운다(delete-insert).\"\"\"","    with db.transaction():","        db.execute(\"DELETE FROM dm.sales WHERE dt = %s\", (run_date,))","        db.executemany(","            \"INSERT INTO dm.sales(dt, order_id, amount) VALUES (%s,%s,%s)\",","            [(run_date, r.order_id, r.amount) for r in rows],","        )","","","def backfill(start: date, end: date) -> None:","    \"\"\"과거 구간을 재처리한다(로직 변경·버그 수정·신규 컬럼).","    날짜별 run_for_date 반복 → 각 파티션이 독립적으로 멱등.","    \"\"\"","    day = start","    while day <= end:","        run_for_date(day)     # 실패하면 그 날짜만 다시 돌리면 된다","        day += timedelta(days=1)","","# 예) 07-03 로직 버그 수정 후 한 주를 다시 만든다","#     backfill(date(2024, 7, 1), date(2024, 7, 7))","#   · 백필 전용 커넥션/리소스로 프로덕션 부하와 격리","#   · 오래된→최신 순서로, 서로 독립인 날짜는 병렬 실행"],
+    "backfill.sql ⑤": ["-- backfill.sql — 백필 실행 & 멱등 설계 체크리스트","","-- 특정 구간만 파라미터로 재실행 (프로덕션과 격리된 세션에서)","--   $ for d in 2024-07-0{1..7}; do","--   $   python -m idempotent --date $d --pool backfill","--   $ done","","-- 상태 추적: 어디까지 성공했나를 원장에 남긴다","CREATE TABLE IF NOT EXISTS etl_run_log (","  dt          DATE,","  status      TEXT,          -- running / success / failed","  row_count   BIGINT,","  updated_at  TIMESTAMP DEFAULT now(),","  PRIMARY KEY (dt)",");","-- run_for_date 끝에 UPSERT → 재시도가 이 로그를 보고 판단한다","","-- ✅ 멱등·재처리 4원칙 체크리스트","--   [1] 파라미터화 : 실행일을 주입한다 (하드코딩 now() 금지)","--   [2] 파티션 단위 : 날짜 등으로 재처리 범위를 좁힌다","--   [3] 멱등 쓰기   : delete-insert / MERGE (append 아님)","--   [4] 상태 추적   : 성공 지점 기록 → 안전한 재시도","--","-- → 4원칙이 갖춰지면 Part IV 오케스트레이션에서","--   \"실패하면 그냥 다시 돌린다\" 가 성립한다 (retry-safe)."],
+  } /*@END@*/;
+
+  // 세계 좌표: 오케스트레이터(-60,0) → run_for_date(90,0) → dm.sales 날짜 파티션 7칸(x=260, y=100 … -116)
+  const PX = 250, PW = 60, PD = 34, PIPE = 90, LX = 330;
+  const PY = [0, 1, 2, 3, 4, 5, 6].map((k) => 60 - k * 40);
+  const DATES = PY.map((_, k) => '07-0' + (k + 1));
+  const toPart = (k) => [[PIPE + 30, 0], [200, 0], [200, PY[k] + 17], [PX, PY[k] + 17]];
+  const R = {
+    orch: [[-32, 0], [PIPE - 30, 0]],
+    fact: [[PIPE, -84], [PIPE, -25]],
+    p0: toPart(0),
+    out0: [[PX, PY[0] + 17], [200, PY[0] + 17]],
+  };
+
+  // 수치: sum(07-01 합계), runs(같은 날짜 실행 횟수), p0(07-01 에 쌓인 벌 수), bug(로직 버그 시절 결과), bf(백필로 다시 만든 날짜 수), fail(실패 날짜), log(성공 기록 수), ev(이벤트 로그 길이)
+  const ONE = { sum: 1e6, runs: 1, mode: null, p0: 1, bug: 0, bf: 7, fail: -1, log: 0, ev: 0 };
+  const APP = { ...ONE, mode: 'append' };
+  const DI = { ...ONE, mode: 'delete-insert' };
+  const BASE = ['orch', 'pipe', 'fact', 'parts'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'DW Pipeline', topicId: 'dw-pipeline', part: 'Part III ETL/ELT와 변환', id: 'III-2-2', kick: 'Part III · ETL/ELT와 변환 · 챕터 4 / 4',
+      title: '멱등성·재처리 설계(backfill)', sub: '몇 번을 다시 돌려도 결과가 같아야 재시도와 백필이 안전하다.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-2-2.html', next: './IV-1-1.html',
+    },
+    hud: [
+      { k: 'sum', label: '07-01 매출 합계', fmt: 'int', tone: (v) => (v > 1.001e6 ? 'bad' : '') },
+      { k: 'runs', label: '같은 날짜 실행', fmt: (v) => Math.round(v) + '<small>회</small>' },
+      { k: 'mode', label: '적재 방식', tone: (v) => (v === 'append' ? 'bad' : v === 'delete-insert' || v === 'MERGE' ? 'good' : '') },
+    ],
+    init: ONE,
+    viewBox: [-175, -150, 800, 415],
+    boardPos: 'bl',
+    legend: [['#c5e9b7', '맞는 결과 한 벌'], ['#f8bdbd', '중복된 벌 · 실패'], ['#e6e6e1', '버그 시절 결과'], ['#fde0a8', '이벤트 로그'], ['#c2d5f7', '오케스트레이터 · 파이프라인']],
+    code: CODE,
+    learn: [['재실행이 기본 전제인 이유와 멱등성의 뜻', 1], ['append가 재실행에서 매출을 부풀리는 과정', 4], ['delete-insert·MERGE와 파티션 단위', 7], ['백필과 재시도가 안전한 4원칙', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      link(L.link, [[-60, 0], [200, 0]]);
+      link(L.link, [[PIPE, -100], [PIPE, 0]]);
+      link(L.link, [[200, PY[0] + 17], [200, PY[6] + 17]]);
+      PY.forEach((y) => link(L.link, [[200, y + 17], [PX, y + 17]]));
+
+      spot('orch', [-60, 0], 54); spot('pipe', [PIPE, 0], 50); spot('p0', [PX + PW / 2, PY[0] + 17], 40);
+      spot('parts', [PX + PW / 2, (PY[0] + PY[6]) / 2 + 17], 140); spot('ledger', [LX + 12, (PY[0] + PY[6]) / 2 + 17], 140); spot('ev', [220, -260], 80);
+
+      node('orch', server(L.node, { x: -88, y: -28, w: 56, d: 56, h: 64, tone: 'app' }));
+      const pipe = node('pipe', box(L.node, { x: PIPE - 30, y: -25, w: 60, d: 50, h: 36, tone: 'app' }));
+      faceText(pipe, { at: [PIPE - 22, 25, 13], face: 'left', text: 'E · T · L', size: 12 });
+      node('fact', cyl(L.node, { x: PIPE, y: -110, r: 26, h: 44, tone: 'db', bands: [0.5] }));
+
+      // dm.sales 날짜 파티션: 칸마다 주문 3건 한 벌, 다시 넣으면 위로 쌓인다
+      const gP = node('parts', el('g', { class: 'n' }, L.node));
+      const parts = PY.map((y, k) => ({ y, k })).reverse().map(({ y, k }) => { // 뒤 칸부터 그려 앞 칸이 위에 오게
+        const tray = box(gP, { x: PX, y, w: PW, d: PD, h: 4, tone: 'mute' });
+        faceText(tray, { at: [PX + 5, y + PD - 3, 4], face: 'top', text: DATES[k], size: 10 });
+        const layers = [0, 1, 2].map((l) => [0, 1, 2].map((i) => box(gP, { x: PX + 6 + i * 18, y: y + 4, w: 14, d: 16, h: 10, z: 4 + l * 11, tone: 'ok', noShadow: true })));
+        return { k, tray, layers };
+      }).sort((a, b) => a.k - b.k);
+
+      // etl_run_log: 날짜마다 한 줄
+      const gLog = node('ledger', el('g', { class: 'n' }, L.node));
+      box(gLog, { x: LX - 6, y: PY[6] - 4, w: 36, d: PY[0] - PY[6] + PD + 8, h: 4, tone: 'mute' });
+      const logs = PY.map((y) => box(gLog, { x: LX, y: y + 6, w: 24, d: 16, h: 6, z: 4, tone: 'mute', noShadow: true }));
+
+      // 이벤트 로그(append 가 맞는 곳)
+      const gEv = node('ev', el('g', { class: 'n' }, L.node));
+      box(gEv, { x: 140, y: -270, w: 166, d: 20, h: 3, tone: 'mute', noShadow: true });
+      const evs = [...Array(10)].map((_, k) => box(gEv, { x: 143 + k * 16, y: -266, w: 12, d: 12, h: 9, z: 3, tone: 'user', noShadow: true }));
+
+      // 꼬리표
+      tag('orch', { at: [-60, -28, 64], text: 'Airflow', dx: -30, dy: -40 });
+      tag('pipe', { at: [PIPE, -25, 36], text: 'run_for_date(run_date)', dx: 40, dy: -60, tone: 'mono' });
+      tag('fact', { at: [PIPE - 26, -110, 22], text: 'dw.fact_orders', dx: -80, dy: -20, tone: 'mono' });
+      const sumTag = tag('sum', { at: [PX + PW, PY[0] + PD, 10], text: '합계 1,000,000', dx: 70, dy: 40, tone: 'mono' });
+      tag('date', { at: [-60, 28, 30], text: "run_date = '2024-07-01'", dx: 30, dy: 70, tone: 'mono' });
+      tag('c1', { at: [-60, -28, 64], text: '원천 지연 · 09시 도착', dx: 120, dy: -8, tone: 'mute' });
+      tag('c2', { at: [PIPE, -25, 36], text: '변환 로직 버그', dx: 90, dy: -40, tone: 'mute' });
+      tag('c3', { at: [-88, 0, 32], text: '워커 OOM · 자동 재시도', dx: 0, dy: 70, tone: 'mute' });
+      tag('c4', { at: [PIPE - 30, 25, 18], text: '로그가 애매 · 한 번 더', dx: -20, dy: 80, tone: 'mute' });
+      tag('fx', { at: [PIPE + 30, 0, 30], text: 'f(f(x)) = f(x)', dx: 90, dy: 40, hand: true, tone: 'brand' });
+      tag('load', { at: [200, PY[2] + 17, 0], text: 'load: 여기서 갈린다', dx: -130, dy: -40, tone: 'brand' });
+      tag('ok', { at: [PX + PW, PY[0] + 17, 30], text: '에러 없이 "성공"', dx: 130, dy: -20, hand: true, tone: 'bad' });
+      tag('insert', { at: [200, PY[2] + 17, 0], text: 'INSERT만 한다', dx: -130, dy: -40, tone: 'bad mono' });
+      tag('ev', { at: [306, -260, 12], text: '이벤트 로그 · append가 맞다', dx: 40, dy: 20, tone: 'brand' });
+      tag('del', { at: [PX + PW, PY[0] + 17, 12], text: 'DELETE dt = :run_date', dx: 140, dy: -10, tone: 'mono' });
+      tag('merge', { at: [PX + PW, PY[0] + 17, 12], text: 'ON dt · order_id', dx: 140, dy: -10, tone: 'mono' });
+      tag('blast', { at: [PX + PW, PY[0] + 17, 12], text: '사고 반경 = 하루', dx: 140, dy: -10, tone: 'brand' });
+      tag('swap', { at: [PX + PW, PY[3] + 17, 12], text: '파티션 교체 · 날짜별 병렬', dx: 60, dy: -50 });
+      tag('bug', { at: [PX, PY[2] + 17, 12], text: '07-03 버그 수정 → 한 주 다시', dx: -150, dy: -30, tone: 'bad' });
+      tag('retry', { at: [PX + PW, PY[4] + 17, 12], text: '실패한 날만 다시', dx: 150, dy: -70, hand: true, tone: 'bad' });
+      tag('pool', { at: [-60, -28, 64], text: '백필 전용 풀', dx: 90, dy: -8, tone: 'brand' });
+      tag('order', { at: [200, PY[3] + 17, 0], text: '오래된 날짜부터', dx: -100, dy: -40 });
+      tag('ledger', { at: [LX + 24, PY[6] + 6, 10], text: 'etl_run_log · dt 당 1행', dx: 40, dy: -40, tone: 'mono' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        orch: { path: R.orch, rate: 0.7, speed: 160, tone: 'app' },
+        fact: { path: R.fact, rate: 0.7, speed: 120, tone: 'user' },
+        evs: { path: [[PIPE, -136], [PIPE, -260], [140, -260]], rate: 0.6, speed: 160, tone: 'user' },
+      });
+
+      // 매 프레임: 수치 → 장면
+      let key = '', ls = -1;
+      return {
+        draw(v) {
+          const p0 = Math.round(v.p0), bf = Math.round(v.bf), lg = Math.round(v.log), ev = Math.round(v.ev);
+          const k = [p0, v.bug > 0.5, bf, v.fail, lg, ev].join();
+          if (k !== key) {
+            parts.forEach((p, i) => {
+              const n = i === 0 ? p0 : 1;
+              const base = v.bug > 0.5 && i >= bf ? 'mute' : 'ok';
+              p.layers.forEach((row, l) => row.forEach((b) => { b.style.opacity = l < n ? '' : 0; paint(b, i === v.fail ? 'bad' : l === 0 ? base : 'bad'); }));
+            });
+            logs.forEach((b, i) => paint(b, i === v.fail ? 'bad' : i < lg ? 'ok' : 'mute'));
+            evs.forEach((b, i) => (b.style.opacity = i < ev ? '' : 0));
+            key = k;
+          }
+          const s = Math.round(v.sum);
+          if (s !== ls) { sumTag._say('합계 ' + s.toLocaleString('en-US')); sumTag.classList.toggle('bad', s > 1.001e6); ls = s; }
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '재실행은 일상', title: '파이프라인은 반드시 다시 돈다',
+        body: ['"한 번 잘 돌면 되지"는 실무에서 통하지 않습니다. 새벽 배치가 9시에야 도착하고, 변환 버그를 고쳐 다시 돌리고, 워커가 OOM으로 죽어 자동 재시도가 걸립니다.', '로그가 애매해 성공했는지 모를 때도 사람은 결국 <b>한 번 더</b> 돌립니다. 재실행은 예외가 아니라 기본 전제입니다.'],
+        code: ['idempotent.py ①', 1, 14, [3, 4, 10, 11, 12, 13]],
+        v: ONE, show: BASE, tags: ['c1', 'c2', 'c3', 'c4', 'sum'], spot: null, flows: ['orch', 'fact'],
+        board: { h: '재실행 원인', l: '원천 지연    새벽 배치가 09시 도착\n코드 버그    고치고 다시\n인프라 장애  OOM · 자동 재시도\n성공 불확실  그냥 한 번 더' } },
+      { g: '원리', nm: '멱등성', title: '몇 번을 돌려도 결과가 같아야 한다',
+        body: ['그래서 원하는 성질은 하나입니다. 몇 번을 돌려도 결과가 같다, 곧 <b>멱등성</b>입니다. 식으로 쓰면 f(f(x)) = f(x)입니다.', 'run_for_date는 실행일을 밖에서 받아 그 하루치만 처리합니다. 어느 날짜든 다시 만들 수 있고, 결과를 쓰는 load가 멱등성을 가르는 갈림길입니다.'],
+        code: ['idempotent.py ①', 17, 28, [17, 21, 22, 23, 28]],
+        v: ONE, show: BASE, tags: ['date', 'pipe', 'fx', 'load', 'sum'], spot: 'pipe', flows: ['orch', 'fact'],
+        board: { h: '진입점', l: 'run_for_date(run_date)\n  extract(run_date)\n  transform(run_date)\n  <span class="hi">load(run_date, rows)</span>' } },
+      { g: '문제', nm: 'append', title: 'load를 INSERT로만 짜면',
+        body: ['가장 흔한 load는 변환 결과를 한 행씩 돌며 dm.sales에 INSERT하는 것입니다. 이미 무엇이 있는지는 보지 않습니다.', '처음 돌리면 3건이 들어가 합계 1,000,000입니다. 원장과 <b>정확히 일치</b>합니다.'],
+        code: ['idempotent.py ②', 1, 13, [4, 5, 7, 13]],
+        v: { ...APP, p0: 0, sum: 0, runs: 0 }, show: BASE, tags: ['insert', 'sum'], spot: 'p0', flows: [],
+        board: { h: '1회차', l: 'INSERT INTO dm.sales\n  (dt, order_id, amount)\n→ 3건 · 합계 <span class="ok">1,000,000</span>' },
+        run: async (api) => {
+          await api.wait(700);
+          for (let k = 0; k < 3; k++) { if (!api.alive()) return; api.shoot({ path: [...R.orch, ...R.p0], tone: 'ok', speed: 260 }); await api.wait(240); }
+          await api.wait(1700); if (!api.alive()) return;
+          api.set({ p0: 1, sum: 1e6, runs: 1 }, 600);
+        } },
+      { g: '문제', nm: '두 배', title: '한 번 더 돌리면 매출이 두 배가 된다',
+        body: ['성공했는지 몰라 같은 날짜를 다시 돌립니다. 같은 3건이 또 들어가 합계가 2,000,000, 한 번 더 돌리면 3,000,000이 됩니다.', '원장의 하루 매출은 그대로인데 리포트만 부풀었습니다. 게다가 코드는 <b>에러 없이 성공</b>합니다.'],
+        call: ['주의', '재실행이 안전하지 않은 파이프라인은 조용히 숫자를 오염시킵니다.'],
+        code: ['idempotent.py ②', 12, 18, [13, 14, 15, 17, 18]],
+        v: { ...APP, p0: 3, sum: 3e6, runs: 3 }, show: BASE, tags: ['ok', 'sum'], spot: 'p0', flows: [],
+        board: { h: '같은 날짜를 다시', l: '1회차  3건 → 1,000,000\n2회차  3건 → <span class="bad">2,000,000</span>\n3회차  3건 → <span class="bad">3,000,000</span>' },
+        run: async (api) => {
+          api.set({ p0: 1, sum: 1e6, runs: 1 }, 200);
+          for (let r = 2; r <= 3; r++) {
+            await api.wait(1000);
+            for (let k = 0; k < 3; k++) { if (!api.alive()) return; api.shoot({ path: [...R.orch, ...R.p0], tone: 'bad', speed: 280 }); await api.wait(200); }
+            await api.wait(1500); if (!api.alive()) return;
+            api.set({ p0: r, sum: r * 1e6, runs: r }, 500); api.burst([PX + PW / 2, PY[0] + 17, 4 + r * 9]);
+          }
+        } },
+      { g: '주의', nm: 'append의 자리', title: 'append가 맞는 곳도 있다',
+        body: ['새 이벤트를 계속 쌓는 로그성 테이블이라면 append가 옳습니다. 이벤트 하나하나가 새 사실이기 때문입니다.', '문제는 <b>하루치 스냅샷</b>을 다시 만드는 배치입니다. 그 경우에는 다시 만들 때마다 이전 결과를 걷어 내야 합니다.'],
+        code: ['idempotent.py ②', 17, 21, [20, 21]],
+        v: { ...APP, p0: 3, sum: 3e6, runs: 3, ev: 10 }, show: [...BASE, 'ev'], tags: ['ev', 'sum'], spot: 'ev', flows: ['evs'],
+        board: { h: 'append', l: '이벤트 로그      <span class="ok">맞다</span>\n하루치 스냅샷    <span class="bad">재앙</span>' } },
+      { g: '해법', nm: 'delete-insert', title: '그 날짜를 비우고 다시 채운다',
+        body: ['해법의 핵심은 덮어쓰기입니다. 트랜잭션을 열고 dt = run_date인 행을 통째로 DELETE한 뒤, 팩트에서 같은 날짜를 다시 읽어 INSERT합니다.', '몇 번을 돌려도 그 하루치는 늘 결과 한 벌이라 합계가 1,000,000에서 흔들리지 않습니다. 둘을 한 트랜잭션으로 묶어 <b>지우다 만</b> 상태도 막습니다.'],
+        code: ['backfill.sql ③', 1, 11, [5, 6, 7, 10, 11]],
+        v: { ...DI, runs: 3 }, show: BASE, tags: ['del', 'sum'], spot: 'p0', flows: [],
+        board: { h: 'delete-insert', l: 'BEGIN;\nDELETE … WHERE dt = :run_date\nINSERT … 같은 날짜 다시\nCOMMIT;  ← 한 트랜잭션' },
+        run: async (api) => {
+          for (let r = 0; r < 2; r++) {
+            await api.wait(900); if (!api.alive()) return;
+            api.set({ p0: 0, sum: 0 }, 300); api.burst([PX + PW / 2, PY[0] + 17, 8]);
+            await api.wait(700);
+            for (let k = 0; k < 3; k++) { if (!api.alive()) return; api.shoot({ path: [...R.orch, ...R.p0], tone: 'ok', speed: 300 }); await api.wait(200); }
+            await api.wait(1300); if (!api.alive()) return;
+            api.set({ p0: 1, sum: 1e6, runs: 4 + r }, 500);
+          }
+        } },
+      { g: '해법', nm: 'MERGE', title: 'MERGE는 키로 짝지어 덮어쓴다',
+        body: ['두 번째 패턴은 upsert입니다. 날짜와 주문 키로 대상 행과 스테이징 행을 짝지어, 있으면 금액을 UPDATE하고 없으면 INSERT합니다.', '같은 입력을 다시 넣어도 <b>행 단위로</b> 결과가 같습니다.'],
+        code: ['backfill.sql ③', 13, 19, [14, 16, 17, 18]],
+        v: { ...DI, mode: 'MERGE', runs: 5 }, show: BASE, tags: ['merge', 'sum'], spot: 'p0', flows: ['orch'],
+        board: { h: 'MERGE INTO dm.sales', l: 'ON t.dt = s.dt\n AND t.order_id = s.order_id\nMATCHED     → UPDATE amount\nNOT MATCHED → INSERT' } },
+      { g: '원리', nm: '파티션 단위', title: '왜 하필 날짜 파티션 단위인가',
+        body: ['재처리 범위를 하루로 좁히면 잘못돼도 그 하루만 영향을 받습니다. 사고 반경(blast radius)이 작아집니다.', 'DELETE 대신 파티션 교체(TRUNCATE·EXCHANGE)로 빠르게 갈아끼울 수 있고, 날짜끼리 겹치지 않으니 <b>병렬 백필</b>도 안전합니다.'],
+        code: ['backfill.sql ③', 21, 24, [22, 23, 24]],
+        v: DI, show: BASE, tags: ['blast', 'swap'], spot: 'parts', flows: [],
+        board: { h: '파티션 = 재처리 단위', l: '범위     하루로 좁힌다\n교체     TRUNCATE · EXCHANGE\n병렬     날짜끼리 충돌 없음' } },
+      { g: '해법', nm: '백필', title: '과거 한 주를 하루씩 다시 만든다',
+        body: ['07-03에 변환 로직 버그를 고쳤다면 07-01부터 07-07까지 다시 만들어야 합니다. 백필은 날짜를 하루씩 넘기며 평소와 같은 run_for_date를 부르는 반복입니다.', '파티션마다 따로 멱등이니 중간에 한 날짜가 실패해도 <b>그 날짜만</b> 다시 돌리면 됩니다.'],
+        code: ['idempotent.py ④', 13, 23, [17, 18, 19, 20, 23]],
+        v: { ...DI, bug: 1, bf: 7, log: 7 }, show: [...BASE, 'ledger'], tags: ['bug', 'pipe'], spot: 'parts', flows: [],
+        board: { h: 'backfill', l: 'backfill(date(2024, 7, 1),\n         date(2024, 7, 7))\nday += timedelta(days=1)\n→ 날짜마다 run_for_date(day)' },
+        run: async (api) => {
+          api.set({ bf: 0, log: 0, fail: -1 }, 100);
+          await api.wait(600);
+          for (let d = 0; d < 7; d++) {
+            if (!api.alive()) return;
+            await api.shoot({ path: toPart(d), tone: d === 4 ? 'bad' : 'ok', speed: 520 }); if (!api.alive()) return;
+            if (d === 4) { api.set({ fail: 4 }, 100); api.show('retry'); api.burst([PX + PW / 2, PY[4] + 17, 8]); await api.wait(500); continue; }
+            api.set({ bf: d + 1, log: d + 1 }, 100);
+          }
+          await api.wait(700); if (!api.alive()) return;
+          await api.shoot({ path: toPart(4), tone: 'ok', speed: 520 }); if (!api.alive()) return;
+          api.set({ fail: -1, log: 7 }, 100); api.burst([PX + PW / 2, PY[4] + 17, 8], 'ok');
+        } },
+      { g: '주의', nm: '격리·순서', title: '백필은 프로덕션과 떼어서, 순서를 지켜 돌린다',
+        body: ['백필은 프로덕션과 격리된 전용 커넥션·리소스 풀에서 돌려 라이브 부하를 침범하지 않게 합니다. 날짜를 인자로 넘겨 하루씩 실행합니다.', '모델 사이에 의존이 있으면 <b>오래된 날짜부터</b> 차례로, 서로 독립인 날짜는 병렬로 돌립니다.'],
+        code: ['backfill.sql ⑤', 3, 6, [4, 5, 6]],
+        v: { ...DI, log: 7 }, show: [...BASE, 'ledger'], tags: ['pool', 'order'], spot: 'orch', flows: ['orch'],
+        board: { h: '$ 백필 실행', l: 'for d in 2024-07-0{1..7}; do\n  python -m idempotent \\\n    --date $d --pool backfill\ndone' } },
+      { g: '정리', nm: '4원칙', title: '재시도가 안전한 파이프라인의 네 가지 원칙',
+        body: ['실행일을 밖에서 주입하고, 날짜 파티션으로 범위를 좁히고, append 대신 delete-insert나 MERGE로 덮어씁니다. 마지막으로 etl_run_log에 날짜별 성공 여부를 남겨 재시도가 판단하게 합니다.', '네 원칙이 갖춰지면 Part IV의 오케스트레이션에서 "실패하면 그냥 다시 돌린다"가 비로소 참이 됩니다.'],
+        call: ['정리', '파라미터화 · 파티션 단위 · 멱등 쓰기 · 상태 추적. 이 넷이 retry-safe의 조건입니다.'],
+        code: ['backfill.sql ⑤', 8, 25, [9, 11, 14, 19, 20, 21, 22]],
+        v: { ...DI, log: 7 }, show: [...BASE, 'ledger'], tags: ['ledger', 'date', 'sum'], spot: 'ledger', flows: ['orch', 'fact'],
+        board: { h: '4원칙', l: '[1] 파라미터화  실행일 주입\n[2] 파티션 단위  범위를 하루로\n[3] 멱등 쓰기    덮어쓰기(MERGE 등)\n[4] 상태 추적    etl_run_log' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

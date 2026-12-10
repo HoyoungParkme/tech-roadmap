@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Airflow DAG 해부 · DW Pipeline</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* DW Pipeline IV-1-1. Airflow DAG 해부 — 크론 세 줄이 DAG 하나로 바뀌는 장면 */
+(() => {
+  const { el, box, server, cyl, link, reshape, paint, faceText, TONES } = ISO;
+
+  // 기존 챕터의 코드 (dw-pipeline/part4/IV-1-1.html 에서 그대로, 고친 줄은 보고에 적음)
+  const CODE = {
+    "etl_dag.py (1)": ["# ① crontab — 시간만 알 뿐, 의존성도 성공 여부도 모른다","#","# 02:00  추출  →  02:30  변환  →  03:00  적재","#   0 2 * * *  python extract.py","#  30 2 * * *  python transform.py   # ⚠️ 추출 성공 여부 확인 안 함","#   0 3 * * *  python load.py         # ⚠️ 변환 성공 여부 확인 안 함","","# 🔥 무엇이 잘못되나:","#   · 02:00 추출이 늦어지거나 실패해도 → 02:30 변환은 그대로 실행된다","#   · 변환은 \"어제 데이터\"로 돌아버리고, 오염이 하류로 번진다","#   · 실패해도 재시도 없음 → 다음 날 아침에야 발견","#   · \"지금 어느 단계?\"를 알려면 서버에 SSH 로그인해 로그 grep","","# 근본 원인: 크론은 \"작업들의 관계\"를 모른다.","#   추출·변환·적재는 사실 하나의 그래프(의존성)인데","#   크론에겐 그냥 3개의 독립된 시각일 뿐이다.","#","# 필요한 것: 태스크 사이의 의존성을 이해하고,","#   앞이 성공해야 뒤를 실행하고, 실패하면 재시도하고,","#   전체 상태를 한 화면에 보여주는 \"오케스트레이터\".","#   → 그것이 Apache Airflow 이고, 단위가 DAG 이다."],
+    "etl_dag.py (2)": ["# ② DAG: 태스크(노드) + 의존성(엣지)를 선언한다","from datetime import datetime","from airflow import DAG","from airflow.operators.empty import EmptyOperator","","with DAG(","    dag_id=\"etl_orders\",","    start_date=datetime(2024, 1, 1),","    schedule=\"0 2 * * *\",       # 매일 02:00 (스케줄)","    catchup=False,              # 밀린 과거분 백필 안 함","    tags=[\"dw\", \"etl\"],",") as dag:","    extract   = EmptyOperator(task_id=\"extract\")","    stage     = EmptyOperator(task_id=\"stage\")","    transform = EmptyOperator(task_id=\"transform\")","    load      = EmptyOperator(task_id=\"load\")","","    # 의존성 선언: >> 는 \"왼쪽이 성공해야 오른쪽 실행\"","    extract >> stage >> transform >> load","","# Airflow 가 이 그래프를 읽고 스스로 판단한다:","#   · extract 가 성공(state=success)해야 stage 를 큐에 넣는다","#   · 의존이 없는 태스크끼리는 병렬로 실행","#   · 사이클이 없으니(비순환) 실행은 반드시 종료된다","#","# catchup=True 였다면? start_date(1/1)부터 오늘까지","#   밀린 날짜만큼 DAG 실행을 자동 생성해 \"백필\"한다."],
+    "etl_dag.py (3)": ["# ③ 오퍼레이터: 태스크가 \"실제로 하는 일\"을 정한다","from airflow.decorators import task","from airflow.operators.bash import BashOperator","from airflow.sensors.filesystem import FileSensor","","# (a) 전통 방식 — PythonOperator 를 명시적으로 감싼다","from airflow.operators.python import PythonOperator","def _extract():","    return {\"rows\": 12000}          # 반환값은 XCom 에 저장","extract = PythonOperator(","    task_id=\"extract\", python_callable=_extract,",")","","# (b) TaskFlow API — @task 만 붙이면 함수가 곧 태스크","@task","def transform(payload: dict) -> int:","    \"\"\"앞 태스크의 XCom(payload)을 인자로 받는다.\"\"\"","    return payload[\"rows\"] * 2      # 다음 태스크로 XCom 전달","","# (c) 센서 — 외부 조건(파일 도착)을 기다리는 태스크","wait_csv = FileSensor(","    task_id=\"wait_for_csv\",","    filepath=\"/data/in/orders.csv\",","    poke_interval=60, mode=\"reschedule\",  # 60초마다 확인",")","","# (d) BashOperator — 셸 명령을 태스크로","notify = BashOperator(task_id=\"notify\", bash_command=\"echo done\")"],
+    "etl_dag.py (4)": ["# ④ 실행 모델: DAG 코드는 \"설계도\", 실행은 3역할이 나눈다","#","#   [Scheduler]  DAG 파싱 → 의존성 충족 태스크를 큐잉","#        │","#   [Executor]   Local / Celery / Kubernetes 로 워커에 배분","#        │","#   [Worker]     실제 태스크 코드를 실행","","# 태스크 인스턴스 상태 전이:","#   queued → running → success","#                   ↘ failed → up_for_retry → running ...","","# execution_date = \"논리적 실행일\" (실제 시각 아님!)","@task","def transform_dw(**context):","    # 2/1 새벽에 도는 실행이라도 ds 는 \"1/31\"","    ds = context[\"ds\"]              # 담당 데이터 구간의 날짜","    sql = f\"\"\"","        INSERT INTO dw.fact_orders","        SELECT * FROM stg.orders","        WHERE order_date = '{ds}'  -- 그날 파티션만","    \"\"\"","    return ds","","# 백필(III-2-2): 과거 execution_date 로 다시 돌리면","#   위 WHERE 가 그날 데이터만 정확히 재생성한다 → 멱등의 기반"],
+    "etl_dag.py (5)": ["# ⑤ 완성: 원천→스테이징→변환→적재, 멱등 + 파라미터화","from datetime import datetime, timedelta","from airflow import DAG","from airflow.decorators import task","from airflow.sensors.filesystem import FileSensor","","default_args = {","    \"retries\": 3,                       # 실패 시 3회 재시도","    \"retry_delay\": timedelta(minutes=5),","}","","with DAG(","    dag_id=\"etl_orders_daily\",","    start_date=datetime(2024, 1, 1),","    schedule=\"0 2 * * *\", catchup=False,","    default_args=default_args,",") as dag:","","    wait_csv = FileSensor(","        task_id=\"wait_for_csv\", filepath=\"/data/in/{{ ds }}.csv\",","        poke_interval=60, mode=\"reschedule\",","    )","","    @task","    def extract(): return {\"rows\": 12000}","","    @task","    def load_dw(ds=None):","        # 멱등: 그날 파티션을 지우고 다시 넣는다 (delete-insert)","        run(f\"DELETE FROM dw.fact_orders WHERE ds = '{ds}'\")","        run(f\"INSERT INTO dw.fact_orders SELECT * FROM stg WHERE ds='{ds}'\")","","    wait_csv >> extract() >> load_dw()","","# 설계 원칙: 작게 나누고(태스크 1개=1가지 일), 재시도 가능하게.","# ▶ 다음 장(IV-1-2): 이 DAG 가 실패하면? — 알림·재시도·복구"],
+  };
+
+  // 세계 좌표: 태스크는 y=0 줄에 왼쪽 위 → 오른쪽 아래로 선다
+  const TX = { S: -120, E: 0, St: 110, T: 220, L: 330 };
+  const ORDER = ['S', 'E', 'St', 'T', 'L'];
+  const HW = 32, TH = 44;                 // 태스크 상자 반폭, 높이
+  const DW_X = 410, CLK_Y = -100, SCH_Y = -192;
+  const top = (k) => [TX[k], 0, TH];
+  const R = {
+    clk: (k) => [[TX[k], CLK_Y + 17], [TX[k], -HW - 2]],
+    edge: (a, b) => [[TX[a] + HW, 0], [TX[b] - HW, 0]],
+    toDW: [[TX.L + HW, 0], [DW_X, 0]],
+    p31: [[TX.L + HW, 0], [DW_X - 4, 0], [DW_X - 4, 50]],
+    data: [[TX.E + HW, 0], [DW_X, 0]],
+    dataF: [[TX.S + HW, 0], [DW_X, 0]],
+    parse: [[-100, SCH_Y], [-40, SCH_Y]],
+    sched: [[20, SCH_Y], [62, SCH_Y]],
+    exec: [[156, SCH_Y], [196, SCH_Y]],
+    dispatch: [[220, -152], [220, -HW - 2]],
+    xcom: [[TX.E, -20, 52], [110, -110, 52], [TX.T, -20, 52]],
+    xcomUp: [[TX.E, -20, 52], [110, -110, 52]],
+    xcomDown: [[110, -110, 52], [TX.T, -20, 52]],
+  };
+  const TONE = { m: 'mute', q: 'user', r: 'app', o: 'ok', b: 'bad' };
+
+  const CRON = { nodes: 3, edges: 0, retries: 0, ds: null, p31: 20, q: 0, slots: 0, held: 0, fz: 70 };
+  const DAGV = { ...CRON, nodes: 4, edges: 3 };
+  const SENS = { ...DAGV, nodes: 5, edges: 4, slots: 1 };
+  const EXEC = { ...DAGV, q: 3, slots: 2 };
+  const FINAL = { ...DAGV, nodes: 3, edges: 2, retries: 3, ds: '1/31', fz: 6 };
+  const DAGN = ['E', 'St', 'T', 'L', 'dw', 'edges', 'dagfile', 'sched', 'parseLink'];
+  const SCHN = [...DAGN, 'queue', 'workers', 'execLinks', 'metadb'];
+
+  const S = {}; // 장면 손잡이 (run 에서 씀)
+
+  ISO.Lesson({
+    meta: {
+      topic: 'DW Pipeline', topicId: 'dw-pipeline', part: 'Part IV 오케스트레이션', id: 'IV-1-1', kick: 'Part IV · 오케스트레이션 · 챕터 1 / 4',
+      title: 'Airflow DAG 해부', sub: '크론표 세 줄은 왜 그래프 하나가 되어야 할까.',
+      chips: ['중급'], back: '../index.html', old: '../part4/IV-1-1.html', next: './IV-1-2.html',
+    },
+    hud: [
+      { k: 'nodes', label: '노드 · 태스크', fmt: 'int' },
+      { k: 'edges', label: '엣지 · 의존성', fmt: 'int', tone: (v) => (v < 0.5 ? 'bad' : 'good') },
+      { k: 'retries', label: '재시도', fmt: (v) => Math.round(v) + '<small>회</small>', tone: (v) => (v >= 1 ? 'good' : '') },
+      { k: 'ds', label: 'ds · 담당 날짜' },
+    ],
+    init: CRON,
+    viewBox: [-310, -240, 870, 545],
+    boardPos: 'bl',
+    legend: [['#e6e6e1', '대기'], ['#fde0a8', 'queued · 재시도 대기'], ['#c2d5f7', 'running'], ['#c5e9b7', 'success'], ['#f8bdbd', 'failed'], ['#a3e1d5', 'XCom 값']],
+    code: CODE,
+    learn: [['크론이 의존성을 모르는 이유', 2], ['DAG 선언과 스케줄러의 판단', 4], ['오퍼레이터 · XCom · 센서', 6], ['실행 모델, ds, 멱등 적재', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const lk = (id, paths, cls) => { const g = node(id, el('g', { class: 'n' }, L.link)); paths.forEach((p) => link(g, p, cls)); return g; };
+
+      // 연결선
+      link(L.link, R.toDW);
+      lk('edges', [R.edge('E', 'St'), R.edge('St', 'T'), R.edge('T', 'L')]);
+      lk('ghost', [R.edge('E', 'T'), R.edge('T', 'L')], 'dash');
+      lk('edgeS', [R.edge('S', 'E'), [[-218, 0], [TX.S - HW, 0]]]);
+      lk('edgeF', [[[TX.E + HW, 0], [TX.L - HW, 0]]]);
+      lk('cronLinks', ['E', 'T', 'L'].map((k) => R.clk(k)), 'dash');
+      lk('parseLink', [R.parse]);
+      lk('execLinks', [R.sched, R.exec, R.dispatch.map((p) => [...p])], null);
+      lk('xcomLinks', [[[TX.E + 10, -HW], [96, -96]], [[124, -96], [TX.T - 10, -HW]]], 'soft');
+
+      // 바닥 고리
+      spot('cron', [TX.T, CLK_Y + 40], 170); spot('dw', [455, 0], 100); spot('sched', [60, SCH_Y], 120);
+      spot('S', [TX.S - 60, 0], 90); spot('T', [TX.T, 0], 58); spot('L', [TX.L, 0], 58);
+
+      // 시계 (크론): 태스크마다 시각 하나
+      const clocks = node('clocks', el('g', { class: 'n' }, L.node));
+      ['E', 'T', 'L'].forEach((k) => cyl(clocks, { x: TX[k], y: CLK_Y, r: 17, h: 10, tone: 'user' }));
+
+      // DAG 파일 · 스케줄러 · 익스큐터 큐 · 워커
+      const dagfile = node('dagfile', el('g', { class: 'n' }, L.node));
+      box(dagfile, { x: -172, y: -216, w: 72, d: 48, h: 4, tone: 'mute' });
+      faceText(dagfile, { at: [-164, -186, 4], face: 'top', text: 'etl_dag.py', size: 10 });
+      node('sched', server(L.node, { x: -40, y: -222, w: 60, d: 60, h: 72, tone: 'app' }));
+      const queue = node('queue', el('g', { class: 'n' }, L.node));
+      box(queue, { x: 62, y: -204, w: 94, d: 24, h: 4, tone: 'mute' });
+      const qs = [];
+      for (let k = 0; k < 6; k++) qs.push(box(queue, { x: 67 + k * 15, y: -199, w: 11, d: 14, h: 9, tone: 'mute', z: 4, noShadow: true }));
+      const workers = node('workers', el('g', { class: 'n' }, L.node));
+      server(workers, { x: 197, y: -230, w: 46, d: 46, h: 54, tone: 'app' });
+      server(workers, { x: 257, y: -230, w: 46, d: 46, h: 54, tone: 'app' });
+      box(workers, { x: 192, y: -172, w: 116, d: 18, h: 4, tone: 'mute' });
+      const ws = [];
+      for (let k = 0; k < 4; k++) ws.push(box(workers, { x: 198 + k * 27, y: -168, w: 19, d: 10, h: 8, z: 4, tone: 'mute', noShadow: true }));
+      node('metadb', cyl(L.node, { x: 110, y: -110, r: 24, h: 40, tone: 'db', bands: [0.5] }));
+
+      // 센서의 수신함과 파일
+      const inbox = node('inbox', el('g', { class: 'n' }, L.node));
+      box(inbox, { x: -262, y: -28, w: 50, d: 56, h: 6, tone: 'mute' });
+      const fileG = node('file', el('g', { class: 'n' }, L.node));
+      const file = box(fileG, { x: -252, y: -16, w: 30, d: 32, h: 6, z: 70, tone: 'user' });
+
+      // 태스크 상자
+      const T = {};
+      const name = { S: 'wait_csv', E: 'extract', St: 'stage', T: 'transform', L: 'load' };
+      ORDER.forEach((k) => {
+        const g = node(k, el('g', { class: 'n' }, L.node));
+        T[k] = box(g, { x: TX[k] - HW, y: -HW, w: HW * 2, d: HW * 2, h: TH, tone: 'mute' });
+        faceText(g, { at: [TX[k] - HW + 6, HW, 16], face: 'left', text: name[k], size: 9 });
+      });
+
+      // DW: 날짜 파티션 세 칸 (1/31 이 앞)
+      const dw = node('dw', el('g', { class: 'n' }, L.node));
+      box(dw, { x: DW_X, y: -84, w: 92, d: 168, h: 6, tone: 'mute' });
+      const parts = [-76, -24, 28].map((y) => box(dw, { x: DW_X + 10, y, w: 72, d: 44, h: 20, z: 6, tone: 'db' }));
+      faceText(dw, { at: [DW_X + 16, -42, 26], face: 'top', text: '1/29', size: 10 });
+      faceText(dw, { at: [DW_X + 16, 10, 26], face: 'top', text: '1/30', size: 10 });
+      const dup = node('dup', el('g', { class: 'n' }, L.node));
+      box(dup, { x: DW_X + 10, y: 28, w: 72, d: 44, h: 20, z: 26, tone: 'bad', noShadow: true });
+
+      // 꼬리표
+      tag('c0', { at: [TX.E, CLK_Y, 10], text: '02:00', dx: 0, dy: -26, tone: 'mono' });
+      tag('c1', { at: [TX.T, CLK_Y, 10], text: '02:30', dx: 0, dy: -26, tone: 'mono' });
+      tag('c2', { at: [TX.L, CLK_Y, 10], text: '03:00', dx: 0, dy: -26, tone: 'mono' });
+      tag('crontab', { at: [TX.T + 16, CLK_Y, 10], text: '관계는 어디에도 없음', dx: 70, dy: -100, hand: true, tone: 'bad' });
+      tag('fail', { at: top('E'), text: '추출 실패', dx: -66, dy: -30, tone: 'bad' });
+      tag('stale', { at: top('T'), text: '어제 데이터로 변환', dx: -96, dy: -18, hand: true, tone: 'bad' });
+      tag('dirty', { at: [DW_X + 46, 50, 26], text: '1/31 오염', dx: 60, dy: 34, tone: 'bad' });
+      tag('graph', { at: [TX.St, 0, 0], text: '사실은 그래프', dx: -40, dy: 64, hand: true, tone: 'brand' });
+      tag('dagfile', { at: [-136, -192, 4], text: 'DAG 파일', dx: -56, dy: -22 });
+      tag('sched', { at: [-10, -192, 72], text: 'Scheduler', dx: -30, dy: -30, tone: 'brand' });
+      tag('schedule', { at: [-10, -192, 72], text: 'schedule 0 2 * * *', dx: 100, dy: -44, tone: 'mono' });
+      tag('edgesT', { at: [55, 0, 0], text: '>> 한 줄 = 엣지 3개', dx: 70, dy: -74, hand: true, tone: 'brand' });
+      tag('queued', { at: top('St'), text: 'success 뒤에 큐잉', dx: -70, dy: -50, hand: true, tone: 'brand' });
+      tag('opE', { at: top('E'), text: 'PythonOperator', dx: -70, dy: -26, tone: 'mono' });
+      tag('opT', { at: top('T'), text: '@task', dx: 54, dy: -10, tone: 'mono' });
+      tag('opS', { at: top('S'), text: 'FileSensor', dx: -96, dy: -6, tone: 'mono' });
+      tag('metadb', { at: [110, -110, 40], text: '메타DB', dx: -50, dy: -26 });
+      tag('xcom', { at: [110, -110, 52], text: '{"rows": 12000}', dx: 64, dy: -40, tone: 'brand mono' });
+      tag('poke', { at: [TX.S, 0, TH], text: '60초마다 확인', dx: 40, dy: -60, tone: 'mono' });
+      tag('mode', { at: [250, -170, 12], text: 'poke · 슬롯을 붙잡음', dx: 96, dy: -30, tone: 'bad' });
+      tag('inbox', { at: [-237, 28, 6], text: '/data/in', dx: -30, dy: 30, tone: 'mono' });
+      tag('exe', { at: [109, -192, 13], text: 'Executor', dx: 0, dy: -40 });
+      tag('wk', { at: [250, -200, 54], text: 'Worker', dx: 60, dy: -30 });
+      tag('tState', { at: top('T'), text: 'queued', dx: 70, dy: -36, tone: 'mono' });
+      tag('runAt', { at: [-10, -192, 72], text: '실행 2/1 02:00', dx: 90, dy: -44, tone: 'mono' });
+      tag('p31', { at: [DW_X + 46, 50, 26], text: 'ds = 1/31', dx: 60, dy: 34, tone: 'brand mono' });
+      tag('where', { at: [DW_X + 46, -50, 26], text: 'WHERE order_date = ds', dx: -20, dy: -76, tone: 'mono' });
+      tag('append', { at: [DW_X + 46, 50, 46], text: 'append → 1/31이 2배', dx: 70, dy: -30, tone: 'bad' });
+      tag('di', { at: [DW_X + 46, 50, 26], text: 'DELETE → INSERT', dx: -80, dy: 44, tone: 'brand mono' });
+      tag('retry', { at: top('L'), text: 'retries 3 · 5분', dx: 40, dy: -40, tone: 'mono' });
+      tag('tpl', { at: [-237, 0, 6], text: '/data/in/{{ ds }}.csv', dx: 10, dy: -64, tone: 'mono' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        clk0: { path: R.clk('E'), rate: 0.45, speed: 70, tone: 'user' },
+        clk1: { path: R.clk('T'), rate: 0.45, speed: 70, tone: 'user' },
+        clk2: { path: R.clk('L'), rate: 0.45, speed: 70, tone: 'user' },
+        data: { path: R.data, rate: 1.1, speed: 170, tone: 'user' },
+        dataF: { path: R.dataF, rate: 1.1, speed: 190, tone: 'user' },
+        parse: { path: R.parse, rate: 0.6, speed: 60, tone: 'mute' },
+        sched: { path: R.sched, rate: 0.9, speed: 70, tone: 'user' },
+        exec: { path: R.exec, rate: 0.9, speed: 70, tone: 'user' },
+        dispatch: { path: R.dispatch, rate: 0.9, speed: 120, tone: 'app' },
+        xcom: { path: R.xcom, rate: 0.6, speed: 160, tone: 'cache', front: true },
+        ds31: { path: R.p31, rate: 1, speed: 120, tone: 'cache' },
+      });
+
+      // run 에서 쓰는 손잡이
+      S.task = (k, c) => paint(T[k], TONE[c] || c);
+      S.part = (tone) => paint(parts[2], tone);
+      S.apply = (st, pt) => { ORDER.forEach((k, i) => S.task(k, (st || 'mmmmm')[i])); S.part(pt || 'db'); };
+
+      let lastStep = null, nq = -1, nw = '', p31 = -1, fz = -1;
+      return {
+        draw(v, dt, step) {
+          if (step !== lastStep) { lastStep = step; S.apply(step.st, step.pt); }
+          const q = Math.round(v.q);
+          if (q !== nq) { qs.forEach((b, k) => paint(b, k < q ? 'user' : 'mute')); nq = q; }
+          const w = Math.round(v.slots) + ':' + Math.round(v.held);
+          if (w !== nw) { const busy = Math.round(v.slots), held = Math.round(v.held); ws.forEach((b, k) => paint(b, k < held ? 'user' : k < busy ? 'app' : 'mute')); nw = w; }
+          const h = Math.max(0.5, v.p31);
+          if (Math.abs(h - p31) > 0.2) { reshape(parts[2], { h }); p31 = h; }
+          if (Math.abs(v.fz - fz) > 0.2) { reshape(file, { z: v.fz }); fz = v.fz; }
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '크론 세 줄', title: '크론표에는 시각만 적힌다',
+        body: ['추출 → 변환 → 적재를 크론으로 짜면 시각을 30분씩 띄워 적습니다. 02:00 추출, 02:30 변환, 03:00 적재입니다.', '크론표에 남는 것은 <b>몇 시에 무엇을 실행할지</b>뿐입니다. "변환은 추출 다음"이라는 관계는 사람 머릿속에만 있습니다.'],
+        code: ['etl_dag.py (1)', 1, 6, [3, 4, 5, 6]],
+        v: CRON, st: 'mmmmm', show: ['E', 'T', 'L', 'dw', 'clocks', 'cronLinks'], tags: ['c0', 'c1', 'c2', 'crontab'], spot: 'cron', flows: ['clk0', 'clk1', 'clk2'],
+        board: { h: 'crontab', l: ' 0 2 * * *  extract.py\n30 2 * * *  transform.py\n 0 3 * * *  load.py\n<span class="bad">앞 작업의 성공은 확인 안 함</span>' } },
+      { g: '문제', nm: '추출 실패', title: '추출이 죽어도 02:30은 온다',
+        body: ['02:00 추출이 늦어지거나 실패해도 크론은 모릅니다. 02:30이 되면 변환을 그대로 실행하고, 변환은 <b>어제 데이터</b>로 돕니다.', '오염된 결과가 DW까지 흘러갑니다. 자동 재시도도 없어 다음 날 아침에야 발견하고, 어디서 멈췄는지 보려면 서버에 SSH로 들어가 로그를 grep해야 합니다.'],
+        code: ['etl_dag.py (1)', 8, 12, [9, 10, 11, 12]],
+        v: CRON, st: 'mmmmm', show: ['E', 'T', 'L', 'dw', 'clocks', 'cronLinks'], tags: ['c0', 'c1', 'c2'], spot: null, flows: [],
+        board: { h: '크론이 놓치는 것', l: '실패 여부    <span class="bad">모름</span>\n자동 재시도  <span class="bad">없음</span>\n상태 확인    SSH + 로그 grep' },
+        run: async (api) => {
+          S.apply('mmmmm', 'db');
+          await api.wait(400);
+          api.burst([TX.E, CLK_Y, 10]);
+          await api.shoot({ path: R.clk('E'), tone: 'user', speed: 120 }); if (!api.alive()) return;
+          S.task('E', 'r'); await api.wait(700); if (!api.alive()) return;
+          S.task('E', 'b'); api.burst(top('E')); api.show('fail');
+          await api.wait(900); if (!api.alive()) return;
+          api.burst([TX.T, CLK_Y, 10]);
+          await api.shoot({ path: R.clk('T'), tone: 'user', speed: 120 }); if (!api.alive()) return;
+          S.task('T', 'r'); api.show('stale'); await api.wait(800); if (!api.alive()) return;
+          S.task('T', 'b');
+          await api.shoot({ path: R.edge('T', 'L'), tone: 'bad', speed: 140 }); if (!api.alive()) return;
+          api.burst([TX.L, CLK_Y, 10]);
+          S.task('L', 'r'); await api.wait(600); if (!api.alive()) return;
+          await api.shoot({ path: R.p31, tone: 'bad', speed: 140 }); if (!api.alive()) return;
+          S.task('L', 'b'); S.part('bad'); api.show('dirty');
+        } },
+      { g: '원리', nm: '관계를 모름', title: '문제는 관계를 적을 자리가 없다는 것',
+        body: ['추출·변환·적재는 사실 하나의 그래프입니다. 변환은 추출에, 적재는 변환에 기댑니다. 크론에게 셋은 서로 관계없는 시각 3개일 뿐입니다.', '설정 실수가 아니라 모델의 한계입니다. 의존성을 알고, 앞이 성공해야 뒤를 돌리고, 실패하면 재시도하고, 전체 상태를 한 화면에 보여 주는 <b>오케스트레이터</b>가 필요합니다.'],
+        call: ['핵심', '시각으로는 그래프를 지휘할 수 없습니다. Airflow는 이 그래프를 DAG로 적습니다.'],
+        code: ['etl_dag.py (1)', 14, 21, [14, 15, 16, 21]],
+        v: CRON, st: 'mbmbb', pt: 'bad', show: ['E', 'T', 'L', 'dw', 'clocks', 'ghost'], tags: ['c0', 'c1', 'c2', 'graph'], spot: null, flows: [],
+        board: { h: '오케스트레이터가 할 일', l: '1) 의존성을 안다\n2) 앞이 성공해야 뒤를 실행\n3) 실패하면 재시도\n4) 전체 상태를 한 화면에' } },
+      { g: '원리', nm: 'DAG 선언', title: '노드와 엣지를 선언한다',
+        body: ['DAG는 방향이 있고 사이클이 없는 그래프입니다. 태스크가 노드, 의존성이 엣지입니다. 시계 대신 <b>스케줄러</b>가 DAG 파일을 읽어 그래프를 압니다.', '<b>extract >> stage</b>는 "다음에 실행하라"는 명령이 아니라 "stage는 extract에 의존한다"는 선언입니다. catchup=False는 start_date부터 밀린 날짜만큼 실행을 한꺼번에 만들지 않겠다는 뜻입니다.'],
+        code: ['etl_dag.py (2)', 6, 19, [9, 10, 13, 14, 15, 16, 19]],
+        v: DAGV, st: 'mmmmm', show: DAGN, tags: ['sched', 'schedule', 'dagfile', 'edgesT'], spot: 'sched', flows: ['parse'],
+        board: { h: 'with DAG(...)', l: 'dag_id     etl_orders\nstart_date 2024-01-01\nschedule   <span class="hi">0 2 * * *</span>\ncatchup    False' } },
+      { g: '원리', nm: '스케줄러 판단', title: '앞이 성공해야 뒤가 큐에 들어간다',
+        body: ['스케줄러는 그래프를 보고 스스로 판단합니다. extract가 <b>success</b>가 되어야 stage를 큐에 넣고, 의존이 없는 태스크끼리는 병렬로 돌립니다.', '사이클이 없으니 실행은 반드시 끝납니다. 개발자는 관계만 그리고, 언제 무엇을 돌릴지는 스케줄러가 정합니다.'],
+        call: ['핵심', '크론은 시각을 보고, 스케줄러는 앞 태스크의 상태를 봅니다.'],
+        code: ['etl_dag.py (2)', 18, 27, [22, 23, 24]],
+        v: DAGV, st: 'mmmmm', show: DAGN, tags: ['sched', 'queued'], spot: null, flows: ['parse'],
+        board: { h: '태스크 하나의 길', l: '<span class="hi">queued</span> → running → <span class="ok">success</span>\n→ 다음 태스크를 큐에' },
+        run: async (api) => {
+          S.apply('mmmmm', 'db');
+          await api.wait(500);
+          for (let i = 1; i < ORDER.length; i++) {
+            const k = ORDER[i];
+            S.task(k, 'q'); await api.wait(350); if (!api.alive()) return;
+            S.task(k, 'r'); await api.wait(650); if (!api.alive()) return;
+            S.task(k, 'o'); api.burst(top(k), 'ok');
+            if (i < ORDER.length - 1) { await api.shoot({ path: R.edge(k, ORDER[i + 1]), tone: 'ok', speed: 140 }); if (!api.alive()) return; }
+          }
+          await api.shoot({ path: R.toDW, tone: 'ok', speed: 140 });
+        } },
+      { g: '해법', nm: '오퍼레이터', title: '노드 안에서 일하는 것은 오퍼레이터',
+        body: ['노드는 자리일 뿐이고, 그 안에서 할 일은 오퍼레이터가 정합니다. PythonOperator는 함수를, BashOperator는 셸 명령을 실행합니다. 요즘은 함수에 <b>@task</b>만 붙이는 TaskFlow API를 많이 씁니다.', 'return 값은 <b>XCom</b>으로 메타DB에 저장되어 다음 태스크의 인자로 들어갑니다. 그래서 작은 값만 넘기고, 큰 데이터는 S3 경로 같은 문자열만 넘깁니다.'],
+        code: ['etl_dag.py (3)', 6, 18, [8, 9, 10, 11, 15, 16, 17, 18]],
+        v: DAGV, st: 'mooom', show: [...DAGN, 'metadb', 'xcomLinks'], tags: ['opE', 'opT', 'metadb', 'xcom'], spot: null, flows: ['xcom', 'data'],
+        board: { h: 'XCom', l: 'extract → return {"rows": 12000}\n   ↓ 메타DB에 저장\ntransform(payload)\n   → payload["rows"] * 2' } },
+      { g: '해법', nm: '센서', title: '센서는 조건이 맞을 때까지 기다린다',
+        body: ['FileSensor는 파일이 도착할 때까지 기다리는 태스크입니다. "파일이 오면 시작"처럼 시각으로 적을 수 없던 조건이 그래프의 노드가 됩니다.', '60초마다 확인합니다. 기본 mode인 poke는 기다리는 내내 <b>워커 슬롯</b>을 붙잡고, mode="reschedule"은 확인 사이에 슬롯을 놓아 줍니다.'],
+        code: ['etl_dag.py (3)', 20, 28, [21, 22, 23, 24]],
+        v: SENS, st: 'qmmmm', show: [...DAGN, 'S', 'edgeS', 'inbox', 'file', 'workers'], tags: ['opS', 'poke', 'mode', 'inbox', 'wk'], spot: 'S', flows: [],
+        board: null,
+        run: async (api) => {
+          S.apply('qmmmm', 'db');
+          api.set({ fz: 70, held: 0 }, 1);
+          await api.wait(500);
+          S.task('S', 'r'); api.set({ held: 1 }, 1);
+          for (let i = 0; i < 2; i++) { api.burst([TX.S - 60, 0, 6], 'warn'); await api.wait(1100); if (!api.alive()) return; }
+          api.say('mode', 'reschedule · 슬롯 반납');
+          for (let i = 0; i < 2; i++) {
+            S.task('S', 'r'); api.set({ held: 1 }, 1); api.burst([TX.S - 60, 0, 6], 'warn'); await api.wait(600); if (!api.alive()) return;
+            S.task('S', 'q'); api.set({ held: 0 }, 1); await api.wait(700); if (!api.alive()) return;
+          }
+          api.set({ fz: 6 }, 700); await api.wait(800); if (!api.alive()) return;
+          S.task('S', 'r'); api.set({ held: 1 }, 1); api.burst([TX.S - 60, 0, 6], 'ok'); await api.wait(500); if (!api.alive()) return;
+          S.task('S', 'o'); api.set({ held: 0 }, 1);
+          await api.shoot({ path: R.edge('S', 'E'), tone: 'ok', speed: 120 }); if (!api.alive()) return;
+          S.task('E', 'q');
+        } },
+      { g: '원리', nm: '실행 모델', title: '스케줄러, 익스큐터, 워커가 나눠 맡는다',
+        body: ['DAG 파일은 설계도입니다. 스케줄러가 파일을 파싱해 의존성이 풀린 태스크를 큐에 넣고, <b>익스큐터</b>가 워커에 나눠 주고, 워커가 코드를 실행합니다.', '익스큐터는 규모에 맞춰 고릅니다. Local은 한 머신, Celery는 여러 워커, Kubernetes는 태스크마다 파드입니다. 실패한 태스크는 up_for_retry를 거쳐 다시 running이 됩니다.'],
+        code: ['etl_dag.py (4)', 1, 11, [3, 5, 7, 10, 11]],
+        v: EXEC, st: 'mooqm', show: SCHN, tags: ['sched', 'exe', 'wk', 'tState', 'metadb'], spot: 'T', flows: ['parse', 'sched', 'exec', 'dispatch'],
+        board: { h: '익스큐터 고르기', l: 'Local       한 머신 프로세스\nCelery      여러 워커에 분산\nKubernetes  태스크마다 파드' },
+        run: async (api) => {
+          S.apply('mooqm', 'db');
+          const seq = [['q', 'queued', 900], ['r', 'running', 1000], ['b', 'failed', 900], ['q', 'up_for_retry', 1200], ['r', 'running', 1000], ['o', 'success', 0]];
+          for (const [c, s, ms] of seq) {
+            S.task('T', c); api.say('tState', s);
+            if (c === 'b') api.burst(top('T'));
+            if (c === 'o') api.burst(top('T'), 'ok');
+            await api.wait(ms); if (!api.alive()) return;
+          }
+          await api.shoot({ path: R.edge('T', 'L'), tone: 'ok', speed: 140 }); if (!api.alive()) return;
+          S.task('L', 'q');
+        } },
+      { g: '주의', nm: 'ds', title: 'ds는 지금 시각이 아니다',
+        body: ['태스크는 context로 이번 실행의 정보를 받습니다. <b>ds</b>는 이 실행이 맡은 데이터 구간의 날짜입니다. Airflow 2에서 매일 02:00 DAG라면 2/1 새벽에 도는 실행의 ds는 1/31입니다.', 'SQL은 WHERE order_date = ds로 그날 파티션만 고릅니다. 날짜를 코드에 박지 않았으니 같은 코드로 과거 날짜도 다시 만듭니다.'],
+        call: ['주의', 'Airflow 3는 크론 문자열 schedule의 기본 시간표가 바뀌어, 따로 설정하지 않으면 ds가 실행한 날과 같아집니다.'],
+        code: ['etl_dag.py (4)', 13, 26, [16, 17, 21, 25, 26]],
+        v: { ...DAGV, ds: '1/31' }, st: 'moooo', pt: 'cache', show: DAGN, tags: ['runAt', 'p31', 'where'], spot: 'dw', flows: ['ds31', 'parse'],
+        board: { h: '두 날짜', l: '실행 시각  2/1 02:00\nds         <span class="hi">1/31</span>  ← 담당 구간\n→ 1/31 파티션만 다시 만든다' } },
+      { g: '해법', nm: '멱등 적재', title: '지우고 다시 넣으면 몇 번을 돌려도 같다',
+        body: ['재시도와 백필이 안전하려면 적재가 <b>멱등</b>이어야 합니다. 같은 ds로 여러 번 돌려도 결과가 같아야 합니다.', 'append로 짜면 재시도 한 번에 그날 매출이 두 배가 됩니다. 그래서 load_dw는 그날 파티션을 <b>DELETE 후 INSERT</b>합니다.'],
+        code: ['etl_dag.py (5)', 27, 31, [29, 30, 31]],
+        v: { ...DAGV, ds: '1/31' }, st: 'moooo', pt: 'cache', show: DAGN, tags: [], spot: 'dw', flows: [],
+        board: { h: '같은 ds로 두 번 실행', l: 'append        → <span class="bad">1/31 행이 2배</span>\ndelete-insert → <span class="ok">그대로</span>' },
+        run: async (api) => {
+          S.apply('moooo', 'cache');
+          api.set({ p31: 20 }, 1);
+          await api.wait(400);
+          S.task('L', 'r');
+          await api.shoot({ path: R.p31, tone: 'user', speed: 160 }); if (!api.alive()) return;
+          api.node('dup', true); api.show('append'); S.task('L', 'o');
+          await api.wait(1800); if (!api.alive()) return;
+          api.node('dup', false); api.hide('append'); api.show('di');
+          for (let i = 0; i < 2; i++) {
+            S.task('L', 'r');
+            api.set({ p31: 0 }, 500); await api.wait(600); if (!api.alive()) return;
+            await api.shoot({ path: R.p31, tone: 'user', speed: 160 }); if (!api.alive()) return;
+            api.set({ p31: 20 }, 500); await api.wait(600); if (!api.alive()) return;
+            S.task('L', 'o'); api.burst([DW_X + 46, 50, 26], 'ok');
+            await api.wait(500); if (!api.alive()) return;
+          }
+        } },
+      { g: '정리', nm: '완성 DAG', title: '센서 → 추출 → 적재, 재시도까지',
+        body: ['조각을 모으면 완성 DAG가 됩니다. default_args의 retries=3과 retry_delay 5분이 모든 태스크에 상속되고, 센서는 <b>{{ ds }}</b> 템플릿으로 그날 파일을 기다립니다.', 'wait_csv >> extract() >> load_dw() 한 줄로 셋이 이어집니다. 다음 장에서는 이 DAG가 실패했을 때의 알림·재시도·복구를 다룹니다.'],
+        call: ['정리', '멱등 태스크, {{ ds }} 파라미터화, 태스크 하나에 일 하나, retries 설정. 재시도할 수 있는 DAG의 조건입니다.'],
+        code: ['etl_dag.py (5)', 7, 33, [8, 9, 20, 30, 31, 33]],
+        v: FINAL, st: 'oommo', show: ['S', 'E', 'L', 'edgeS', 'edgeF', 'inbox', 'file', 'dw', 'dagfile', 'sched', 'parseLink'], tags: ['sched', 'tpl', 'retry', 'di'], spot: null, flows: ['dataF', 'parse'],
+        board: { h: 'default_args', l: 'retries      <span class="hi">3</span>\nretry_delay  5분\n센서 경로    /data/in/{{ ds }}.csv' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

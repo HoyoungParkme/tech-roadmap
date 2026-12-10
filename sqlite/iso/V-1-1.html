@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>앱 내장 / 백업·restore · SQLite</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* SQLite V-1-1. 앱 내장 / 백업·restore — 앱 프로세스 안의 SQLite, 페이지 더미로 그린 app.db·-wal, 오른쪽 백업 선반 */
+(() => {
+  const { el, box, server, cyl, link, paint, faceText, TONES } = ISO;
+
+  // 기존 챕터의 코드 (sqlite/part5/V-1-1.html 에서 그대로, migrate.py 21줄만 고침)
+  const CODE = {
+    "embed_app.py": ["# Step 1. 애플리케이션에 SQLite 품기 (파일 하나가 DB 전부)","import sqlite3","from pathlib import Path","","# 앱 데이터 폴더에 DB 파일 하나만 두면 끝 (서버·포트 없음)","DB_PATH = Path.home() / \".myapp\" / \"app.db\"","DB_PATH.parent.mkdir(parents=True, exist_ok=True)","","def get_conn() -> sqlite3.Connection:","    # 앱 프로세스 안에서 직접 파일을 연다","    conn = sqlite3.connect(DB_PATH)","    # 내장 앱 권장 PRAGMA (실무 기본 세팅)","    conn.execute(\"PRAGMA journal_mode = WAL;\")   # 동시 읽기+쓰기","    conn.execute(\"PRAGMA foreign_keys = ON;\")     # 무결성 강제","    conn.execute(\"PRAGMA busy_timeout = 5000;\")   # 잠금 5초 대기","    return conn","","# 최초 실행 시 스키마 생성 (앱에 스키마를 내장)","def init_schema(conn: sqlite3.Connection) -> None:","    conn.executescript(","        \"CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT, created REAL)\"","    )","","# 테스트는 파일 대신 메모리 DB — CI에서 격리·초고속","def get_test_conn() -> sqlite3.Connection:","    return sqlite3.connect(\":memory:\")","","# 배포: 실행 파일 + app.db 만 함께 두면 이동 가능","# 단, \"실행 중인 app.db\"를 그냥 복사하면 손상될 수 있다 (Step 2)"],
+    "unsafe-backup.sh": ["# Step 2. 하지 말아야 할 백업 — 실행 중 단순 파일 복사","","# 앱이 WAL 모드로 켜져 있으면 파일이 3개다","ls -la ~/.myapp/","#  app.db        <- 커밋된 페이지 (과거 시점일 수 있음)","#  app.db-wal    <- 최근 변경분 (아직 app.db 에 병합 안 됨)","#  app.db-shm    <- WAL 공유 메모리 인덱스","","# 위험 1) -wal 을 빼먹은 복사 → 최근 데이터 통째로 유실","cp ~/.myapp/app.db  /backup/backup.db      # BAD","","# 위험 2) 복사 도중 앱이 체크포인트/쓰기 → 페이지 불일치 손상","cp ~/.myapp/app.db* /backup/               # 여전히 BAD (원자성 없음)","#  → 파일별 복사 시점이 어긋나 db 와 wal 버전이 안 맞음","","# 위험 3) rsync 도 마찬가지 — 스냅샷의 원자성을 보장하지 못함","rsync -a ~/.myapp/app.db /backup/          # BAD (실행 중이면)","","# 복원해보면 무결성 검사에서 바로 드러난다","sqlite3 /backup/backup.db \"PRAGMA integrity_check;\"","#  → \"*** in database main ***\" 또는 \"database disk image is malformed\"","","# 결론: 실행 중 DB 는 \"파일\"이 아니라 \"살아있는 상태\"다.","#       SQLite 가 아는 방식(Step 3)으로 떠야 안전하다."],
+    "safe_backup.py": ["# Step 3. 안전한 백업 3종 (실행 중에도 OK)","import sqlite3","","# 방법 A) Online Backup API — 실행 중 안전 복사 + 진행률","def backup_online(src_path: str, dst_path: str) -> None:","    src = sqlite3.connect(src_path)","    dst = sqlite3.connect(dst_path)","    with dst:","        # pages=매 스텝 복사 페이지, 0 이하면 한 번에","        src.backup(dst, pages=100, progress=_report)","    dst.close()","    src.close()","","def _report(status: int, remaining: int, total: int) -> None:","    done = total - remaining","    print(\"backup\", done, \"/\", total, \"pages\")","","# 방법 B) VACUUM INTO — 조각 없는 단일 파일 스냅샷","def backup_vacuum(src_path: str, dst_path: str) -> None:","    conn = sqlite3.connect(src_path)","    # 새 파일로 통째로 다시 쓰며 조각(fragmentation) 제거","    conn.execute(\"VACUUM INTO ?\", (dst_path,))","    conn.close()","","# 방법 C) .backup (CLI) — 내부적으로 Backup API 사용","#   sqlite3 app.db \".backup /backup/snapshot.db\"","#   → 운영 크론잡·셸 스크립트에서 가장 간편","","# 실무 팁: 백업 파일명에 타임스탬프 + 즉시 무결성 검사(Step 4)","if __name__ == \"__main__\":","    backup_online(\"app.db\", \"snapshot.db\")","    backup_vacuum(\"app.db\", \"archive.db\")"],
+    "restore.sh": ["# Step 4. 복원(restore) + 무결성 검사 — 순서를 지켜라","set -euo pipefail","","APP_DB=~/.myapp/app.db","BACKUP=/backup/snapshot.db","","# 1) 앱 종료 (파일을 쓰는 프로세스가 없어야 안전)","systemctl --user stop myapp   # 또는 앱 정상 종료","","# 2) 복원 전에 백업 파일부터 검증 (깨진 백업 복원 방지)","sqlite3 \"$BACKUP\" \"PRAGMA integrity_check;\"","#   → ok 가 아니면 여기서 중단 (다른 백업 사용)","","# 3) 기존 WAL 잔여물 정리 후 파일 교체","rm -f \"${APP_DB}-wal\" \"${APP_DB}-shm\"","cp \"$BACKUP\" \"$APP_DB\"","","# 4) 복원 결과 재검증 (복원 후에도 반드시)","sqlite3 \"$APP_DB\" \"PRAGMA integrity_check;\"","sqlite3 \"$APP_DB\" \"PRAGMA foreign_key_check;\"","#   → 둘 다 비어있거나 ok 여야 신뢰 가능","","# 5) 앱 재기동","systemctl --user start myapp","","# 참고: 빠른 확인만 필요하면 quick_check (가벼운 검사)","sqlite3 \"$APP_DB\" \"PRAGMA quick_check;\""],
+    "migrate.py": ["# Step 5. 스키마 마이그레이션 — 백업 → 버전 순서대로","import sqlite3","","def current_version(conn: sqlite3.Connection) -> int:","    # user_version PRAGMA 로 스키마 버전을 관리 (0 이 초기값)","    return conn.execute(\"PRAGMA user_version;\").fetchone()[0]","","# 버전별 마이그레이션 (순서가 곧 정답 — 건너뛰기 금지)","MIGRATIONS = {","    1: \"ALTER TABLE notes ADD COLUMN pinned INTEGER DEFAULT 0;\",","    2: \"CREATE INDEX idx_notes_pinned ON notes(pinned);\",","    3: \"ALTER TABLE notes ADD COLUMN tag TEXT;\",","}","","def migrate(conn: sqlite3.Connection) -> None:","    v = current_version(conn)","    for target in sorted(MIGRATIONS):","        if target <= v:","            continue                     # 이미 적용됨 → 건너뜀","        with conn:                       # 트랜잭션: 실패 시 롤백","            conn.executescript(\"BEGIN; \" + MIGRATIONS[target])  # executescript 는 먼저 커밋하므로 BEGIN 을 직접","            conn.execute(\"PRAGMA user_version = \" + str(target))","        print(\"migrated to\", target)","","if __name__ == \"__main__\":","    conn = sqlite3.connect(\"app.db\")","    # 규칙 1) 마이그레이션 직전 반드시 백업","    conn.execute(\"VACUUM INTO ?\", (\"app.pre-migrate.db\",))","    # 규칙 2) 순서대로 올리고","    migrate(conn)","    # 규칙 3) 끝나면 검증","    print(conn.execute(\"PRAGMA integrity_check;\").fetchone()[0])"],
+  };
+
+  // 세계 좌표의 주요 위치와 경로
+  const SPINE = 440; // 백업 선반으로 갈라지는 세로 줄
+  const Y = { bk: -193, snap: -121, arch: -49, wal: -88, main: 10, mig: 79 };
+  const R = {
+    calls: [[15, Y.main], [260, Y.main]],
+    writes: [[15, Y.main], [200, Y.main], [200, Y.wal], [262, Y.wal]],
+    toBk: [[316, Y.main], [SPINE, Y.main], [SPINE, Y.bk], [556, Y.bk]],
+    walToBk: [[314, Y.wal], [SPINE, Y.wal], [SPINE, Y.bk], [556, Y.bk]],
+    toSnap: [[316, Y.main], [SPINE, Y.main], [SPINE, Y.snap], [556, Y.snap]],
+    walToSnap: [[314, Y.wal], [SPINE, Y.wal], [SPINE, Y.snap], [556, Y.snap]],
+    toArch: [[316, Y.main], [SPINE, Y.main], [SPINE, Y.arch], [556, Y.arch]],
+    restore: [[556, Y.snap], [SPINE, Y.snap], [SPINE, Y.main], [316, Y.main]],
+    mig: [[15, Y.main], [200, Y.main], [200, Y.mig], [340, Y.mig]],
+  };
+
+  // 수치 묶음: files·chk·uv 는 계기판, 나머지는 장면 상태
+  const BASE = { files: 1, chk: null, uv: 0, wal: 0, bk: 0, snap: 0, arch: 0, app: 1, lamp: 0 };
+  const LIVE = { ...BASE, files: 3, wal: 3 };
+  const SCENE = ['plate', 'app', 'lib', 'db', 'appLink'];
+  const FILES = [...SCENE, 'walTray', 'shm', 'walLink'];
+  const SHELF = [...FILES, 'shelf', 'shelfLinks', 'bkSlot', 'snapSlot', 'archSlot', 'bk', 'snap', 'arch'];
+  const RESTORE = [...SHELF, 'lamps'];
+  const MIG = [...SHELF, 'stairs', 'migLink'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'SQLite', topicId: 'sqlite', part: 'Part V 실전 활용', id: 'V-1-1', kick: 'Part V · 실전 활용 · 챕터 1 / 4',
+      title: '앱 내장 / 백업·restore', sub: '파일 하나가 데이터 전부인 DB는 어떻게 뜨고 어떻게 되돌릴까.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-1-1.html', next: './V-1-2.html',
+    },
+    hud: [
+      { k: 'files', label: 'DB 파일 수', fmt: 'int' },
+      { k: 'chk', label: 'integrity_check', fmt: (v) => String(v), tone: (v) => (v === 'ok' ? 'good' : v ? 'bad' : '') },
+      { k: 'uv', label: 'user_version', fmt: 'int' },
+    ],
+    init: BASE,
+    viewBox: [-250, -160, 1020, 490],
+    boardPos: 'tr',
+    legend: [['#c2d5f7', '앱의 호출'], ['#fde0a8', '최근 변경 (WAL)'], ['#d9ccf4', 'DB 페이지'], ['#c5e9b7', '응답 · 검사 통과'], ['#f8bdbd', '어긋난 페이지']],
+    code: CODE,
+    learn: [['SQLite가 앱 프로세스 안에 들어가는 방식', 0], ['실행 중 파일 복사가 백업이 아닌 이유', 3], ['Backup API와 VACUUM INTO로 안전하게 뜨기', 6], ['복원 순서와 user_version 마이그레이션', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 페이지 더미: 납작한 판을 쌓아 파일 하나를 그린다 (SQLite 파일 = 페이지 묶음)
+      const stack = (par, o) => {
+        const pages = [];
+        for (let k = 0; k < o.n; k++) pages.push(box(par, { x: o.x, y: o.y, w: o.w, d: o.d, h: 5, z: (o.z || 0) + k * 7, tone: o.tones ? o.tones(k) : o.tone, noShadow: k > 0 }));
+        return pages;
+      };
+
+      // 연결선
+      link(node('appLink', el('g', {}, L.link)), [[15, Y.main], [260, Y.main]]);
+      link(node('walLink', el('g', {}, L.link)), [[200, Y.main], [200, Y.wal], [262, Y.wal]]);
+      const sl = node('shelfLinks', el('g', {}, L.link));
+      link(sl, [[316, Y.main], [SPINE, Y.main], [SPINE, Y.bk]]); link(sl, [[314, Y.wal], [SPINE, Y.wal]]);
+      [Y.bk, Y.snap, Y.arch].forEach((y) => link(sl, [[SPINE, y], [556, y]], 'soft'));
+      link(node('migLink', el('g', {}, L.link)), [[200, Y.main], [200, Y.mig], [340, Y.mig]], 'soft');
+      [...L.link.children].forEach((g) => g.classList.add('n'));
+
+      // 바닥 강조 고리
+      spot('plate', [40, 10], 120); spot('db', [288, 10], 64); spot('wal', [300, -90], 60);
+      spot('bk', [581, Y.bk], 52); spot('snap', [581, Y.snap], 52); spot('arch', [581, Y.arch], 52);
+      spot('lamps', [36, 170], 120); spot('stairs', [384, 80], 62);
+
+      // 앱 프로세스: 바닥판 위에 앱과 sqlite3 라이브러리가 함께 있다
+      node('plate', box(L.node, { x: -85, y: -60, w: 250, d: 140, h: 4, tone: 'mute', noShadow: true }));
+      const app = node('app', server(L.node, { x: -55, y: -25, w: 70, d: 70, h: 82, tone: 'app' }));
+      const lib = node('lib', box(L.node, { x: 70, y: -12, w: 56, d: 50, h: 30, tone: 'db' }));
+      faceText(lib, { at: [76, 38, 11], face: 'left', text: 'sqlite3', size: 12 });
+      node('mem', cyl(L.node, { x: 98, y: 62, r: 15, h: 22, dash: true, cls: 'ghost' }));
+
+      // 복원 네 단계 받침
+      const lpG = node('lamps', el('g', { class: 'n' }, L.node));
+      const lamps = [0, 1, 2, 3].map((k) => { const b = box(lpG, { x: -80 + k * 64, y: 150, w: 48, d: 40, h: 6, tone: 'mute' }); faceText(b, { at: [-64 + k * 64, 162, 6], face: 'top', text: String(k + 1), size: 16 }); return b; });
+
+      // -wal 과 -shm
+      const walG = node('walTray', el('g', { class: 'n' }, L.node));
+      box(walG, { x: 262, y: -112, w: 52, d: 48, h: 3, tone: 'mute' });
+      const frames = stack(walG, { x: 262, y: -112, w: 52, d: 48, n: 4, z: 3, tone: 'user' });
+      // app.db: 페이지 8장
+      const dbG = node('db', el('g', { class: 'n' }, L.node));
+      stack(dbG, { x: 260, y: -18, w: 56, d: 56, n: 8, tone: 'db' });
+      node('shm', box(L.node, { x: 332, y: -104, w: 26, d: 26, h: 12, tone: 'mute' }));
+
+      // user_version 계단
+      const stG = node('stairs', el('g', { class: 'n' }, L.node));
+      const steps = [1, 2, 3].map((k) => { const b = box(stG, { x: 340 + (k - 1) * 30, y: 62, w: 28, d: 36, h: 16 * k, tone: 'mute' }); faceText(b, { at: [346 + (k - 1) * 30, 98, 3], face: 'left', text: 'v' + k, size: 11 }); return b; });
+
+      // 백업 선반과 사본 세 개
+      node('shelf', box(L.node, { x: 540, y: -230, w: 86, d: 216, h: 4, tone: 'mute', noShadow: true }));
+      const slot = (id, y, n) => node(id, box(L.node, { x: 556, y, w: 50, d: 46, h: n * 7, z: 4, dash: true, cls: 'ghost' }));
+      slot('bkSlot', -216, 11);
+      const bkG = node('bk', el('g', { class: 'n' }, L.node));
+      const bkP = stack(bkG, { x: 556, y: -216, w: 50, d: 46, n: 11, z: 4, tones: (k) => (k < 8 ? 'db' : 'user') });
+      slot('snapSlot', -144, 11);
+      const snG = node('snap', el('g', { class: 'n' }, L.node));
+      const snP = stack(snG, { x: 556, y: -144, w: 50, d: 46, n: 11, z: 4, tones: (k) => (k < 8 ? 'db' : 'user') });
+      slot('archSlot', -72, 9);
+      const arG = node('arch', el('g', { class: 'n' }, L.node));
+      const arP = stack(arG, { x: 556, y: -72, w: 50, d: 46, n: 9, z: 4, tones: (k) => (k < 7 ? 'db' : 'user') });
+
+      // 꼬리표
+      tag('proc', { at: [-85, 80, 4], text: '앱 프로세스 하나', dx: 10, dy: 50 });
+      tag('lib', { at: [98, 13, 30], text: 'sqlite3 라이브러리', dx: 30, dy: -78 });
+      tag('pragma', { at: [98, 13, 30], text: 'WAL · FK · busy 5000', dx: 30, dy: -78, tone: 'mono' });
+      tag('db', { at: [260, 24, 40], text: 'app.db', dx: -60, dy: 40, tone: 'mono' });
+      tag('path', { at: [288, 38, 10], text: '~/.myapp/app.db', dx: -20, dy: 62, tone: 'mono' });
+      tag('port', { at: [40, -40, 4], text: '포트 없음', dx: 30, dy: -120, hand: true, tone: 'brand' });
+      tag('mem', { at: [98, 62, 22], text: ':memory:', dx: -70, dy: 40, tone: 'brand mono' });
+      tag('schema', { at: [260, 24, 40], text: 'CREATE TABLE IF NOT EXISTS', dx: -60, dy: 70, tone: 'mono' });
+      tag('deploy', { at: [-55, 45, 30], text: '실행 파일 + app.db', dx: -40, dy: 70 });
+      tag('wal', { at: [288, -88, 24], text: 'app.db-wal · 최근 변경', dx: -70, dy: -56, tone: 'mono' });
+      tag('shm', { at: [358, -91, 12], text: 'app.db-shm', dx: 80, dy: -6, tone: 'mono' });
+      tag('bk', { at: [568, Y.bk, 80], text: 'backup.db', dx: -80, dy: -40, tone: 'mono' });
+      tag('lost', { at: [568, Y.bk + 23, 62], text: '최근 변경 빠짐', dx: -120, dy: 20, hand: true, tone: 'bad' });
+      tag('times', { at: [SPINE, -150, 0], text: 'T1 ≠ T2 ≠ T3', dx: -60, dy: -30, tone: 'bad mono' });
+      tag('rsync', { at: [SPINE, Y.main, 0], text: 'rsync도 같은 함정', dx: -40, dy: 60, tone: 'mute' });
+      tag('malformed', { at: [568, Y.bk, 80], text: 'disk image is malformed', dx: -60, dy: -54, tone: 'bad mono' });
+      tag('snap', { at: [581, Y.snap, 80], text: 'snapshot.db', dx: 96, dy: -6, tone: 'brand mono' });
+      tag('pages', { at: [SPINE, Y.snap, 0], text: 'pages=100씩', dx: -20, dy: 60, tone: 'mono' });
+      tag('arch', { at: [581, Y.arch, 66], text: 'archive.db · 조각 없음', dx: 96, dy: 18, tone: 'mono' });
+      tag('cli', { at: [600, -14, 4], text: '.backup  (Backup API)', dx: -130, dy: 14, tone: 'mute mono' });
+      tag('stop', { at: [-20, 10, 82], text: '앱 종료', dx: 60, dy: -40, tone: 'bad' });
+      tag('lamp', { at: [160, 190, 6], text: '1 앱 종료', dx: 80, dy: 20, tone: 'mono' });
+      tag('okChk', { at: [568, Y.snap, 80], text: 'integrity_check → ok', dx: -150, dy: -30, tone: 'brand mono' });
+      tag('fk', { at: [260, 24, 40], text: 'foreign_key_check → (빈 결과)', dx: 110, dy: 70, tone: 'brand mono' });
+      tag('quick', { at: [-20, 10, 82], text: 'quick_check', dx: 60, dy: -40, tone: 'mono' });
+      tag('uv', { at: [414, 80, 48], text: 'user_version = 0', dx: 100, dy: 10, tone: 'mono' });
+      tag('tx', { at: [200, Y.mig, 0], text: '버전마다 트랜잭션 하나', dx: -90, dy: 50 });
+      tag('pre', { at: [581, Y.arch, 66], text: 'app.pre-migrate.db', dx: 96, dy: 18, tone: 'brand mono' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        calls: { path: R.calls, rate: 1.2, speed: 200, tone: 'app', back: true, backTone: 'ok' },
+        writes: { path: R.writes, rate: 1, speed: 200, tone: 'user' },
+        restore: { path: R.restore, rate: 2, speed: 240, tone: 'db' },
+        mig: { path: R.mig, rate: 1, speed: 200, tone: 'app' },
+      });
+
+      // 매 프레임: 수치 → 장면
+      const last = {};
+      const changed = (k, val) => (last[k] === val ? false : ((last[k] = val), true));
+      return {
+        draw(v) {
+          const w = Math.round(v.wal);
+          if (changed('wal', w)) frames.forEach((f, k) => f.classList.toggle('off', k >= w));
+          // backup.db: 0 없음, 1 app.db 페이지만, 2 시점 어긋남, 3 malformed
+          const b = Math.round(v.bk);
+          if (changed('bk', b)) bkP.forEach((p, k) => {
+            p.classList.toggle('off', b === 0 || (b === 1 && k >= 8));
+            paint(p, b === 3 || (b === 2 && (k === 3 || k === 6 || k === 9)) ? 'bad' : k < 8 ? 'db' : 'user');
+          });
+          const s = Math.round(v.snap);
+          if (changed('snap', s)) snP.forEach((p, k) => p.classList.toggle('off', k >= s));
+          const a = Math.round(v.arch);
+          if (changed('arch', a)) arP.forEach((p) => p.classList.toggle('off', !a));
+          const up = v.app > 0.5;
+          if (changed('app', up)) { paint(app, up ? 'app' : 'mute'); app._led.style.opacity = up ? 1 : 0; }
+          const lp = Math.round(v.lamp);
+          if (changed('lamp', lp)) lamps.forEach((l, k) => paint(l, k < lp ? 'ok' : 'mute'));
+          const u = Math.round(v.uv);
+          if (changed('uv', u)) steps.forEach((st, k) => paint(st, k < u ? 'ok' : 'mute'));
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '서버 없는 DB', title: '데이터베이스가 앱 안에 들어간다',
+        body: ['SQLite는 서버가 아니라 <b>라이브러리</b>입니다. 앱과 같은 프로세스에서 함수 호출로 파일을 직접 읽고 씁니다. 별도 프로세스도, 포트도, 네트워크도 없습니다.', '준비는 경로 하나입니다. 앱 데이터 폴더에 <b>app.db</b> 파일을 두면 그 파일이 데이터베이스 전부입니다.'],
+        code: ['embed_app.py', 5, 11, [6, 7, 11]],
+        v: BASE, show: SCENE, tags: ['proc', 'lib', 'db', 'path', 'port'], spot: 'plate', flows: ['calls'],
+        board: { h: '준비 끝', l: 'DB_PATH = ~/.myapp/app.db\nconn = sqlite3.connect(DB_PATH)\n서버 · 포트 · 네트워크  <span class="ok">없음</span>' } },
+      { g: '원리', nm: '연결 세팅', title: '연결마다 세 줄, 스키마는 앱이 만든다',
+        body: ['연결을 열 때마다 PRAGMA 세 줄을 겁니다. <b>journal_mode=WAL</b>로 읽기와 쓰기가 서로 덜 막게 하고, foreign_keys=ON으로 참조 무결성을 켜고, busy_timeout=5000으로 잠금을 5초까지 기다립니다.', '스키마는 첫 실행 때 앱이 CREATE TABLE IF NOT EXISTS로 만듭니다. 테스트는 <b>:memory:</b>로 열어 파일 없이 격리합니다.'],
+        code: ['embed_app.py', 9, 26, [13, 14, 15, 20, 25]],
+        v: BASE, show: [...SCENE, 'mem'], tags: ['pragma', 'schema', 'mem'], spot: 'plate', flows: ['calls'],
+        board: { h: '내장 앱 기본값', l: 'journal_mode = WAL\nforeign_keys = ON\nbusy_timeout = 5000   (5초)\n테스트: connect(":memory:")' } },
+      { g: '문제', nm: '파일 세 개', title: '실행 중인 DB는 파일이 세 개다',
+        body: ['배포할 때는 실행 파일과 app.db만 옮기면 됩니다. 그런데 WAL 모드로 돌고 있는 앱 옆에는 파일이 <b>세 개</b> 있습니다.', '최근 커밋한 변경은 아직 app.db에 합쳐지지 않고 <b>app.db-wal</b>에 쌓입니다. app.db-shm은 WAL을 찾아보는 공유 메모리 인덱스입니다.'],
+        code: ['unsafe-backup.sh', 3, 7, [5, 6, 7]],
+        v: LIVE, show: FILES, tags: ['db', 'wal', 'shm', 'deploy'], spot: 'wal', flows: ['calls', 'writes'],
+        board: { h: 'ls -la ~/.myapp/', l: 'app.db      커밋된 페이지\napp.db-wal  <span class="hi">최근 변경 (병합 전)</span>\napp.db-shm  WAL 인덱스' } },
+      { g: '문제', nm: 'cp app.db', title: 'app.db만 복사하면 최근 변경이 빠진다',
+        body: ['가장 흔한 실수는 앱이 켜진 채 <b>cp app.db</b>를 하는 것입니다. 복사본에는 app.db의 페이지만 들어가고, -wal에 있던 최근 변경은 통째로 빠집니다.', '이 파일로 되돌리면 과거 시점의 반쪽 DB가 됩니다.'],
+        code: ['unsafe-backup.sh', 9, 10, [10]],
+        v: LIVE, show: SHELF, tags: ['db', 'wal', 'bk'], spot: 'bk', flows: ['calls', 'writes'],
+        board: { h: 'cp app.db /backup/backup.db', l: 'app.db      → 복사됨\napp.db-wal  → <span class="bad">빠짐</span>\n결과: 과거 시점의 반쪽' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let k = 0; k < 3; k++) { api.shoot({ path: R.toBk, tone: 'db', speed: 320 }); await api.wait(220); if (!api.alive()) return; }
+          await api.wait(900); if (!api.alive()) return;
+          api.set({ bk: 1 }, 200);
+          await api.wait(500); if (!api.alive()) return;
+          api.show('lost');
+        } },
+      { g: '문제', nm: '시점 어긋남', title: '세 파일을 다 떠도, rsync를 써도 같다',
+        body: ['cp app.db*로 세 파일을 다 복사해도 안전하지 않습니다. 파일을 하나씩 복사하는 사이에 앱이 쓰거나 체크포인트를 하면 db와 wal의 <b>시점이 어긋납니다</b>. OS 파일 복사에는 원자성이 없습니다.', 'rsync도 전송 도구일 뿐 트랜잭션 경계를 모릅니다. 실행 중이면 결과는 같습니다.'],
+        code: ['unsafe-backup.sh', 12, 17, [13, 14, 17]],
+        v: LIVE, show: SHELF, tags: ['bk', 'wal', 'rsync'], spot: 'bk', flows: ['calls'],
+        board: { h: 'cp app.db* /backup/', l: 'app.db      복사 시점 T1\napp.db-wal  복사 시점 T2\napp.db-shm  복사 시점 T3\n→ <span class="bad">db와 wal 버전이 안 맞음</span>' },
+        run: async (api) => {
+          api.set({ bk: 0, wal: 3 }, 100);
+          await api.wait(400);
+          for (let k = 0; k < 3; k++) { api.shoot({ path: R.toBk, tone: 'db', speed: 320 }); await api.wait(220); if (!api.alive()) return; }
+          await api.wait(700); if (!api.alive()) return;
+          await api.shoot({ path: R.writes, tone: 'user', speed: 320 }); if (!api.alive()) return;
+          api.set({ wal: 4 }, 100);
+          await api.wait(300); if (!api.alive()) return;
+          await api.shoot({ path: R.walToBk, tone: 'user', speed: 320 }); if (!api.alive()) return;
+          api.set({ bk: 2 }, 200);
+          api.show('times');
+        } },
+      { g: '주의', nm: '무결성 검사', title: '검사를 돌려야 깨진 게 드러난다',
+        body: ['복사본에 PRAGMA integrity_check를 돌리면 "*** in database main ***"나 <b>database disk image is malformed</b>가 나옵니다.', '문제는 이걸 복원하는 날에야 안다는 점입니다. 실행 중인 DB는 파일이 아니라 살아 있는 상태입니다.'],
+        call: ['핵심', '실행 중 단순 복사는 백업이 아닙니다. SQLite가 아는 방식으로 떠야 합니다.'],
+        code: ['unsafe-backup.sh', 19, 24, [20, 21, 23]],
+        v: { ...LIVE, wal: 4, bk: 3, chk: 'malformed' }, show: SHELF, tags: ['malformed', 'wal'], spot: 'bk', flows: ['calls'],
+        board: { h: 'sqlite3 backup.db "PRAGMA integrity_check;"', l: '<span class="bad">*** in database main ***</span>\n또는\n<span class="bad">database disk image is malformed</span>' } },
+      { g: '해법', nm: 'Backup API', title: 'Online Backup API는 페이지를 직접 옮긴다',
+        body: ['Python의 <b>src.backup(dst)</b>는 파일이 아니라 두 연결을 상대합니다. SQLite가 잠금을 조율하며 페이지를 옮기므로 -wal에 있던 변경도 사본에 들어갑니다.', 'pages=100이면 100페이지씩 나눠 옮기고, progress 콜백으로 남은 페이지 수를 받습니다. 앱이 켜져 있어도 일관된 사본이 나옵니다.'],
+        code: ['safe_backup.py', 4, 16, [6, 7, 10, 14, 15, 16]],
+        v: { ...LIVE, bk: 0, chk: null }, show: SHELF, tags: ['snap', 'pages', 'wal'], spot: 'snap', flows: ['calls', 'writes'],
+        board: { h: 'Online Backup API', l: 'src.backup(dst, pages=100)\n앱은 계속 돈다\n_report(status, remaining, total)\n→ <span class="ok">그 순간의 완전한 사본</span>' },
+        run: async (api) => {
+          api.set({ snap: 0 }, 100);
+          await api.wait(500);
+          for (let k = 1; k <= 11; k++) {
+            await api.shoot({ path: k > 8 ? R.walToSnap : R.toSnap, tone: k > 8 ? 'user' : 'db', speed: 420 }); if (!api.alive()) return;
+            api.set({ snap: k }, 120);
+          }
+        } },
+      { g: '해법', nm: 'VACUUM INTO', title: 'VACUUM INTO와 .backup 한 줄',
+        body: ['<b>VACUUM INTO</b>는 DB를 새 파일에 통째로 다시 쓰면서 조각을 없앱니다. 결과가 작고 깔끔해 아카이브나 배포용 사본에 맞습니다. 대상 파일이 이미 있으면 실패하니 새 이름을 줍니다.', '셸에서는 .backup 한 줄이면 됩니다. 내부적으로 Backup API를 쓰므로 크론잡에 편합니다.'],
+        code: ['safe_backup.py', 18, 32, [22, 26, 27]],
+        v: { ...LIVE, snap: 11, arch: 1 }, show: SHELF, tags: ['snap', 'arch', 'cli'], spot: 'arch', flows: ['calls', 'writes'],
+        board: { h: '안전한 방법 셋', l: 'Backup API   실행 중 · 진행률\nVACUUM INTO  조각 없는 사본\n.backup      셸 한 줄\n→ 셋 다 <span class="ok">트랜잭션 일관성</span>' } },
+      { g: '해법', nm: '복원 순서', title: '복원: 멈추고, 검사하고, 바꾼다',
+        body: ['복원은 앱을 멈추는 데서 시작합니다. 켜진 채 파일을 바꾸면 잠금과 캐시가 꼬여 또 손상됩니다.', '그다음 <b>백업 파일부터</b> integrity_check로 검사하고, ok가 아니면 다른 백업을 씁니다. 통과하면 옛 -wal과 -shm을 지우고 사본을 app.db 자리에 놓습니다. 옛 WAL을 남기면 새 파일 위에 과거 기록이 덧씌워집니다.'],
+        code: ['restore.sh', 4, 16, [8, 11, 15, 16]],
+        v: { ...LIVE, snap: 11, arch: 1, wal: 3 }, say: { lamp: '1 앱 종료' }, show: RESTORE, tags: ['lamp'], spot: 'lamps', flows: [],
+        board: { h: 'restore.sh', l: '1) systemctl --user stop myapp\n2) integrity_check  (백업 파일)\n3) rm -f app.db-wal app.db-shm\n   cp snapshot.db app.db' },
+        run: async (api) => {
+          await api.wait(600);
+          api.set({ app: 0, lamp: 1 }, 200); api.show('stop');
+          await api.wait(1400); if (!api.alive()) return;
+          api.say('lamp', '2 백업 검사'); api.burst([581, Y.snap, 80], 'ok');
+          api.set({ chk: 'ok', lamp: 2 }, 200); api.show('okChk');
+          await api.wait(1600); if (!api.alive()) return;
+          api.say('lamp', '3 정리 · 교체'); api.node('walTray', false); api.node('shm', false); api.node('walLink', false);
+          api.set({ files: 1, lamp: 3 }, 200);
+          await api.wait(700); if (!api.alive()) return;
+          for (let k = 0; k < 4; k++) { api.shoot({ path: R.restore, tone: 'db', speed: 340 }); await api.wait(200); if (!api.alive()) return; }
+        } },
+      { g: '결과', nm: '재검사', title: '복원본을 다시 검사하고 켠다',
+        body: ['교체 과정도 실패할 수 있으니 복원본을 따로 검사합니다. integrity_check는 ok, <b>foreign_key_check</b>는 빈 결과가 나와야 합니다.', '그다음 앱을 다시 켭니다. 평소의 가벼운 점검은 quick_check로 돌립니다.'],
+        call: ['핵심', '검사를 통과하기 전에는 복원이 끝난 게 아닙니다.'],
+        code: ['restore.sh', 18, 27, [19, 20, 24, 27]],
+        v: { ...LIVE, snap: 11, arch: 1, wal: 0, files: 1, lamp: 4, chk: 'ok' }, say: { lamp: '4 복원본 재검사' }, show: RESTORE.filter((id) => !['shm', 'walTray', 'walLink'].includes(id)), tags: ['lamp', 'fk', 'quick'], spot: 'db', flows: ['calls'],
+        board: { h: '복원본 검사', l: 'integrity_check   → <span class="ok">ok</span>\nforeign_key_check → <span class="ok">(빈 결과)</span>\nsystemctl --user start myapp' } },
+      { g: '정리', nm: '스키마 버전', title: 'user_version으로 스키마 버전을 센다',
+        body: ['스키마를 바꿀 때는 PRAGMA <b>user_version</b>에 버전을 적습니다. 처음 값은 0입니다. 버전별 SQL을 1, 2, 3 순서로 두고 현재 버전 이하는 건너뛰니, 몇 번을 돌려도 결과가 같습니다.', '버전 하나는 트랜잭션 하나로 올립니다. Python의 executescript는 열린 트랜잭션을 먼저 커밋하므로 BEGIN을 앞에 붙여 직접 엽니다.'],
+        code: ['migrate.py', 4, 23, [6, 9, 10, 11, 17, 18, 20, 21, 22]],
+        v: { ...LIVE, snap: 11, arch: 1, uv: 0 }, say: { uv: 'user_version = 0' }, show: MIG, tags: ['uv', 'tx'], spot: 'stairs', flows: ['calls'],
+        board: { h: '한 버전 = 한 트랜잭션', l: 'BEGIN\n  ALTER TABLE notes …\n  PRAGMA user_version = 1\nCOMMIT   <span class="hi">실패하면 둘 다 롤백</span>' },
+        run: async (api) => {
+          await api.wait(600);
+          for (let k = 1; k <= 3; k++) {
+            await api.shoot({ path: R.mig, tone: 'app', speed: 360 }); if (!api.alive()) return;
+            api.set({ uv: k }, 300); api.say('uv', 'user_version = ' + k); api.burst([354 + (k - 1) * 30, 80, 16 * k], 'ok');
+            await api.wait(600); if (!api.alive()) return;
+          }
+        } },
+      { g: '정리', nm: '백업 먼저', title: '백업 없는 배포는 없다',
+        body: ['마이그레이션 직전에 VACUUM INTO로 <b>app.pre-migrate.db</b>를 뜨고, 순서대로 올리고, 끝나면 integrity_check로 확인합니다.', '데이터를 날리는 함정은 넷입니다. 실행 중 단순 복사, -wal 누락, 마이그레이션 순서 꼬임, 백업 검증 생략. 모두 SQLite가 아는 백업 방식과 검사 한 줄로 막습니다.'],
+        call: ['정리', '백업은 뜨는 것보다 복원해서 검증하는 것이 진짜입니다.'],
+        code: ['migrate.py', 25, 32, [27, 29, 31]],
+        v: { ...LIVE, snap: 11, arch: 1, uv: 3, chk: 'ok' }, say: { uv: 'user_version = 3' }, show: MIG, tags: ['pre', 'uv', 'snap'], spot: 'arch', flows: ['calls', 'writes'],
+        board: { h: '데이터를 날리는 함정 넷', l: '실행 중 cp → <span class="bad">페이지 불일치</span>\n-wal 누락  → <span class="bad">최근 변경 유실</span>\n순서 꼬임  → <span class="bad">되돌리기 불가</span>\n검증 생략  → <span class="bad">복원 때 발견</span>' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
