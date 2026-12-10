@@ -312,7 +312,7 @@
     /* 루프와 조작 */
     let last = now();
     function loop(t) {
-      const dt = Math.min(0.05, (t - last) / 1000); last = t;
+      const dt = Math.max(0, Math.min(0.05, (t - last) / 1000)) || 0; last = t; // 첫 프레임 시각이 last 보다 앞서 음수가 나오는 일을 막는다
       V.tick(t);
       if (!paused) F.tick(dt);
       draw(paused ? 0 : dt);
