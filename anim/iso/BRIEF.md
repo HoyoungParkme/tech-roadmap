@@ -90,3 +90,5 @@
 ## 사이트에 붙이기
 - 주제 페이지 `<주제>/index.html` 의 `window.TOPIC` 항목 `file` 을 `./iso/<ID>.html` 로 바꾼다 (`scripts/to_topic.py` 를 다시 돌려도 유지된다).
 - `meta.topicId` 를 주면 마지막 단계에 닿을 때 주제 페이지 진도(trn-read-<주제>)에 완료로 기록된다.
+
+- 꺾쇠: meta.title·sub, 단계 title·nm 은 글자로 들어간다(`defineProps<T>` 그대로 써도 됨). learn·board `l`·code 해설처럼 HTML로 들어가는 칸에서는 `&lt;` 로 쓴다.

@@ -57,6 +57,8 @@
     check: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg>',
   };
   const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  // 제목·단계 이름: 꺾쇠를 그대로 써도, 미리 &lt; 로 써도 같은 글자로 보이게 한 번 풀고 다시 막는다
+  const escT = (t) => esc(String(t).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
 
   ISO.Lesson = function (C) {
     const M = C.meta;
@@ -73,12 +75,12 @@
   <section class="iso-left">
     <div class="pf-card stagecard">
       <div class="head">
-        <div><div class="kick">${M.kick || M.part}</div><h1>${M.title}</h1><p class="sub">${M.sub || ''}</p></div>
+        <div><div class="kick">${M.kick || M.part}</div><h1>${escT(M.title)}</h1><p class="sub">${escT(M.sub || '')}</p></div>
         <div class="chips">${(M.chips || []).map((c, i) => `<span class="pf-chip ${i ? 'brand' : ''}">${c}</span>`).join('')}<span class="pf-chip brand">${C.steps.length}단계</span></div>
       </div>
       <div class="hud" id="hud" style="--hud-n:${(C.hud || []).length}">${(C.hud || []).map((h) => `<div class="hc" data-k="${h.k}"><div class="k">${h.label}</div><div class="v"></div></div>`).join('')}</div>
       <div class="stage" id="stage">
-        <svg id="svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${esc(M.title)} 장면"></svg>
+        <svg id="svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${escT(M.title)} 장면"></svg>
         <div class="board off pos-${C.boardPos || 'bl'}" id="board"></div>
         <div class="tools">
           <button class="tbtn" id="replay" title="이 단계 다시 보기 (R)" aria-label="이 단계 다시 보기">${ICON.replay}</button>
@@ -175,13 +177,13 @@
       const next = C.steps[i + 1];
       narr.innerHTML = `
         <div class="nr-top"><span class="nr-count">${i + 1} / ${C.steps.length}</span><span class="nr-tag ${s.g}">${s.g}</span></div>
-        <h2>${s.title}</h2>
+        <h2>${escT(s.title)}</h2>
         <div class="nr-body">${s.body.map((p) => `<p>${p}</p>`).join('')}</div>
         ${s.call ? `<div class="nr-call ${s.call[0]}"><b>${s.call[0]}</b>${s.call[1]}</div>` : ''}
         ${codeHtml}
         <div class="nr-nav">
           <button class="pf-btn" id="prev" ${i === 0 ? 'disabled' : ''}>← 이전</button>
-          <button class="pf-btn primary" id="next">${next ? `<span>다음: ${next.nm}</span><span>→</span>` : `<span>${M.next ? '다음 챕터' : '처음으로'}</span><span>→</span>`}</button>
+          <button class="pf-btn primary" id="next">${next ? `<span>다음: ${escT(next.nm)}</span><span>→</span>` : `<span>${M.next ? '다음 챕터' : '처음으로'}</span><span>→</span>`}</button>
         </div>
         <div class="nr-keys"><kbd>←</kbd> <kbd>→</kbd> 단계 · <kbd>R</kbd> 다시 보기 · <kbd>Space</kbd> 흐름 멈춤</div>`;
       const d = narr.querySelector('details');
@@ -191,7 +193,7 @@
     }
 
     const rail = document.getElementById('rail');
-    rail.innerHTML = C.steps.map((s, i) => `<li><button aria-label="${i + 1}단계 ${s.nm}">${i + 1}</button><span class="nm">${s.nm}</span></li>`).join('');
+    rail.innerHTML = C.steps.map((s, i) => `<li><button aria-label="${i + 1}단계 ${escT(s.nm)}">${i + 1}</button><span class="nm">${escT(s.nm)}</span></li>`).join('');
     [...rail.querySelectorAll('button')].forEach((b, i) => (b.onclick = () => go(i)));
     const learn = document.getElementById('learn');
     learn.innerHTML = (C.learn || []).map(([t]) => `<li><span class="c">${ICON.check}</span>${t}</li>`).join('');
