@@ -303,7 +303,7 @@
 
   /* 옮길 수 있는 묶음: 안에 부품을 그리고 m.to(dx, dy, dz) 로 세계 좌표만큼 옮긴다 (CSS 등장 효과와 겹치지 않게 안쪽 g 에 건다) */
   function mover(par, cls) {
-    const outer = el('g', { class: cls || '' }, par), g = el('g', {}, outer);
+    const outer = el('g', { class: cls == null ? 'n' : cls }, par), g = el('g', {}, outer);
     g.pos = [0, 0, 0];
     g.to = (dx = 0, dy = 0, dz = 0) => { g.pos = [dx, dy, dz]; const [x, y] = P(dx, dy, dz); g.setAttribute('transform', `translate(${x.toFixed(1)},${y.toFixed(1)})`); };
     g.outer = outer;

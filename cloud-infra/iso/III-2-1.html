@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Queue / Pub-Sub · Cloud Infrastructure</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Cloud Infrastructure III-2-1. Queue / Pub-Sub — SQS 큐와 DLQ, Pub/Sub 토픽, FIFO 큐 세 구역을 카메라로 옮겨 다닌다 */
+(() => {
+  const { el, box, server, cyl, pawn, link, label, paint, dashed, faceText } = ISO;
+
+  // 기존 챕터의 코드 (cloud-infra/part3/III-2-1.html 에서. 사실 오류는 같은 줄에서 고침)
+  const CODE = {
+    "sqs_queue.tf": ["# Terraform — SQS Standard Queue (1:1 소비)","resource \"aws_sqs_queue\" \"orders\" {","  name                       = \"orders-queue\"","  visibility_timeout_seconds = 60      # 워커 처리 시간","  message_retention_seconds  = 345600  # 4일 보관","  receive_wait_time_seconds  = 20      # Long polling","}","","# 흐름 — 1 Producer ──► [Queue] ──► 1 Worker (msg마다)","#","#   Producer ──► [SQS] ──► Worker A  (msg-1, VT=60s lock)","#                       ├► Worker B  (msg-2, VT=60s lock)","#                       └► Worker C  (idle, msg-3 대기)","#","# Worker가 처리 도중 죽으면?","#   → VT 만료 후 다른 워커에게 자동 재배달","# 사용처: 주문 처리, 영상 인코딩, 이메일 발송 등","# 특징: 트래픽 스파이크를 큐가 흡수 → 워커는 자기 속도로 소비"],
+    "pubsub_topic.tf": ["# GCP Pub/Sub — Topic 1개 + Subscription N개","resource \"google_pubsub_topic\" \"order_events\" {","  name = \"order-events\"","}","","resource \"google_pubsub_subscription\" \"billing_sub\" {","  name  = \"billing-sub\"","  topic = google_pubsub_topic.order_events.name","  ack_deadline_seconds = 30","}","","resource \"google_pubsub_subscription\" \"inventory_sub\" {","  name  = \"inventory-sub\"","  topic = google_pubsub_topic.order_events.name","  ack_deadline_seconds = 30","}","","resource \"google_pubsub_subscription\" \"notify_sub\" {","  name  = \"notify-sub\"","  topic = google_pubsub_topic.order_events.name","  push_config {                         # push 방식","    push_endpoint = \"https://notify.run.app/events\"","  }","}","","# 흐름 — 1 Publish = N Subscriber 모두 사본 수신","#                   ┌─► billing-sub   ─► 결제","#   Publisher ─► Topic ─► inventory-sub ─► 재고","#                   └─► notify-sub    ─► 알림 (push)","#","# AWS: SNS(Topic) + SQS(Sub) 조합","# Azure: Service Bus Topics"],
+    "dlq.tf": ["# Terraform — 본 큐 + DLQ 한 쌍 (redrive 설정)","resource \"aws_sqs_queue\" \"orders_dlq\" {","  name                      = \"orders-dlq\"","  message_retention_seconds = 1209600  # 14일","}","","resource \"aws_sqs_queue\" \"orders\" {","  name                       = \"orders-queue\"","  visibility_timeout_seconds = 60","","  redrive_policy = jsonencode({","    deadLetterTargetArn = aws_sqs_queue.orders_dlq.arn","    maxReceiveCount     = 3   # 3회 실패 후 DLQ로","  })","}","","# CloudWatch Alarm — DLQ 메시지 발생 시 알람 (dimensions·period·evaluation_periods 생략)","resource \"aws_cloudwatch_metric_alarm\" \"dlq_alarm\" {","  alarm_name          = \"orders-dlq-not-empty\"","  metric_name         = \"ApproximateNumberOfMessagesVisible\"","  namespace           = \"AWS/SQS\"","  threshold           = 1","  comparison_operator = \"GreaterThanOrEqualToThreshold\"","  alarm_actions       = [aws_sns_topic.oncall.arn]","}","","# 흐름 — 독성 메시지 차단","#   msg-X ─► [orders] ─► Worker (3회 실패)","#                     └► [orders-dlq] (격리) ─► 알람"],
+    "publish_fifo.py": ["# boto3 — SQS FIFO publish (그룹 ID + dedup ID)","import boto3","import json","# uuid4 는 쓰지 않는다 — 재시도마다 ID가 바뀌면 dedup 이 안 된다","","sqs = boto3.client(\"sqs\", region_name=\"ap-northeast-2\")","QUEUE_URL = \"https://sqs.../orders.fifo\"","","def publish_order_event(user_id: str, event: dict) -> None:","    \"\"\"주문 이벤트를 FIFO 큐에 발행한다.","","    Args:","        user_id: MessageGroupId — 그룹 내 순서 보장","        event:   payload (created/paid/shipped 등)","    \"\"\"","    sqs.send_message(","        QueueUrl=QUEUE_URL,","        MessageBody=json.dumps(event),","        MessageGroupId=user_id,                   # 순서 단위","        MessageDeduplicationId=f\"{user_id}:{event['type']}\",  # 같은 이벤트 = 같은 ID → 5분 dedup","    )","","# 같은 user는 created → paid → shipped 순서 보장","publish_order_event(\"user-42\", {\"type\": \"created\"})","publish_order_event(\"user-42\", {\"type\": \"paid\"})","publish_order_event(\"user-42\", {\"type\": \"shipped\"})","","# 다른 user는 다른 그룹 → 병렬 처리 가능","publish_order_event(\"user-99\", {\"type\": \"created\"})","","# 그룹 설계 팁","#   - 너무 크게(예: \"global\") → 병렬도 0","#   - 보통 user_id / order_id / device_id 단위"],
+  };
+
+  const VB = [150, -60, 960, 459];
+  const V_Q = [-330, -210, 800, 383];
+  const V_PS = [356, 40, 800, 383];
+  const V_FF = [800, 104, 680, 325];
+
+  // SQS 구역
+  const SX = [100, 72, 44, 16, -12, -40, -68, -96]; // 큐 칸 (0 이 맨 앞)
+  const WY = { A: -110, B: -20, C: 70 };
+  const R = {
+    in: [[-178, -20], [-104, -20]],
+    A: [[120, -20], [170, -20], [170, -110], [212, -110]],
+    B: [[120, -20], [212, -20]],
+    C: [[120, -20], [170, -20], [170, 70], [212, 70]],
+    redrive: [[100, -44], [100, -96], [56, -96], [56, -136]],
+    alarm: [[90, -156], [150, -156], [150, -218]],
+  };
+  // Pub/Sub 구역
+  const SUBY = [-260, -180, -100], SUBX = [650, 680, 700], RCVX = [780, 800, 820];
+  const RS = {
+    pub: [[442, -130], [496, -130]],
+    sub: (i) => [[544, -130], [600, -130], [600, SUBY[i]], [SUBX[i] - 17, SUBY[i]]],
+    rcv: (i) => [[SUBX[i] + 17, SUBY[i]], [RCVX[i] - 17, SUBY[i]]],
+  };
+  // FIFO 구역
+  const LY = { u42: -355, u99: -295 };
+  const RF = {
+    in42: [[752, -330], [780, -330], [780, -355], [806, -355]],
+    in99: [[752, -330], [780, -330], [780, -295], [806, -295]],
+    out42: [[1010, -355], [1062, -355]],
+    out99: [[1010, -295], [1062, -295]],
+  };
+
+  const S = {
+    q1: { msgs: 4, vt: 60, rc: 1 },
+    q2: { msgs: 2, vt: 60, rc: 1 },
+    q3: { msgs: 2, vt: 18, rc: 1 },
+    q4: { msgs: 2, vt: 60, rc: 1 },
+    ps: { msgs: 0, vt: 30, rc: 1 },
+    d1: { msgs: 3, vt: 60, rc: 2 },
+    d2: { msgs: 3, vt: 60, rc: 3 },
+    ff: { msgs: 0, vt: 0, rc: 1 },
+  };
+  const QBASE = ['prod', 'trough', 'wA', 'wB', 'wC', 'lnIn', 'lnA', 'lnB', 'lnC', 'msgs'];
+  const PSB = ['pub', 'topic', 'subs', 'rcvs', 'lnPS'];
+  const FFB = ['fprod', 'lanes', 'fA', 'fB', 'lnFF'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Cloud Infrastructure', topicId: 'cloud-infra', part: 'Part III Managed Services + 보안', id: 'III-2-1', kick: 'Part III · Managed Services + 보안 · 챕터 3 / 4',
+      title: 'Queue / Pub-Sub — 우편함과 라디오', sub: '한 메시지를 한 명이 받을까, 모두가 받을까. 실패와 순서는 어떻게 다룰까.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-2-1.html', next: './III-2-2.html',
+    },
+    hud: [
+      { k: 'msgs', label: '큐에 보이는 메시지', fmt: 'int' },
+      { k: 'vt', label: '잠금 시간 (VT · ack)', fmt: (v) => Math.round(v) + '<small>s</small>', tone: (v) => (v <= 0 ? 'bad' : '') },
+      { k: 'rc', label: '받은 횟수', fmt: 'int', tone: (v) => (v >= 3 ? 'bad' : '') },
+    ],
+    init: S.q1,
+    viewBox: VB,
+    boardPos: 'bl',
+    legend: [['#fde0a8', '메시지'], ['#c5e9b7', '처리 완료·ack'], ['#a3e1d5', 'Pub/Sub 사본'], ['#f8bdbd', '실패·독성'], ['#e6e6e1', '잠긴 메시지(점선)']],
+    code: CODE,
+    learn: [['Queue의 1:1 소비와 Visibility Timeout', 2], ['Pub/Sub의 1:N fan-out', 5], ['DLQ로 독성 메시지 격리', 7], ['FIFO 그룹과 중복 제거', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const wire = (id, path, cls) => link(node(id, el('g', { class: 'n' }, L.link)), path, cls);
+
+      /* ── SQS 구역 ── */
+      wire('lnIn', R.in); wire('lnA', R.A); wire('lnB', R.B); wire('lnC', R.C);
+      wire('lnRd', R.redrive, 'dash'); wire('lnAl', R.alarm, 'soft');
+      node('prod', server(L.node, { x: -222, y: -42, w: 44, d: 44, h: 50, tone: 'app' }));
+      const trough = node('trough', box(L.floor, { x: -110, y: -46, w: 236, d: 50, h: 8, tone: 'mute' }));
+      label(trough, { at: [-104, 12, 0], text: 'orders-queue', anchor: 'start', cls: 'halo' });
+      const workers = {};
+      for (const k in WY) { workers['w' + k] = node('w' + k, server(L.node, { x: 212, y: WY[k] - 18, w: 36, d: 36, h: 40, tone: 'app' })); faceText(workers['w' + k], { at: [217, WY[k] + 18, 13], face: 'left', text: k, size: 13 }); }
+      // 메시지 큐브: id → 칸
+      const msgs = node('msgs', el('g', { class: 'n' }, L.node));
+      const CUBE = {};
+      const mk = (id, slot) => { const g = box(msgs, { x: SX[slot] - 10, y: -32, w: 20, d: 24, h: 16, z: 8, tone: 'user' }); CUBE[id] = g; return g; };
+      ['m1', 'm2', 'm3', 'm4', 's1', 's2', 's3', 's4'].forEach((id, i) => mk(id, i));
+      // 워커가 들고 있는 메시지
+      const HELD = {};
+      for (const k in WY) { HELD[k] = box(L.node, { x: 220, y: WY[k] - 10, w: 20, d: 20, h: 14, z: 40, tone: 'user' }); node('h' + k, HELD[k]); }
+      const dlq = node('dlq', box(L.floor, { x: -60, y: -178, w: 150, d: 42, h: 8, tone: 'mute' }));
+      label(dlq, { at: [-54, -132, 0], text: 'orders-dlq', anchor: 'start', cls: 'halo' });
+      node('dlqMsg', box(L.node, { x: 40, y: -168, w: 20, d: 24, h: 16, z: 8, tone: 'bad' }));
+      node('bell', cyl(L.node, { x: 150, y: -230, r: 12, h: 22, tone: 'user' }));
+      node('oncall', pawn(L.node, { x: 200, y: -250 }));
+      spot('trough', [10, -20], 110); spot('wA', [230, WY.A], 40); spot('wB', [230, WY.B], 40); spot('wC', [230, WY.C], 40); spot('dlq', [15, -157], 80);
+
+      tag('prod', { at: [-200, -20, 50], text: 'Producer', dx: -40, dy: -30 });
+      tag('m1', { at: [100, -20, 24], text: 'msg-1', dx: -30, dy: -50, tone: 'mono' });
+      tag('m2', { at: [72, -20, 24], text: 'msg-2', dx: -50, dy: -40, tone: 'mono' });
+      tag('vt', { at: [230, WY.A, 54], text: 'VT 60s · 남에게 안 보임', dx: -30, dy: -70 });
+      tag('wA', { at: [230, WY.A, 40], text: 'Worker A', dx: 80, dy: 30 });
+      tag('wB', { at: [230, WY.B, 40], text: 'Worker B', dx: 80, dy: 30 });
+      tag('wC', { at: [230, WY.C, 40], text: 'Worker C · 대기', dx: 80, dy: 30 });
+      tag('ret', { at: [-104, -20, 8], text: '보관 4일', dx: -50, dy: 50, tone: 'mono' });
+      tag('poll', { at: [130, -20, 8], text: 'long polling 20s', dx: -70, dy: 50, tone: 'mono' });
+      tag('dead', { at: [230, WY.B, 30], text: 'Worker B 죽음', dx: 80, dy: 30, hand: true, tone: 'bad' });
+      tag('again', { at: [72, -20, 24], text: 'VT 만료 → 다시 보임', dx: -30, dy: -56, tone: 'brand' });
+      tag('spike', { at: [-40, -20, 24], text: '몰린 요청은 큐가 받아 둔다', dx: 60, dy: -90, hand: true, tone: 'brand' });
+      tag('mx', { at: [100, -20, 24], text: 'msg-X · 계속 실패', dx: -30, dy: 60, tone: 'bad' });
+      tag('yz', { at: [58, -20, 24], text: 'msg-Y · msg-Z', dx: -80, dy: 40, tone: 'mono' });
+      tag('dlq', { at: [15, -178, 8], text: 'DLQ · 14일 보관', dx: -70, dy: -30 });
+      tag('alarm', { at: [150, -230, 22], text: '1건이면 oncall 호출', dx: -30, dy: -50, tone: 'bad' });
+
+      /* ── Pub/Sub 구역 ── */
+      const lnPS = node('lnPS', el('g', { class: 'n' }, L.link));
+      link(lnPS, RS.pub); [0, 1, 2].forEach((i) => { link(lnPS, RS.sub(i)); link(lnPS, RS.rcv(i)); });
+      node('pub', server(L.node, { x: 398, y: -152, w: 44, d: 44, h: 50, tone: 'app' }));
+      node('topic', cyl(L.node, { x: 520, y: -130, r: 24, h: 86, tone: 'cache', bands: [0.25, 0.5, 0.75] }));
+      const subs = node('subs', el('g', { class: 'n' }, L.node));
+      const rcvs = node('rcvs', el('g', { class: 'n' }, L.node));
+      [0, 1, 2].forEach((i) => {
+        box(subs, { x: SUBX[i] - 17, y: SUBY[i] - 17, w: 34, d: 34, h: 24, tone: 'mute' });
+        box(subs, { x: SUBX[i] - 17, y: SUBY[i] - 4, w: 4, d: 8, h: 6, z: 12, tone: 'user', noShadow: true });
+        server(rcvs, { x: RCVX[i] - 17, y: SUBY[i] - 17, w: 34, d: 34, h: 40, tone: i === 2 ? 'cache' : 'app' });
+      });
+      spot('topic', [520, -130], 50); spot('subs', [690, -180], 120);
+
+      tag('pub', { at: [420, -130, 50], text: 'Publisher', dx: -70, dy: 10 });
+      tag('topic', { at: [520, -130, 86], text: 'Topic order-events', dx: -40, dy: -34 });
+      tag('s1', { at: [SUBX[0], SUBY[0], 24], text: 'billing-sub · ack 30s', dx: -40, dy: -46 });
+      tag('s2', { at: [SUBX[1], SUBY[1], 24], text: 'inventory-sub', dx: -86, dy: -30 });
+      tag('s3', { at: [SUBX[2], SUBY[2], 24], text: 'notify-sub · push', dx: 50, dy: 46 });
+      tag('r1', { at: [RCVX[0], SUBY[0], 40], text: '결제', dx: 50, dy: -10 });
+      tag('r2', { at: [RCVX[1], SUBY[1], 40], text: '재고', dx: 50, dy: -10 });
+      tag('r3', { at: [RCVX[2], SUBY[2], 40], text: '알림 · HTTPS 호출', dx: 70, dy: 0 });
+      tag('copies', { at: [600, -180, 10], text: '한 번 발행 = 사본 3개', dx: 60, dy: -60, hand: true, tone: 'brand' });
+      tag('other', { at: [RCVX[0], SUBY[0], 40], text: 'AWS SNS + SQS · Azure Service Bus Topics', dx: 30, dy: -60, tone: 'mute' });
+      tag('none', { at: [520, -130, 86], text: '구독 0개 → 받는 쪽 없음', dx: 80, dy: -20, tone: 'bad' });
+
+      /* ── FIFO 구역 ── */
+      const lnFF = node('lnFF', el('g', { class: 'n' }, L.link));
+      [RF.in42, RF.in99, RF.out42, RF.out99].forEach((p) => link(lnFF, p));
+      node('fprod', server(L.node, { x: 708, y: -352, w: 44, d: 44, h: 50, tone: 'app' }));
+      const lanes = node('lanes', el('g', { class: 'n' }, L.floor));
+      box(lanes, { x: 806, y: -372, w: 204, d: 34, h: 6, tone: 'mute' });
+      box(lanes, { x: 806, y: -312, w: 204, d: 34, h: 6, tone: 'mute' });
+      label(lanes, { at: [812, -338, 6], text: 'user-42', anchor: 'start', dy: 14, cls: 'halo' });
+      label(lanes, { at: [812, -278, 6], text: 'user-99', anchor: 'start', dy: 14, cls: 'halo' });
+      const fcube = node('fcube', el('g', { class: 'n' }, L.node));
+      const F42 = [980, 952, 924].map((x) => box(fcube, { x: x - 10, y: LY.u42 - 11, w: 20, d: 22, h: 14, z: 6, tone: 'user' }));
+      node('f99', box(L.node, { x: 970, y: LY.u99 - 11, w: 20, d: 22, h: 14, z: 6, tone: 'user' }));
+      node('dup', box(L.node, { x: 886, y: LY.u42 - 11, w: 20, d: 22, h: 14, z: 6, tone: 'bad', dash: true }));
+      node('fA', server(L.node, { x: 1062, y: LY.u42 - 18, w: 36, d: 36, h: 40, tone: 'app' }));
+      node('fB', server(L.node, { x: 1062, y: LY.u99 - 18, w: 36, d: 36, h: 40, tone: 'app' }));
+      spot('lane42', [908, LY.u42], 100); spot('lane99', [908, LY.u99], 100);
+
+      tag('fifo', { at: [730, -330, 50], text: 'orders.fifo', dx: 60, dy: -24, tone: 'mono' });
+      tag('g42', { at: [908, LY.u42, 20], text: 'MessageGroupId = user-42', dx: -60, dy: -50 });
+      tag('order', { at: [952, LY.u42 + 11, 20], text: '#1 created · #2 paid · #3 shipped', dx: -60, dy: 70, tone: 'mono' });
+      tag('dedup', { at: [896, LY.u42, 20], text: '같은 dedup ID → 5분 안 무시', dx: 40, dy: -70, tone: 'brand' });
+      tag('g99', { at: [980, LY.u99 + 11, 20], text: 'user-99 · 기다리지 않음', dx: -60, dy: 60 });
+      tag('global', { at: [806, -312, 6], text: 'GroupId "global" → 병렬도 0', dx: -20, dy: 80, tone: 'bad' });
+      tag('fA', { at: [1080, LY.u42, 40], text: 'Worker A', dx: 60, dy: -16 });
+      tag('fB', { at: [1080, LY.u99, 40], text: 'Worker B', dx: 66, dy: 10 });
+
+      Object.assign(FLOW, {
+        in: { path: R.in, rate: 0.6, speed: 90, tone: 'user' },
+        spike: { path: R.in, rate: 5, speed: 160, tone: 'user' },
+        A: { path: R.A, rate: 0.7, speed: 120, tone: 'user', back: true, backTone: 'ok' },
+        B: { path: R.B, rate: 0.7, speed: 120, tone: 'user', back: true, backTone: 'ok' },
+        C: { path: R.C, rate: 0.7, speed: 120, tone: 'user', back: true, backTone: 'ok' },
+        pub: { path: RS.pub, rate: 0.8, speed: 100, tone: 'user' },
+        sub0: { path: RS.sub(0), rate: 0.8, speed: 140, tone: 'cache' },
+        sub1: { path: RS.sub(1), rate: 0.8, speed: 140, tone: 'cache' },
+        sub2: { path: RS.sub(2), rate: 0.8, speed: 140, tone: 'cache' },
+        rcv0: { path: RS.rcv(0), rate: 0.8, speed: 90, tone: 'cache', back: true, backTone: 'ok' },
+        rcv1: { path: RS.rcv(1), rate: 0.8, speed: 90, tone: 'cache', back: true, backTone: 'ok' },
+        rcv2: { path: RS.rcv(2), rate: 0.8, speed: 90, tone: 'cache' },
+        yz: { path: R.B, rate: 0.6, speed: 120, tone: 'user', back: true, backTone: 'ok' },
+        yz2: { path: R.C, rate: 0.6, speed: 120, tone: 'user', back: true, backTone: 'ok' },
+        out42: { path: RF.out42, rate: 0.6, speed: 60, tone: 'user', back: true, backTone: 'ok' },
+        out99: { path: RF.out99, rate: 0.6, speed: 60, tone: 'user', back: true, backTone: 'ok' },
+        in42: { path: RF.in42, rate: 0.5, speed: 120, tone: 'user' },
+      });
+
+      // 메시지 상태: q(보임) | in(잠김, 점선) | bad(독성) | off(없음)
+      const setCube = (g, st) => {
+        g.classList.toggle('off', st === 'off' || st == null);
+        if (st === 'in') dashed(g, true); else { dashed(g, false); paint(g, st === 'bad' ? 'bad' : 'user'); }
+      };
+      const scene = {
+        apply(map) {
+          for (const id in map) {
+            if (CUBE[id]) setCube(CUBE[id], map[id]);
+            else if (workers[id]) paint(workers[id], map[id] === 'bad' ? 'bad' : 'app');
+          }
+        },
+        enter(s) {
+          const base = { m1: 'off', m2: 'off', m3: 'off', m4: 'off', s1: 'off', s2: 'off', s3: 'off', s4: 'off' };
+          for (const k in workers) paint(workers[k], 'app');
+          for (const k in HELD) paint(HELD[k], 'user');
+          if (s.badHeld) paint(HELD[s.badHeld], 'bad');
+          scene.apply({ ...base, ...(s.cubes || {}) });
+        },
+      };
+      return scene;
+    },
+
+    steps: [
+      { g: '원리', nm: '1:1 소비', title: 'Queue는 한 메시지를 한 워커에게 준다',
+        body: ['SQS Standard 큐 orders-queue에 메시지 4건이 쌓여 있습니다. Worker A가 msg-1을 받는 순간, 메시지는 큐에서 사라지지 않고 <b>Visibility Timeout</b> 60초 동안 다른 워커에게 보이지 않게 잠깁니다.', '처리를 끝낸 워커가 DeleteMessage를 해야 큐에서 지워집니다. Standard 큐는 최소 한 번 전달하고 순서는 보장하지 않습니다.'],
+        code: ['sqs_queue.tf', 2, 4, [3, 4]],
+        v: S.q1, view: V_Q, show: QBASE, cubes: { m1: 'q', m2: 'q', m3: 'q', m4: 'q' }, tags: ['prod', 'm1', 'wA', 'vt'], spot: 'wA', flows: ['in'],
+        board: { h: 'ReceiveMessage', l: 'msg-1 → Worker A\nVT 60s 동안 <span class="hi">남에게 안 보임</span>\n처리 끝 → DeleteMessage\n안 하면 → 다시 보임' },
+        run: async (api) => {
+          await api.wait(700); if (!api.alive()) return;
+          await api.shoot({ path: R.A, tone: 'user', speed: 160 }); if (!api.alive()) return;
+          api.scene.apply({ m1: 'in' }); api.node('hA', true); api.set({ msgs: 3 }, 300);
+        } },
+      { g: '원리', nm: '보관·폴링', title: '워커가 다 죽어도 메시지는 남는다',
+        body: ['message_retention_seconds 345600은 <b>4일</b>입니다. 아무도 가져가지 않은 msg-3, msg-4도 4일 동안 큐에 남습니다.', 'receive_wait_time_seconds 20은 long polling입니다. 메시지가 올 때까지 최대 20초 기다렸다 받으니 빈 응답이 줄어듭니다. 메시지 한 건은 워커 한 명에게만 가므로 Worker C는 다음 차례를 기다립니다.'],
+        code: ['sqs_queue.tf', 4, 13, [5, 6, 11, 12, 13]],
+        v: S.q2, view: V_Q, show: [...QBASE, 'hA', 'hB'], cubes: { m1: 'in', m2: 'in', m3: 'q', m4: 'q', A: 'q', B: 'q' }, tags: ['wA', 'wB', 'wC', 'ret', 'poll'], spot: 'trough', flows: ['in'],
+        board: { h: 'orders-queue', l: 'visibility_timeout   60s\nretention            <span class="hi">4일</span>\nreceive_wait (long)  20s' } },
+      { g: '주의', nm: 'VT 만료', title: '처리 중에 죽으면 다른 워커가 다시 받는다',
+        body: ['Worker B가 msg-2를 처리하다 죽었습니다. DeleteMessage를 못 했으니 msg-2는 여전히 큐에 있습니다.', 'VT가 끝나는 순간 msg-2가 다시 보이고, 다른 워커가 받아 처리합니다. 메시지를 잃지 않는 대신 <b>같은 메시지를 두 번</b> 처리할 수 있으니 처리 로직을 멱등으로 짭니다.'],
+        call: ['핵심', 'Standard 큐는 at-least-once입니다. 중복은 생길 수 있고, 유실은 막습니다.'],
+        code: ['sqs_queue.tf', 15, 16, [15, 16]],
+        v: S.q3, view: V_Q, show: [...QBASE, 'hA', 'hB'], cubes: { m1: 'in', m2: 'in', m3: 'q', m4: 'q', A: 'q', B: 'q' }, tags: ['wC'], spot: 'wB', flows: [],
+        board: { h: 'VT 만료', l: '1) Worker B 처리 중 죽음\n2) Delete 없음 → 큐에 남음\n3) VT 0s → <span class="hi">다시 보임</span>\n4) 다른 워커가 받음' },
+        run: async (api) => {
+          await api.wait(700); if (!api.alive()) return;
+          api.scene.apply({ wB: 'bad' }); api.node('hB', false); api.burst([230, WY.B, 30]); api.show('dead');
+          api.set({ vt: 0 }, 2600);
+          await api.wait(2700); if (!api.alive()) return;
+          api.scene.apply({ m2: 'q' }); api.show('again'); api.set({ msgs: 3 }, 300);
+          await api.wait(900); if (!api.alive()) return;
+          await api.shoot({ path: R.C, tone: 'user', speed: 160 }); if (!api.alive()) return;
+          api.scene.apply({ m2: 'in' }); api.node('hC', true); api.set({ msgs: 2, vt: 60 }, 300);
+        } },
+      { g: '결과', nm: '스파이크 흡수', title: '요청이 몰려도 워커는 자기 속도로',
+        body: ['주문이 한꺼번에 몰리면 큐가 먼저 받아 둡니다. 워커는 늘어난 줄을 보며 자기 속도로 꺼내 처리합니다.', '주문 처리, 영상 인코딩, 이메일 발송처럼 바로 끝내지 않아도 되는 일에 큐를 씁니다. 생산자와 소비자의 속도를 떼어 놓는 것이 <b>큐의 핵심 효과</b>입니다.'],
+        code: ['sqs_queue.tf', 17, 18, [17, 18]],
+        v: S.q4, hudOff: ['msgs', 'rc'], view: V_Q, show: [...QBASE, 'hA', 'hB', 'hC'], cubes: { m1: 'in', m2: 'in', m3: 'in', m4: 'q', s1: 'q', s2: 'q', s3: 'q', s4: 'q', A: 'q', B: 'q', C: 'q' }, say: { wC: 'Worker C' }, tags: ['prod', 'spike', 'wA', 'wB', 'wC'], spot: 'trough', flows: ['spike', 'A', 'B', 'C'],
+        board: { h: '큐가 하는 일', l: 'Producer  몰리면 몰리는 대로 넣음\nQueue     <span class="hi">받아 둠</span>\nWorker    자기 속도로 꺼냄' } },
+      { g: '원리', nm: 'Topic·구독', title: 'Pub/Sub은 한 메시지를 모두에게 보낸다',
+        body: ['GCP Pub/Sub에서 Topic order-events를 만들고 구독을 셋 붙입니다. billing-sub와 inventory-sub는 ack_deadline_seconds가 30이라, 30초 안에 ack하지 않으면 다시 보냅니다.', 'notify-sub는 push_config로 Pub/Sub이 HTTPS 엔드포인트를 직접 호출합니다. 구독을 하나 더 붙여도 <b>Publisher 코드는 그대로</b>입니다.'],
+        code: ['pubsub_topic.tf', 2, 24, [3, 7, 9, 13, 19, 22]],
+        v: S.ps, hudOff: ['msgs', 'rc'], view: V_PS, show: PSB, tags: ['pub', 'topic', 's1', 's2', 's3'], spot: 'subs', flows: ['rcv0', 'rcv1'],
+        board: { h: '구독 셋', l: 'billing-sub    pull · ack 30s\ninventory-sub  pull · ack 30s\nnotify-sub     <span class="hi">push</span> → HTTPS' } },
+      { g: '결과', nm: 'fan-out', title: '한 번 발행하면 구독마다 사본이 간다',
+        body: ['order.created를 한 번 발행하면 세 구독이 <b>각자 사본</b>을 받습니다. 결제, 재고, 알림이 같은 이벤트를 동시에 처리합니다. Queue의 1:1과 결정적으로 다른 점입니다.', 'AWS에서는 SNS Topic에 SQS 큐를 구독시켜 같은 모양을 만들고, Azure에서는 Service Bus Topics를 씁니다.'],
+        call: ['핵심', 'Queue는 일을 나눠 갖고, Pub/Sub은 소식을 모두에게 알립니다.'],
+        code: ['pubsub_topic.tf', 26, 32, [26, 27, 28, 29, 31, 32]],
+        v: S.ps, hudOff: ['msgs', 'rc'], view: V_PS, show: PSB, tags: ['topic', 'r1', 'r2', 'r3', 'other'], spot: 'topic', flows: [],
+        board: { h: '1 Publish = N 사본', l: 'order.created\n ├─ billing-sub   → 결제\n ├─ inventory-sub → 재고\n └─ notify-sub    → 알림 (push)' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: RS.pub, tone: 'user', speed: 120 }); if (!api.alive()) return;
+          api.burst([520, -130, 86], 'ok');
+          await Promise.all([0, 1, 2].map((i) => api.shoot({ path: RS.sub(i), tone: 'cache', speed: 160 }))); if (!api.alive()) return;
+          api.show('copies');
+          await Promise.all([0, 1, 2].map((i) => api.shoot({ path: RS.rcv(i), tone: 'cache', speed: 120 }))); if (!api.alive()) return;
+          [0, 1, 2].forEach((i) => api.burst([RCVX[i], SUBY[i], 40], 'ok'));
+          api.flow('pub'); api.flow('sub0'); api.flow('sub1'); api.flow('sub2'); api.flow('rcv0'); api.flow('rcv1'); api.flow('rcv2');
+        } },
+      { g: '문제', nm: '독성 메시지', title: '계속 실패하는 메시지 한 건',
+        body: ['msg-X는 내용이 잘못되어 몇 번을 받아도 처리에 실패합니다. 실패하면 Delete가 없으니 VT가 끝날 때마다 다시 보이고, 또 실패합니다.', '이 메시지가 워커를 붙잡고 되풀이되는 동안 뒤의 msg-Y, msg-Z는 기다립니다. 이런 <b>독성 메시지</b> 한 건이 큐 전체를 느리게 만듭니다.'],
+        code: ['dlq.tf', 7, 9, [8, 9]],
+        v: S.d1, view: V_Q, show: [...QBASE, 'dlq'], cubes: { m1: 'bad', m2: 'q', m3: 'q' }, tags: ['mx', 'yz', 'wA'], spot: 'wA', flows: [],
+        board: { h: 'msg-X', l: '받음 → 실패 → VT 만료 → 다시 보임\n받음 → 실패 → …\n받은 횟수  <span class="bad">계속 늘어남</span>' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.A, tone: 'bad', speed: 200 }); if (!api.alive()) return;
+          api.burst([230, WY.A, 30]);
+          await api.shoot({ path: [...R.A].reverse(), tone: 'bad', speed: 200 }); if (!api.alive()) return;
+          api.set({ rc: 3 }, 400);
+          await api.shoot({ path: R.A, tone: 'bad', speed: 200 }); if (!api.alive()) return;
+          api.burst([230, WY.A, 30]);
+        } },
+      { g: '해법', nm: 'DLQ 격리', title: '세 번 넘게 실패하면 DLQ로 뺀다',
+        body: ['orders-dlq를 먼저 만들고 14일 보관으로 둡니다. 본 큐에는 redrive_policy를 붙여 실패 메시지가 갈 곳을 지정합니다. 받은 횟수가 <b>maxReceiveCount 3</b>을 넘으면 SQS가 메시지를 DLQ로 옮깁니다.', 'CloudWatch 알람은 DLQ의 ApproximateNumberOfMessagesVisible이 1 이상이면 oncall SNS로 알립니다. DLQ에 쌓인 메시지는 원인을 조사한 뒤 손으로 다시 처리합니다.'],
+        code: ['dlq.tf', 1, 29, [4, 12, 13, 20, 22, 24]],
+        v: S.d2, view: V_Q, show: [...QBASE, 'dlq', 'lnRd', 'lnAl', 'bell', 'oncall'], cubes: { m1: 'bad', m2: 'q', m3: 'q' }, tags: ['mx', 'dlq'], spot: 'dlq', flows: [],
+        board: { h: 'redrive + 알람', l: 'maxReceiveCount  3 → <span class="hi">orders-dlq</span>\nDLQ 보관          14일\n알람 임계값       1건 → oncall' },
+        run: async (api) => {
+          await api.wait(600); if (!api.alive()) return;
+          api.scene.apply({ m1: 'off' }); api.hide('mx');
+          await api.shoot({ path: R.redrive, tone: 'bad', speed: 120 }); if (!api.alive()) return;
+          api.node('dlqMsg', true); api.burst([50, -156, 16]);
+          api.set({ msgs: 2 }, 300);
+          await api.shoot({ path: R.alarm, tone: 'bad', speed: 140 }); if (!api.alive()) return;
+          api.burst([150, -230, 22]); api.show('alarm');
+          api.flow('yz'); api.flow('yz2'); api.show('yz');
+        } },
+      { g: '원리', nm: 'FIFO 그룹', title: '같은 그룹은 보낸 순서대로',
+        body: ['결제나 재고처럼 순서가 중요하면 FIFO 큐를 씁니다. 이름이 .fifo로 끝나는 별도 큐 타입이고, 이미 만든 Standard 큐를 FIFO로 바꿀 수는 없습니다.', 'send_message에 <b>MessageGroupId</b>로 user_id를 넣으면, 같은 user의 메시지는 created, paid, shipped 순서 그대로 한 번씩 전달됩니다.'],
+        code: ['publish_fifo.py', 6, 26, [7, 13, 19, 24, 25, 26]],
+        v: S.ff, hudOff: ['msgs', 'vt', 'rc'], view: V_FF, boardPos: 'tr', show: [...FFB, 'fcube'], tags: ['fifo', 'g42', 'order', 'fA'], spot: 'lane42', flows: ['out42'],
+        board: { h: 'user-42 그룹', l: '#1 created\n#2 paid\n#3 shipped\n→ <span class="ok">보낸 순서대로 · 한 번씩</span>' } },
+      { g: '해법', nm: '중복 제거', title: 'dedup ID가 같으면 5분 안 재전송은 버린다',
+        body: ['FIFO 큐는 같은 MessageDeduplicationId로 5분 안에 다시 들어온 메시지를 받기만 하고 전달하지 않습니다. 네트워크 재시도로 생기는 이중 결제를 막는 장치입니다.', '그런데 원본처럼 <b>uuid4()</b>를 dedup ID로 쓰면 재시도할 때마다 ID가 새로 생겨 중복을 못 거릅니다. 같은 이벤트에서는 늘 같은 값이 나오도록 user_id와 이벤트 종류로 만듭니다.'],
+        call: ['주의', 'dedup ID는 "같은 일"이면 같은 값이어야 합니다. 매번 새로 만드는 값은 쓸모가 없습니다.'],
+        code: ['publish_fifo.py', 1, 21, [4, 20]],
+        v: S.ff, hudOff: ['msgs', 'vt', 'rc'], view: V_FF, boardPos: 'tr', show: [...FFB, 'fcube'], tags: ['fifo', 'fA'], spot: 'lane42', flows: ['out42'],
+        board: { h: 'dedup ID', l: 'uuid4()              <span class="bad">재시도마다 다름</span>\nf"{user_id}:{type}"  <span class="ok">재시도해도 같음</span>\n→ 5분 안 같은 ID는 무시' },
+        run: async (api) => {
+          await api.wait(600); if (!api.alive()) return;
+          await api.shoot({ path: RF.in42, tone: 'user', speed: 150 }); if (!api.alive()) return;
+          api.node('dup', true); api.burst([896, LY.u42, 14]); api.show('dedup');
+          await api.wait(1400); if (!api.alive()) return;
+          api.node('dup', false);
+        } },
+      { g: '정리', nm: '그룹 쪼개기', title: '그룹 수가 곧 병렬도다',
+        body: ['user-99는 다른 그룹이라 user-42의 줄을 기다리지 않고 Worker B가 동시에 처리합니다. 순서는 그룹 안에서만 지켜집니다.', '그룹 키를 "global"처럼 하나로 잡으면 모든 메시지가 한 줄에 서서 병렬로 처리할 수 없습니다. 실무에서는 <b>user_id, order_id, device_id</b> 단위로 쪼갭니다.'],
+        call: ['정리', 'Queue는 나눠 갖기, Pub/Sub은 모두에게, DLQ는 격리, FIFO는 그룹 안 순서입니다.'],
+        code: ['publish_fifo.py', 28, 33, [29, 32, 33]],
+        v: S.ff, hudOff: ['msgs', 'vt', 'rc'], view: V_FF, boardPos: 'tr', show: [...FFB, 'fcube', 'f99'], tags: ['g42', 'g99', 'global', 'fA', 'fB'], spot: 'lane99', flows: ['out42', 'out99'],
+        board: { h: '네 가지 정리', l: 'Queue     1:1 · at-least-once\nPub/Sub   1:N fan-out\nDLQ       실패 격리 + 알람\nFIFO      <span class="hi">그룹 안 순서</span> · dedup' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
