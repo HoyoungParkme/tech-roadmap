@@ -23,8 +23,13 @@
      - T[id]: 꼬리표. 단계의 tags 에 있으면 차례로 나타난다.
      - S[id]: 바닥 강조 고리. 단계의 spot 하나만 켜진다.
      - FLOW[id]: { path, rate, speed, tone, back, backTone, size } 패킷 흐름
-   api (run 안에서) = { alive(), wait(ms), shoot({path, tone, speed}), show(tagId), hide(tagId), burst([x,y,z]), set(vals, ms), node(id, on) }
+   api (run 안에서) = { alive(), wait(ms), shoot({path, tone, speed}), show(tagId), hide(tagId), say(tagId, 글), burst([x,y,z]),
+                        set(vals, ms), node(id, on), flow(id, on | {rate, ...덮어쓸 값}) }
      - set 은 넘긴 수치만 바꾸고 나머지는 원래 가던 목표를 이어 간다.
+     - flow(id, false) 로 끄고, flow(id) 또는 flow(id, { rate: 3 }) 로 켠다.
+   step.hudOff: ['k', ...] — 이 단계에서 계기판 값을 '—'로 끈다(근거 수치가 없는 단계). 값이 null 이어도 '—'.
+   부품(iso.js): box({..., z}) 띄운 상자, reshape(g, {h, z}) 높이 바꾸기, paint(g, tone) 다시 칠하기,
+                 faceText(par, {at, face: 'left'|'right'|'top', text, size}) 면 위 글자, tag(...)._say(글)
 */
 (function () {
   const { P, el, Flows, Tween, grid } = ISO;
@@ -103,9 +108,10 @@
       const v = V.cur;
       for (const k in hudEl) {
         const h = hudDef[k];
-        const t = (typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v);
+        const off = hudOff.includes(k) || v[k] == null || Number.isNaN(v[k]);
+        const t = off ? '—' : String((typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v));
         const vEl = hudEl[k].querySelector('.v');
-        if (vEl.innerHTML !== t) vEl.innerHTML = t;
+        if (vEl.innerHTML !== t) { vEl.innerHTML = t; vEl.classList.toggle('txt', /[가-힣]/.test(t.replace(/<[^>]+>/g, ''))); }
         const tn = h.tone ? h.tone(v[k], v) : '';
         hudEl[k].classList.toggle('bad', tn === 'bad'); hudEl[k].classList.toggle('good', tn === 'good');
       }
@@ -168,10 +174,11 @@
     learn.innerHTML = (C.learn || []).map(([t]) => `<li><span class="c">${ICON.check}</span>${t}</li>`).join('');
 
     /* 단계 적용 */
-    let cur = 0, token = 0, paused = false;
+    let cur = 0, token = 0, paused = false, hudOff = [];
     const now = () => performance.now();
     function setScene(s, instant) {
       svg.classList.toggle('instant', !!instant);
+      hudOff = s.hudOff || [];
       for (const id in N) N[id].classList.toggle('off', !(s.show || []).includes(id));
       let d = 0;
       for (const id in T) {
@@ -216,6 +223,8 @@
         burst: (at, cls) => { const [x, y] = P(...at); const c = el('circle', { class: 'burst ' + (cls || ''), cx: x, cy: y, r: 16 }, L.fx); setTimeout(() => c.remove(), 800); },
         set: (vals, ms = 900) => { if (my === token) V.go(vals, ms, now()); },
         node: (id, on) => { if (my === token) N[id].classList.toggle('off', !on); },
+        flow: (id, on = true) => { if (my === token) { if (on && FLOW[id]) F.set(id, typeof on === 'object' ? { ...FLOW[id], ...on } : FLOW[id]); else F.set(id, null); } },
+        say: (id, text) => { if (my === token) T[id]._say(text); },
       };
     }
     function replay() {
@@ -254,8 +263,8 @@
     const start = Math.max(0, Math.min(C.steps.length - 1, +(location.hash.match(/s=(\d+)/) || [])[1] || 0));
     const fit = () => Object.values(T).forEach((t) => t._fit());
     document.fonts.ready.then(fit);
+    window.__iso = { go, steps: C.steps, V, N, T, get cur() { return cur; } };
     go(start, { instant: true, force: true });
     requestAnimationFrame(loop);
-    window.__iso = { go, steps: C.steps, V, N, T, get cur() { return cur; } };
   };
 })();

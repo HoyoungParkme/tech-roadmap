@@ -7,12 +7,13 @@
 2. `anim/iso/lesson.js`: 맨 위 주석이 설정 형식(meta, hud, init, viewBox, boardPos, legend, code, learn, build, steps)과 `ctx`, `api`를 설명한다.
 3. `anim/iso/iso.js`: 부품. `P(x,y,z)` 투영, `box`, `server`, `cyl`, `pawn`, `link`, `tag`, `spot`, `TONES`, `mixTone`.
 4. `anim/iso/lesson.css`: 쓸 수 있는 클래스. 꼬리표 tone은 `bad`, `brand`, `mute`, `mono`, `hand`이고 섞어 쓸 수 있다. 설명 카드 글 안에서는 `<span class="hi|bad|ok">`를 쓴다.
-5. 원본 챕터 `<주제>/partN/<ID>.html`과 `<ID>.anim.js`. 단계 요약은 `node scripts/dump_steps.js redis/partN/<ID>.html`로 본다.
+5. 원본 챕터 `<주제>/partN/<ID>.html`과, 있으면 `<ID>.anim.js`. 단계 요약은 `node scripts/dump_steps.js <주제>/partN/<ID>.html`로 본다. 파트 이름은 `<주제>/curriculum.md`나 `<주제>/index.html`의 `window.TOPIC`에 있다.
 
 ## 내용 규칙
 - **단계 수:** 9~12단계. 원본의 잘게 쪼갠 단계를 묶는다. 원본 그룹이 다루는 핵심 개념은 하나도 빠뜨리지 않는다.
 - **그룹 표시:** 문제 → 원리 → 해법 → 결과 → 정리 흐름으로 쓴다. `g`는 문제, 원리, 주의, 해법, 결과, 정리 중 하나다.
-- **사실:** 숫자, 명령, 사실은 **원본에 있는 것만** 쓴다. 원본은 이미 검증을 거쳤다. 새 수치를 지어내지 않는다.
+- **사실:** 숫자, 명령, 사실은 **원본에 있는 것만** 쓴다. 새 수치를 지어내지 않는다.
+  - 원본이 A형 레슨(`anim/lesson.jsx`)이면 검증을 한 번 거친 글이다. 원본이 예전 형식이면 **검증을 거치지 않았다**: 명령·API·버전·기본값·수치를 공식 문서나 이 PC 런타임으로 확인한다.
   - 원본에서 사실 오류를 찾으면 내 파일에서 고치고, 보고에 적는다.
   - 근거가 없는 수치는 계기판에 넣지 말고 그림으로만 보여 준다.
 - **코드:** `CODE`에는 원본 코드 배열을 **그대로** 복사한다. 단계의 `code: [파일, 시작줄, 끝줄, [강조줄]]`은 그 배열의 1부터 세는 줄 번호다.
@@ -52,21 +53,29 @@
 - **색:** `TONES`만 쓴다(app, db, cache, user, bad, mute, ok). Redis는 `cache`(청록)이다.
 - **화면 틀:** `viewBox`는 고정한다. 흐름은 왼쪽 위 → 오른쪽 아래 대각선으로 두고, 설명 카드(`boardPos`) 자리로 구석 하나를 비운다.
 - **꼬리표:** 한 단계에 6개 이하, 짧게 쓴다. 손글씨(`hand`)는 단계에 1개까지다.
-- **부품 보충:** 필요하면 내 파일 안에 도우미 함수를 만든다.
+- **틀에 있는 것 (먼저 쓴다):** 띄운 상자 `box({..., z})`, 높이 바꾸기 `reshape(g, {h, z})`, 다시 칠하기 `paint(g, tone)`, 면 위 글자 `faceText(par, {at, face, text})`, 꼬리표 글 바꾸기 `api.say(id, 글)`, run 안 흐름 `api.flow(id, on)`, 일부 수치만 바꾸기 `api.set(vals)`, 단계별 계기판 끄기 `step.hudOff`. 자세한 건 lesson.js 맨 위 주석.
+- **부품 보충:** 그 밖에 필요하면 내 파일 안에 도우미 함수를 만든다.
   - `iso.js`, `lesson.js`, `lesson.css`, 본보기 챕터, 다른 사람 파일은 **절대 고치지 않는다.** 여러 명이 동시에 쓴다.
   - 틀에 꼭 필요한 기능이 있으면 보고에 적는다.
 
 ## meta
 - `back: '../index.html'` (주제 페이지)
 - `old: '../partN/<ID>.html'` (이전 형식 · 복습 문제)
+- `topicId: '<주제 폴더 이름>'` (진도 기록)
 - `next: './<다음 ID>.html'`. 마지막 V-2-2는 next를 빼고, 순서는 I-1-1 → I-1-2 → I-2-1 → I-2-2 → II-1-1 → … → V-2-2다.
 - `kick: 'Part N · <파트 이름> · 챕터 k / 4'`
 - `chips: ['입문'|'중급'|'실무']`
 
+## 이 PC에서 확인할 수 있는 것
+- 런타임: node 24, python 3.12, rustc/cargo, dotnet, zig, kubectl(클러스터 없음), WSL Ubuntu(`wsl.exe -d Ubuntu -- bash -c '…'`, /tmp/<내 이름> 안에서만, sudo 금지). JVM·Go·Docker·DB 서버·검색 엔진 서버 없음.
+- Docker 금지, bash heredoc 금지(파일은 Write 도구로). python 라이브러리는 `pip install --target "$TEMP/<내 이름>/site"`(막히면 문서로 확인).
+- 서버 없이 확인 못 하는 응답 예시는 공식 문서 예시와 맞추고, 그래도 확인 못 하면 본문에 "예시"라고 밝힌다.
+- 임시 파일은 scratchpad 안의 `<내 이름>/` 폴더에만 둔다(다른 에이전트와 공유하는 폴더다).
+
 ## 점검 (반드시)
-- **자동 점검:** `cd C:/Users/edgar/dev/tech-roadmap && node anim/iso/tools/check.cjs redis/iso/<ID>`를 돌려 **문제 합계 0**을 만든다.
+- **자동 점검:** `cd C:/Users/edgar/dev/tech-roadmap && node anim/iso/tools/check.cjs <주제>/iso/<ID>`를 돌려 **문제 합계 0**을 만든다.
   - 8766 서버는 이미 떠 있다. 서버를 새로 띄우거나 끄지 않는다.
-- **화면 확인:** 찍힌 `anim/iso/shots/redis-iso-<ID>/step-XX.png` 중 적어도 4장(처음, run 단계, 가운데, 끝)을 Read로 직접 보고 고친다.
+- **화면 확인:** 찍힌 `anim/iso/shots/<주제>-iso-<ID>/step-XX.png` 중 적어도 4장(처음, run 단계, 가운데, 끝)을 Read로 직접 보고 고친다.
   - 겹침, 어색한 배치, 장면이 개념을 말해 주는지를 본다.
   - "다른 주제로 제목만 바꿔도 성립하는 그림"이면 다시 그린다.
 - **금지:** git 커밋, 내 파일 밖 수정.
