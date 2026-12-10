@@ -92,3 +92,5 @@
 - `meta.topicId` 를 주면 마지막 단계에 닿을 때 주제 페이지 진도(trn-read-<주제>)에 완료로 기록된다.
 
 - 꺾쇠: meta.title·sub, 단계 title·nm 은 글자로 들어간다(`defineProps<T>` 그대로 써도 됨). learn·board `l`·code 해설처럼 HTML로 들어가는 칸에서는 `&lt;` 로 쓴다.
+- mover() 바깥 g 는 기본으로 class 'n' 이라 node 로 등록하면 켜고 끄기가 된다. 직접 만든 묶음 g 를 끄고 켜려면 class 'n' 을 꼭 준다.
+- 설명 카드 `l` 한 줄 안에서 공백 두 칸은 열 구분으로 쓰인다.
