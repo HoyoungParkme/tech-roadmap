@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snapshot & Restore · OpenSearch</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+<style>.burst.ok { stroke: #13a08f; }</style>
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* OpenSearch V-1-2. Snapshot & Restore — 저장소 등록 · 증분 스냅샷 · 복원 · SM 정책 */
+(() => {
+  const { P, el, box, server, pawn, link, faceText, TONES, mixTone } = ISO;
+
+  // 기존 챕터의 코드 (opensearch/part5/V-1-2.html 에서 그대로)
+  const CODE = {
+    'register-repo.sh': ["# 1) S3 저장소 등록 — 스냅샷을 저장할 위치를 먼저 정의","#    미등록 상태에서 snapshot 요청 시 404 repository_missing_exception","curl -X PUT \"https://localhost:9200/_snapshot/s3_backup\" \\","  -H 'Content-Type: application/json' -u admin:*** --insecure -d '{","  \"type\": \"s3\",","  \"settings\": {","    \"bucket\": \"my-opensearch-snapshots\",","    \"region\": \"ap-northeast-2\",","    \"base_path\": \"prod/cluster-a\",","    \"server_side_encryption\": true","  }","}'","","# 공유 파일시스템이면 type: fs + settings.location","#   (모든 노드 opensearch.yml 의 path.repo 에 경로가 있어야 함)","","# 등록/권한 검증 — 실제 쓰기가 되는지 미리 확인","curl -X POST \"https://localhost:9200/_snapshot/s3_backup/_verify\" \\","  -u admin:*** --insecure"],
+    'create-snapshot.sh': ["# 2) 스냅샷 생성 — 인덱스를 선택해 백업 (증분은 자동)","curl -X PUT \\","  \"https://localhost:9200/_snapshot/s3_backup/snap-08-11?wait_for_completion=false\" \\","  -H 'Content-Type: application/json' -u admin:*** --insecure -d '{","  \"indices\": \"logs-2024-08-*,orders\",","  \"ignore_unavailable\": true,","  \"include_global_state\": false,","  \"metadata\": { \"taken_by\": \"ops\", \"reason\": \"daily\" }","}'","","# wait_for_completion=false → 즉시 반환, 백그라운드 진행 (운영 권장)","# 증분 원리: Lucene 세그먼트는 불변 → 바뀐 세그먼트만 새로 업로드","#   snap-08-10(full, 12세그) 이후 snap-08-11 은 변경분 3세그만 저장","# include_global_state=false → 인덱스만, 클러스터 설정은 제외"],
+    'monitor-snapshot.sh': ["# 3) 진행 모니터링 — 샤드 진행률과 상태 확인","curl \"https://localhost:9200/_snapshot/s3_backup/snap-08-11/_status\" \\","  -u admin:*** --insecure","#   응답: shards.total / shards.done, stats.total.size_in_bytes","#   상태: IN_PROGRESS → SUCCESS  (부분실패 PARTIAL, 실패 FAILED)","","# 저장소의 모든 스냅샷 목록 (최근 순)","curl \"https://localhost:9200/_cat/snapshots/s3_backup?v&s=end_epoch:desc\" \\","  -u admin:*** --insecure","","# 실행 중 스냅샷만 보기 (repo·이름 생략)","curl \"https://localhost:9200/_snapshot/_status\" -u admin:*** --insecure","","# 잘못 시작했으면 취소 (진행 중이면 중단·정리됨)","curl -X DELETE \"https://localhost:9200/_snapshot/s3_backup/snap-08-11\" \\","  -u admin:*** --insecure"],
+    'restore-snapshot.sh': ["# 4) 복원 — 스냅샷에서 인덱스를 되살린다","#    함정: 같은 이름 인덱스가 열려 있으면 복원 실패 → rename 으로 회피","curl -X POST \\","  \"https://localhost:9200/_snapshot/s3_backup/snap-08-11/_restore\" \\","  -H 'Content-Type: application/json' -u admin:*** --insecure -d '{","  \"indices\": \"orders\",","  \"rename_pattern\": \"orders\",","  \"rename_replacement\": \"orders_restored\",","  \"index_settings\": { \"index.number_of_replicas\": 0 },","  \"include_aliases\": false","}'","","# 전체 복원이면 indices 생략. 복원 진행은 recovery 로 확인","curl \"https://localhost:9200/_cat/recovery/orders_restored?v&active_only=true\" \\","  -u admin:*** --insecure","# 검증 후 alias 를 orders_restored 로 전환하면 무중단 교체"],
+    'sm-policy.json': ["// 5) SM(Snapshot Management) 정책 — 스케줄 + 보관기간 자동화","PUT _plugins/_sm/policies/daily-snapshots","{","  \"description\": \"매일 01:00 스냅샷, 14일 보관\",","  \"creation\": {","    \"schedule\": {","      \"cron\": { \"expression\": \"0 1 * * *\", \"timezone\": \"Asia/Seoul\" }","    }","  },","  \"deletion\": {","    \"condition\": { \"max_age\": \"14d\", \"max_count\": 30 }","  },","  \"snapshot_config\": {","    \"repository\": \"s3_backup\",","    \"indices\": \"logs-*,orders\",","    \"include_global_state\": false","  }","}","// 다른 클러스터로 복원: 같은 repo 를 붙이면 됨.","//   단 버전 하위호환만 — 구버전 스냅샷 → 신버전 복원 OK, 역방향 불가"],
+  };
+
+  // 도우미: 다시 칠하기 · 자물쇠
+  const tint = (g, t) => {
+    const c = Array.isArray(t) ? t : TONES[t], f = g._faces;
+    f.top.setAttribute('fill', c[0]); f.left.setAttribute('fill', c[1]); f.right.setAttribute('fill', c[2]);
+  };
+  function lock(par, x, y, z) {
+    const g = el('g', { class: 'n' }, par);
+    const [cx, cy] = P(x + 9, y + 6, z + 15);
+    el('path', { class: 'face', fill: 'none', 'stroke-width': 2.6, d: `M${cx - 6},${cy + 2} v-7 a6,6 0 0 1 12,0 v7` }, g);
+    box(g, { x, y, w: 18, d: 12, h: 15, z, tone: 'user', noShadow: true });
+    return g;
+  }
+
+  // 세계 좌표: 클러스터(왼쪽 위) → 저장소(오른쪽 아래), 복원 자리(위 오른쪽)
+  const OPS = [-120, 0], CL = { x: 0, y: -70, w: 140, d: 140, h: 40 };
+  const RP = { x: 325, y: -158, w: 224, d: 246, h: 10 };
+  // 저장소 안 스냅샷 상자 4개 (2×2). 상자마다 클러스터와 같은 4×4 칸: 실제로 올린 세그먼트는 채운 상자, 참조만 하는 것은 점선
+  const TRAY = [[337, -150], [443, -150], [337, -30], [443, -30]];
+  const TC = (k) => [TRAY[k][0] + 48, TRAY[k][1] + 48];
+  const ROW_NAME = ['snap-07-27', 'snap-08-09', 'snap-08-10', 'snap-08-11'];
+  const ROW_REAL = [[12, 13, 14, 15], [12, 13], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], [12, 13, 14]]; // 칸 번호 (행 우선, 15 는 비움)
+  const RB = { x: 150, y: -260, w: 100, d: 80 };           // 복원 자리 (orders_restored / cluster-b)
+  const R = {
+    ask: [OPS, [0, 0]],
+    toRepo: (k) => [[140, 0], [300, 0], [300, TC(k)[1]], TC(k)],
+    back: (k) => [TC(k), [300, TC(k)[1]], [300, 0], [150, 0]],
+    toRB: (k) => [TC(k), [TC(k)[0], -220], [250, -220]],
+    verify: [OPS, [OPS[0], -110], [320, -110]],
+    alias: [OPS, [OPS[0], -110], [150, -110], [150, -180]],
+  };
+
+  const BASE = ['ops', 'cluster', 'segs', 'link'];
+  const REPO = [...BASE, 'repo', 'lock'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'OpenSearch', topicId: 'opensearch', part: 'Part V 운영', id: 'V-1-2', kick: 'Part V · 운영 · 챕터 2 / 4',
+      title: 'Snapshot & Restore', sub: '저장소를 등록하고, 바뀐 세그먼트만 올리고, 이름을 바꿔 되살립니다.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-1-2.html', next: './V-2-1.html',
+    },
+    hud: [
+      { k: 'snaps', label: '저장소의 스냅샷', fmt: 'int' },
+      { k: 'up', label: '이번에 올린 세그먼트', fmt: 'int', tone: (v) => (v > 0 && v < 10 ? 'good' : '') },
+    ],
+    init: { snaps: 0, up: 0, prog: 0, exp: 0 },
+    viewBox: [-240, -130, 1000, 500],
+    boardPos: 'bl',
+    legend: [[TONES.cache[1], '클러스터'], [TONES.app[1], '세그먼트'], [TONES.user[1], '바뀐 세그먼트'], ['#e6e6e1', 'S3 저장소'], ['#f8bdbd', '실패 · 만료']],
+    code: CODE,
+    learn: [['스냅샷 전에 저장소를 등록·검증하는 이유', 2], ['불변 세그먼트 덕분에 증분이 되는 원리', 4], ['이름 충돌을 피해 복원하는 순서', 9], ['SM 정책으로 스케줄과 보관을 맡기기', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      const lk = node('link', el('g', { class: 'n' }, L.link));
+      link(lk, [OPS, [0, 0]]);
+      const lr = node('repoLink', el('g', { class: 'n' }, L.link));
+      link(lr, [[140, 0], [325, 0]]);
+      const la = node('aliasLink', el('g', { class: 'n' }, L.link));
+      link(la, R.alias, 'dash');
+      const lb = node('rbLink', el('g', { class: 'n' }, L.link));
+      link(lb, [[404, -150], [404, -220], [250, -220]], 'soft');
+
+      spot('cluster', [70, 0], 100); spot('repo', [450, -72], 120); spot('rb', [200, -220], 70); spot('prog', [450, -178], 70);
+
+      // 복원 자리: orders_restored 인덱스 / 새 클러스터
+      const rb = node('rb', box(L.node, { ...RB, h: 22, tone: 'app' }));
+      faceText(rb, { at: [RB.x + 6, RB.y + RB.d, 6], face: 'left', text: 'orders_restored', size: 10 });
+      const cb = node('cb', server(L.node, { ...RB, h: 34, tone: 'cache' }));
+      faceText(cb, { at: [RB.x + 6, RB.y + RB.d, 8], face: 'left', text: 'cluster-b', size: 11 });
+
+      // 진행 막대 (_status)
+      const pg = node('prog', el('g', { class: 'n' }, L.node));
+      box(pg, { x: 330, y: -184, w: 240, d: 12, h: 4, tone: 'mute' });
+      const fill = box(pg, { x: 330, y: -184, w: 1, d: 12, h: 3, z: 4, tone: 'ok', noShadow: true });
+
+      // 운영자
+      const ops = node('ops', el('g', { class: 'n' }, L.node));
+      [[-140, -12], [-118, 16]].forEach(([x, y]) => pawn(ops, { x, y }));
+
+      // 클러스터와 인덱스 세그먼트
+      const cl = node('cluster', server(L.node, { ...CL, tone: 'cache' }));
+      faceText(cl, { at: [8, 70, 8], face: 'left', text: 'cluster-a', size: 12 });
+      const sg = node('segs', el('g', { class: 'n' }, L.node));
+      const sgNew = node('segNew', el('g', { class: 'n' }, L.node));
+      for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) {
+        if (j === 3 && k === 3) continue;
+        box(j < 3 ? sg : sgNew, { x: 8 + k * 33, y: -62 + j * 33, w: 26, d: 26, h: 16, z: CL.h, tone: j < 3 ? 'app' : 'user', noShadow: true });
+      }
+
+      // S3 저장소: 스냅샷마다 한 줄
+      const repo = node('repo', box(L.node, { ...RP, tone: 'mute' }));
+      faceText(repo, { at: [RP.x + 8, RP.y + RP.d, 2], face: 'left', text: 's3_backup · S3', size: 11 });
+      node('lock', lock(L.node, 556, -110, 0));
+      const rows = [];
+      for (let k = 0; k < 4; k++) {
+        const g = node('row' + k, el('g', { class: 'n' }, L.node));
+        const [tx, ty] = TRAY[k];
+        box(g, { x: tx, y: ty, w: 96, d: 110, h: 3, z: RP.h, tone: 'mute', noShadow: true });
+        faceText(g, { at: [tx + 5, ty + 106, RP.h + 3], face: 'top', text: ROW_NAME[k], size: 10 });
+        rows[k] = [];
+        for (let i = 0; i < 15; i++) {
+          const o = { x: tx + 5 + (i % 4) * 22, y: ty + 4 + Math.floor(i / 4) * 22, w: 18, d: 18, h: 14, z: RP.h + 3, noShadow: true };
+          if (ROW_REAL[k].includes(i)) rows[k].push(box(g, { ...o, tone: k === 2 ? 'app' : 'user' }));
+          else if (k !== 2) box(g, { ...o, dash: true });
+        }
+      }
+
+      // 꼬리표
+      tag('ops', { at: [-129, 2, 24], text: '운영자', dx: -60, dy: 24 });
+      tag('e404', { at: [450, -72, 0], text: '404 repository_missing_exception', dx: 20, dy: -80, tone: 'bad mono' });
+      tag('noRepo', { at: [450, -72, 0], text: '저장할 곳이 없다', dx: 40, dy: 60, hand: true, tone: 'bad' });
+      tag('repoName', { at: [RP.x + RP.w, RP.y, RP.h], text: 'PUT _snapshot/s3_backup', dx: 40, dy: -40, tone: 'mono' });
+      tag('bucket', { at: [RP.x + RP.w, RP.y + RP.d, RP.h], text: 'base_path: prod/cluster-a', dx: 40, dy: 30, tone: 'mono' });
+      tag('sse', { at: [565, -104, 22], text: 'server_side_encryption', dx: 70, dy: 34, tone: 'mono' });
+      tag('fs', { at: [RP.x + RP.w, RP.y + RP.d, RP.h], text: 'fs 라면 모든 노드에 path.repo', dx: 40, dy: 30, tone: 'mono' });
+      tag('verify', { at: [330, -110, RP.h], text: 'POST …/_verify', dx: 60, dy: -60, tone: 'mono' });
+      tag('verifyOk', { at: [330, -110, RP.h], text: '쓰기 OK', dx: -70, dy: -50, hand: true, tone: 'brand' });
+      tag('indices', { at: [70, -70, CL.h + 16], text: 'indices: logs-2024-08-*, orders', dx: 60, dy: -50, tone: 'mono' });
+      tag('global', { at: [140, 0, CL.h], text: 'include_global_state: false', dx: 70, dy: 20, tone: 'mono' });
+      tag('meta', { at: [-129, 2, 24], text: 'metadata: taken_by ops', dx: 40, dy: 110, tone: 'mono' });
+      tag('full', { at: [...TC(2), RP.h + 17], text: 'snap-08-10 · full 12세그', dx: -90, dy: -70, tone: 'mute' });
+      tag('async', { at: [-129, 2, 24], text: 'wait_for_completion=false → 즉시 반환', dx: 60, dy: -24, tone: 'mono' });
+      tag('delta', { at: [TRAY[3][0] + 38, TRAY[3][1] + 80, RP.h + 17], text: '변경분 3세그만', dx: 80, dy: 60, hand: true, tone: 'brand' });
+      tag('ref', { at: [TRAY[3][0] + 60, TRAY[3][1] + 15, RP.h + 17], text: '점선 12칸은 참조만', dx: 110, dy: -30 });
+      tag('inprog', { at: [330, -184, 4], text: 'IN_PROGRESS', dx: -50, dy: -36, tone: 'mono' });
+      tag('success', { at: [570, -172, 4], text: 'SUCCESS', dx: 50, dy: -30, tone: 'brand mono' });
+      tag('status', { at: [450, -178, 4], text: 'GET …/snap-08-11/_status', dx: -60, dy: -70, tone: 'mono' });
+      tag('cancel', { at: [...TC(3), RP.h + 17], text: 'DELETE → 중단 · 정리', dx: 70, dy: 50, tone: 'bad' });
+      tag('conflict', { at: [150, 0, 20], text: 'orders 가 열려 있음 → 거부', dx: 70, dy: 60, tone: 'bad' });
+      tag('rename', { at: [RB.x + RB.w, RB.y, 22], text: 'rename → orders_restored', dx: 60, dy: -30, tone: 'mono' });
+      tag('rep0', { at: [RB.x + RB.w, RB.y + RB.d, 22], text: 'number_of_replicas: 0', dx: 70, dy: 20, tone: 'mono' });
+      tag('noAlias', { at: [RB.x, RB.y, 22], text: 'include_aliases: false', dx: -60, dy: -30, tone: 'mono' });
+      tag('recovery', { at: [RB.x + RB.w, RB.y, 22], text: '_cat/recovery 로 확인', dx: 60, dy: -30, tone: 'mono' });
+      tag('alias', { at: [20, -110, 0], text: 'alias orders → orders_restored', dx: -20, dy: -40, tone: 'brand' });
+      tag('cron', { at: [RP.x, RP.y, RP.h], text: 'cron 0 1 * * * · Asia/Seoul', dx: -80, dy: -40, tone: 'mono' });
+      tag('keep', { at: [RP.x + RP.w, RP.y, RP.h], text: 'max_age 14d · max_count 30', dx: 30, dy: -40, tone: 'mono' });
+      tag('expire', { at: [...TC(0), RP.h + 17], text: '14일 지남 → 삭제', dx: 90, dy: -40, hand: true, tone: 'bad' });
+      tag('cbT', { at: [RB.x + RB.w, RB.y, 34], text: '같은 저장소를 붙여 복원', dx: 60, dy: -30, tone: 'brand' });
+      tag('ver', { at: [RB.x + RB.w, RB.y + RB.d, 34], text: '구버전 → 신버전만', dx: 60, dy: 30, tone: 'bad' });
+
+      Object.assign(FLOW, {
+        read: { path: R.alias, rate: 1.4, speed: 240, tone: 'user', back: true, backTone: 'ok' },
+        nightly: { path: R.toRepo(3), rate: 0.9, speed: 260, tone: 'user' },
+      });
+
+      let key = '';
+      return {
+        draw(v) {
+          const k = v.prog.toFixed(1) + v.exp.toFixed(2);
+          if (k === key) return; key = k;
+          ISO.reshape(fill, { w: Math.max(1, 240 * v.prog / 100) });
+          rows[0].forEach((b) => tint(b, mixTone('user', 'bad', v.exp)));
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '저장소 없음', title: '저장소 없이 백업하면 404',
+        body: ['스냅샷은 클러스터 밖 저장소(repository)에 쌓입니다. 저장소를 등록하지 않고 스냅샷을 요청하면 갈 곳이 없어 즉시 실패합니다.', '응답은 <b>404 repository_missing_exception</b>입니다. 백업의 첫 단추는 저장소 등록입니다.'],
+        code: ['register-repo.sh', 1, 2, [2]],
+        v: { snaps: 0, up: 0, prog: 0, exp: 0 }, hudOff: ['up'], show: [...BASE], tags: ['ops'], spot: 'repo', flows: [],
+        board: { h: '요청', l: 'PUT _snapshot/s3_backup/snap-08-11\n← <span class="bad">404</span> repository_missing_exception' },
+        run: async (api) => {
+          await api.wait(600);
+          await api.shoot({ path: R.ask, tone: 'user', speed: 300 }); if (!api.alive()) return;
+          await api.shoot({ path: [[140, 0], [300, 0], [300, -72], [440, -72]], tone: 'user', speed: 300 }); if (!api.alive()) return;
+          api.burst([450, -72, 0]); api.show('e404'); api.show('noRepo');
+        } },
+      { g: '해법', nm: 'S3 등록', title: '_snapshot으로 S3 저장소를 만든다',
+        body: ['PUT _snapshot/<b>s3_backup</b>에 type s3를 주면 저장소가 생깁니다. bucket·region·base_path로 위치를 정하고, server_side_encryption으로 저장할 때 암호화합니다.', '저장소는 클러스터 전체가 함께 씁니다. 어느 노드에서 스냅샷을 떠도 같은 곳에 쌓입니다. base_path를 클러스터마다 나누면 버킷 하나를 여러 클러스터가 나눠 쓸 수 있습니다.'],
+        code: ['register-repo.sh', 3, 12, [5, 7, 9, 10]],
+        v: { snaps: 0 }, hudOff: ['up'], show: [...REPO, 'repoLink'], tags: ['repoName', 'bucket', 'sse'], spot: 'repo', flows: [],
+        board: { h: '저장소 설정', l: 'type     <span class="hi">s3</span>\nbucket   my-opensearch-snapshots\nbase_path prod/cluster-a' } },
+      { g: '주의', nm: 'fs · _verify', title: '등록했으면 쓰기부터 확인한다',
+        body: ['온프레미스에서 공유 파일시스템을 쓰면 type: fs입니다. 이때는 <b>모든 노드</b>의 opensearch.yml path.repo에 같은 경로가 있어야 합니다. 한 노드라도 빠지면 그 노드의 샤드는 백업되지 않습니다.', '등록만으로는 권한이 맞는지 알 수 없습니다. _verify로 실제로 쓸 수 있는지 미리 확인합니다.'],
+        code: ['register-repo.sh', 14, 19, [14, 15, 18]],
+        v: { snaps: 0 }, hudOff: ['up'], show: [...REPO, 'repoLink'], tags: ['fs', 'verify'], spot: 'repo', flows: [],
+        board: { h: '두 가지 확인', l: 'fs   → 모든 노드 <span class="hi">path.repo</span>\nPOST _snapshot/s3_backup/_verify\n← <span class="ok">검증 통과</span>' },
+        run: async (api) => {
+          await api.wait(1200);
+          await api.shoot({ path: R.verify, tone: 'user', speed: 380 }); if (!api.alive()) return;
+          api.burst([330, -110, RP.h], 'ok');
+          await api.shoot({ path: [...R.verify].reverse(), tone: 'ok', speed: 380 }); if (!api.alive()) return;
+          api.show('verifyOk');
+        } },
+      { g: '원리', nm: '대상 고르기', title: '스냅샷은 인덱스를 골라서 뜬다',
+        body: ['저장소에는 어제 뜬 snap-08-10이 있습니다. 첫 스냅샷이라 세그먼트 12개를 통째로 담았습니다.', '오늘 snap-08-11은 <b>logs-2024-08-*와 orders</b>만 고릅니다. 없는 인덱스는 건너뛰고(ignore_unavailable), 클러스터 설정은 빼고(include_global_state: false), 누가 왜 떴는지 metadata에 남깁니다.'],
+        code: ['create-snapshot.sh', 2, 9, [5, 6, 7, 8]],
+        v: { snaps: 1 }, hudOff: ['up'], show: [...REPO, 'repoLink', 'row2'], tags: ['indices', 'global', 'meta', 'full'], spot: 'cluster', flows: [],
+        board: { h: '옵션', l: 'indices  logs-2024-08-*, orders\nignore_unavailable    true\ninclude_global_state  <span class="hi">false</span>' } },
+      { g: '원리', nm: '증분', title: '바뀐 세그먼트만 올라간다',
+        body: ['Lucene 세그먼트는 한 번 쓰면 바뀌지 않는 파일입니다. 그래서 이미 저장소에 있는 세그먼트는 다시 올리지 않고 <b>참조만</b> 합니다. 어제 이후 새로 생긴 3개만 올라갑니다.', 'wait_for_completion=false라 요청은 곧바로 돌아오고 업로드는 뒤에서 진행됩니다. 큰 인덱스를 동기로 기다리면 커넥션이 먼저 끊깁니다.'],
+        call: ['핵심', '첫 스냅샷만 전체이고, 그 뒤로는 바뀐 세그먼트만 올라갑니다. 매일 떠도 저장 용량이 폭증하지 않습니다.'],
+        code: ['create-snapshot.sh', 11, 14, [11, 12, 13]],
+        v: { snaps: 1, up: 0 }, show: [...REPO, 'repoLink', 'row2', 'segNew'], tags: ['async'], spot: 'repo', flows: [],
+        board: { h: '저장소에 쌓인 것', l: 'snap-08-10  full   12세그\nsnap-08-11  <span class="hi">delta   3세그</span>\n            + 12세그 참조' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: R.ask, tone: 'user', speed: 340 }); if (!api.alive()) return;
+          api.shoot({ path: [...R.ask].reverse(), tone: 'ok', speed: 340 });
+          for (let i = 0; i < 3; i++) {
+            await api.shoot({ path: R.toRepo(3), tone: 'user', speed: 420 }); if (!api.alive()) return;
+            api.set({ up: i + 1 }, 300);
+          }
+          api.node('row3', true); api.burst([...TC(3), RP.h + 10], 'ok'); api.set({ snaps: 2 }, 400);
+          api.show('delta'); api.show('ref');
+        } },
+      { g: '결과', nm: '_status', title: '돌려놓았으면 끝났는지 따로 본다',
+        body: ['요청이 바로 돌아왔다고 백업이 끝난 것은 아닙니다. <b>_status</b>로 샤드 단위 진행(total·done)과 보낸 바이트를 봅니다. 정상이면 IN_PROGRESS에서 SUCCESS로 끝납니다.', '일부 샤드만 실패하면 PARTIAL, 아무것도 저장하지 못하면 FAILED입니다. PARTIAL은 성공이 아니니 빠진 샤드의 원인을 꼭 봅니다. 저장소 목록은 _cat/snapshots, 지금 도는 것만은 repo 없이 _snapshot/_status로 봅니다.'],
+        code: ['monitor-snapshot.sh', 1, 12, [2, 5, 8, 12]],
+        v: { snaps: 2, up: 3, prog: 0 }, show: [...REPO, 'repoLink', 'row2', 'row3', 'segNew', 'prog'], tags: ['status', 'inprog'], spot: 'prog', flows: [],
+        board: { h: '상태 값', l: 'IN_PROGRESS → <span class="ok">SUCCESS</span>\nPARTIAL  일부 샤드 실패\nFAILED   저장한 데이터 없음' },
+        run: async (api) => {
+          await api.wait(700);
+          api.set({ prog: 100 }, 5200);
+          await api.wait(5400); if (!api.alive()) return;
+          api.hide('inprog'); api.show('success'); api.burst([570, -178, 4], 'ok');
+        } },
+      { g: '주의', nm: '취소', title: '잘못 시작했으면 DELETE',
+        body: ['대상을 잘못 골랐다면 진행 중인 스냅샷에 <b>DELETE</b>를 보냅니다. 스냅샷이 중단되고, 올라가던 조각까지 정리되어 저장소에서 사라집니다.', '스냅샷이 여러 개 겹쳐 돌면 저장소 I/O가 몰립니다. 새로 띄우기 전에 지금 도는 건수를 먼저 봅니다.'],
+        code: ['monitor-snapshot.sh', 14, 16, [15]],
+        v: { snaps: 2, up: 3, prog: 40 }, show: [...REPO, 'repoLink', 'row2', 'row3', 'segNew', 'prog'], tags: ['cancel'], spot: 'repo', flows: [],
+        board: { h: '취소', l: 'DELETE _snapshot/s3_backup/snap-08-11\n→ <span class="bad">중단 · 조각 정리</span>' },
+        run: async (api) => {
+          await api.wait(1400);
+          api.node('row3', false); api.burst([...TC(3), RP.h + 10]);
+          api.set({ snaps: 1, up: 0, prog: 0 }, 600);
+        } },
+      { g: '문제', nm: '이름 충돌', title: '같은 이름이 열려 있으면 복원이 거부된다',
+        body: ['이번에는 끝까지 뜬 snap-08-11에서 orders를 되살립니다. 그런데 클러스터에 <b>orders가 열려 있으면</b> 복원은 시작조차 못 합니다.', '복원은 덮어쓰기가 아닙니다. 같은 이름의 열린 인덱스와 부딪히는 순간 거부됩니다.'],
+        code: ['restore-snapshot.sh', 1, 6, [2, 4, 6]],
+        v: { snaps: 2, up: 0, prog: 0 }, hudOff: ['up'], show: [...REPO, 'repoLink', 'row2', 'row3', 'segNew'], tags: [], spot: 'cluster', flows: [],
+        board: { h: '복원 요청', l: 'POST …/snap-08-11/_restore\n{ "indices": "orders" }\n← <span class="bad">orders 가 이미 열려 있음</span>' },
+        run: async (api) => {
+          await api.wait(700);
+          await api.shoot({ path: R.back(3), tone: 'user', speed: 340 }); if (!api.alive()) return;
+          api.burst([150, 0, 20]); api.show('conflict');
+        } },
+      { g: '해법', nm: 'rename', title: '옆 이름으로 받는다',
+        body: ['rename_pattern과 rename_replacement로 orders를 <b>orders_restored</b>로 받습니다. 원본은 그대로 두고 옆에 복원하니, 검증에 실패해도 되돌릴 곳이 남습니다.', '복원하는 동안은 replica를 0으로 둡니다. 복제 트래픽이 없어 훨씬 빠르고, 끝난 뒤 올리면 됩니다. alias는 함께 받지 않습니다.'],
+        code: ['restore-snapshot.sh', 3, 11, [7, 8, 9, 10]],
+        v: { snaps: 2 }, hudOff: ['up'], show: [...REPO, 'row2', 'row3', 'segNew', 'rbLink'], tags: ['rename', 'rep0', 'noAlias'], spot: 'rb', flows: [],
+        board: { h: '복원 옵션', l: 'rename   orders → <span class="hi">orders_restored</span>\nreplicas 0\naliases  받지 않음' },
+        run: async (api) => {
+          await api.wait(800);
+          for (let i = 0; i < 3; i++) {
+            await api.shoot({ path: R.toRB(3), tone: 'app', speed: 420 }); if (!api.alive()) return;
+          }
+          api.node('rb', true); api.burst([200, -220, 22], 'ok');
+        } },
+      { g: '결과', nm: 'alias 전환', title: '확인하고 alias를 갈아 끼운다',
+        body: ['복원 진행은 <b>_cat/recovery</b>로 봅니다. 전체를 복원할 때는 indices를 빼면 됩니다.', '데이터를 확인했으면 앱이 바라보는 alias orders를 orders_restored로 옮깁니다. 앱 코드는 그대로이고, 교체는 끊김 없이 끝납니다.'],
+        call: ['핵심', '이름 충돌은 rename으로 피하고, replica 0으로 빨리 받고, alias로 바꿔 끼웁니다.'],
+        code: ['restore-snapshot.sh', 13, 16, [14, 16]],
+        v: { snaps: 2 }, hudOff: ['up'], show: [...REPO, 'row2', 'row3', 'segNew', 'rb', 'aliasLink'], tags: ['recovery', 'alias'], spot: 'rb', flows: ['read'],
+        board: { h: '교체 순서', l: '1) _restore → orders_restored\n2) _cat/recovery 로 100% 확인\n3) alias orders → <span class="hi">orders_restored</span>' } },
+      { g: '해법', nm: 'SM 정책', title: '매일 01:00, 14일 보관을 맡긴다',
+        body: ['사람이 매일 백업을 누르면 언젠가 빠뜨립니다. <b>SM 정책</b>(_plugins/_sm/policies)에 cron 스케줄과 보관 조건을 넣으면 클러스터가 대신 뜨고 지웁니다.', '저장소 용량은 유한합니다. deletion의 max_age 14d, max_count 30을 넘은 스냅샷은 자동으로 지워집니다. 7월 27일 것이 여기에 걸립니다.'],
+        code: ['sm-policy.json', 2, 18, [7, 11, 14, 15]],
+        v: { snaps: 4, exp: 0 }, hudOff: ['up'], show: [...REPO, 'repoLink', 'row0', 'row1', 'row2', 'row3'], tags: ['cron', 'keep'], spot: 'repo', flows: ['nightly'],
+        board: { h: 'daily-snapshots', l: 'creation  cron <span class="hi">0 1 * * *</span>\ndeletion  max_age 14d · max_count 30\nindices   logs-*,orders' },
+        run: async (api) => {
+          await api.wait(1800);
+          api.set({ exp: 1 }, 800);
+          await api.wait(1200); if (!api.alive()) return;
+          api.show('expire'); api.node('row0', false); api.burst([...TC(0), RP.h + 10]);
+          api.set({ snaps: 3 }, 500);
+        } },
+      { g: '정리', nm: '다른 클러스터', title: '같은 저장소를 붙이면 이사도 된다',
+        body: ['새 클러스터에 같은 저장소를 등록하면 그대로 복원할 수 있습니다. 마이그레이션에 스냅샷이 가장 단순한 길입니다.', '다만 방향이 정해져 있습니다. <b>구버전 스냅샷을 신버전에 복원</b>하는 것은 되지만 그 반대는 안 됩니다.'],
+        call: ['정리', '저장소 등록 → 증분 스냅샷 → 상태 확인 → rename 복원 → SM 자동화. 이 순서가 백업 운영의 뼈대입니다.'],
+        code: ['sm-policy.json', 19, 20, [19, 20]],
+        v: { snaps: 3, exp: 1 }, hudOff: ['up'], show: [...REPO, 'repoLink', 'row1', 'row2', 'row3', 'cb', 'rbLink'], tags: ['cbT', 'ver'], spot: 'rb', flows: [],
+        board: { h: '복원 방향', l: '구버전 스냅샷 → 신버전  <span class="ok">가능</span>\n신버전 스냅샷 → 구버전  <span class="bad">불가</span>' },
+        run: async (api) => {
+          await api.wait(900);
+          for (let i = 0; i < 3; i++) { await api.shoot({ path: R.toRB(2), tone: 'app', speed: 420 }); if (!api.alive()) return; }
+          api.burst([200, -220, 34], 'ok');
+        } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

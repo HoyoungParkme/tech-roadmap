@@ -69,6 +69,9 @@ for t in targets:
     old = read_old(src); meta = C.get(old["id"], {"cat": 1, "catName": "", "name": old["name"], "desc": ""})
     for s in old["sections"]:
         for it in s["items"]:
+            iso = ROOT / t / "iso" / (it["id"] + ".html")
+            if iso.exists():  # 아이소 레슨이 있으면 그 장을 가리킨다 (이전 형식은 장 안의 링크로)
+                it["file"] = "./iso/" + it["id"] + ".html"
             f = ROOT / t / it["file"]
             src = f.read_text(encoding="utf-8") if f.exists() else ""
             it["anim"] = "anim/lesson.jsx" in src or "anim/iso/lesson.js" in src  # A형 레슨 또는 아이소 레슨

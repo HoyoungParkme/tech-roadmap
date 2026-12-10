@@ -33,19 +33,50 @@
   };
   const mixTone = (a, b, t) => TONES[a].map((c, i) => mix(c, TONES[b][i], Math.max(0, Math.min(1, t))));
 
-  /* 상자: x..x+w, y..y+d, 높이 h */
+  /* 상자: x..x+w, y..y+d, 바닥 높이 z(기본 0)에서 높이 h. 띄운 상자는 그림자를 바닥에 떨어뜨린다(noShadow 로 끔) */
+  function boxPts(x, y, w, d, h, z) {
+    return {
+      left: pts([P(x, y + d, z), P(x + w, y + d, z), P(x + w, y + d, z + h), P(x, y + d, z + h)]),
+      right: pts([P(x + w, y, z), P(x + w, y + d, z), P(x + w, y + d, z + h), P(x + w, y, z + h)]),
+      top: pts([P(x, y, z + h), P(x + w, y, z + h), P(x + w, y + d, z + h), P(x, y + d, z + h)]),
+    };
+  }
   function box(par, o) {
     const g = el('g', { class: 'n ' + (o.cls || '') }, par);
-    const { x, y, w, d, h } = o;
+    const { x, y, w, d, h } = o, z = o.z || 0;
     const t = TONES[o.tone || 'mute'];
-    if (!o.dash) el('polygon', { class: 'shadow', points: pts([P(x + 7, y + 7), P(x + w + 7, y + 7), P(x + w + 7, y + d + 7), P(x + 7, y + d + 7)]) }, g);
+    if (!o.dash && !o.noShadow) el('polygon', { class: 'shadow', points: pts([P(x + 7, y + 7), P(x + w + 7, y + 7), P(x + w + 7, y + d + 7), P(x + 7, y + d + 7)]) }, g);
     const st = o.dash ? { fill: 'none', class: 'face dash' } : { class: 'face' };
-    const left = el('polygon', { ...st, fill: st.fill || t[1], points: pts([P(x, y + d), P(x + w, y + d), P(x + w, y + d, h), P(x, y + d, h)]) }, g);
-    const right = el('polygon', { ...st, fill: st.fill || t[2], points: pts([P(x + w, y), P(x + w, y + d), P(x + w, y + d, h), P(x + w, y, h)]) }, g);
-    const top = el('polygon', { ...st, fill: st.fill || t[0], points: pts([P(x, y, h), P(x + w, y, h), P(x + w, y + d, h), P(x, y + d, h)]) }, g);
+    const q = boxPts(x, y, w, d, h, z);
+    const left = el('polygon', { ...st, fill: st.fill || t[1], points: q.left }, g);
+    const right = el('polygon', { ...st, fill: st.fill || t[2], points: q.right }, g);
+    const top = el('polygon', { ...st, fill: st.fill || t[0], points: q.top }, g);
     g._faces = { top, left, right };
-    g._at = [x + w / 2, y + d / 2, h];
+    g._box = { x, y, w, d, h, z };
+    g._at = [x + w / 2, y + d / 2, z + h];
     return g;
+  }
+  /* 상자 높이·바닥을 나중에 바꾼다 (막대·기둥이 자라는 장면) */
+  function reshape(g, o) {
+    const b = Object.assign(g._box, o);
+    const q = boxPts(b.x, b.y, b.w, b.d, b.h, b.z);
+    g._faces.left.setAttribute('points', q.left); g._faces.right.setAttribute('points', q.right); g._faces.top.setAttribute('points', q.top);
+    g._at = [b.x + b.w / 2, b.y + b.d / 2, b.z + b.h];
+  }
+  /* 다시 칠하기: box·server·cyl 모두 */
+  function paint(g, tone) {
+    const t = Array.isArray(tone) ? tone : TONES[tone];
+    const f = g._faces;
+    if (f.left) { f.top.setAttribute('fill', t[0]); f.left.setAttribute('fill', t[1]); f.right.setAttribute('fill', t[2]); }
+    else { f.top.setAttribute('fill', t[0]); f.body.setAttribute('fill', t[1]); if (f.shade) f.shade.setAttribute('fill', t[2]); }
+  }
+  /* 면 위의 글자: face = 'left'(앞 왼쪽 면, x 방향으로 읽힘) | 'right'(앞 오른쪽 면) | 'top'(윗면). at 은 글자 시작점(세계 좌표) */
+  function faceText(par, o) {
+    const [sx, sy] = P(o.at[0], o.at[1], o.at[2] || 0);
+    const M = { left: [C, 0.5, 0, 1], right: [C, -0.5, 0, 1], top: [C, 0.5, -C, 0.5] }[o.face || 'left'];
+    const t = el('text', { class: 'face-t ' + (/[가-힣]/.test(o.text) ? 'sans ' : '') + (o.cls || ''), transform: `matrix(${M.join(',')},${sx.toFixed(1)},${sy.toFixed(1)})`, 'font-size': o.size || 11 }, par);
+    t.textContent = o.text;
+    return t;
   }
 
   /* 서버: 상자 + 오른쪽 면의 슬롯 줄 + 상태 불빛 */
@@ -66,7 +97,7 @@
     const g = el('g', { class: 'n ' + (o.cls || '') }, par);
     const { x, y, r, h } = o;
     const t = TONES[o.tone || 'db'];
-    const [cx, cb] = P(x, y, 0);
+    const [cx, cb] = P(x, y, o.z || 0);
     const ct = cb - h;
     const rx = r * Math.SQRT2 * C, ry = (r * Math.SQRT2) / 2;
     const side = (z0, z1) => `M${cx - rx},${cb - z1} L${cx - rx},${cb - z0} A${rx},${ry} 0 0 0 ${cx + rx},${cb - z0} L${cx + rx},${cb - z1} Z`;
@@ -81,7 +112,7 @@
     }
     const top = el('ellipse', { ...st, fill: st.fill || t[0], cx, cy: ct, rx, ry }, g);
     g._faces = { top, body, shade };
-    g._at = [x, y, h];
+    g._at = [x, y, (o.z || 0) + h];
     return g;
   }
 
@@ -127,6 +158,11 @@
       bg.setAttribute('width', b.width + 18); bg.setAttribute('height', b.height + 8);
     };
     g._fit();
+    g._say = (text) => { // 글자 바꾸기 (줄 수는 처음과 같게)
+      const ls = String(text).split('\n'), sp = txt.querySelectorAll('tspan');
+      sp.forEach((s, i) => (s.textContent = ls[i] || ''));
+      g._fit();
+    };
     return g;
   }
 
@@ -149,24 +185,24 @@
     ];
     return f;
   }
-  function paint(f, tone) { const t = TONES[tone]; f[0].setAttribute('fill', t[1]); f[1].setAttribute('fill', t[2]); f[2].setAttribute('fill', t[0]); }
+  function paintPk(f, tone) { const t = TONES[tone]; f[0].setAttribute('fill', t[1]); f[1].setAttribute('fill', t[2]); f[2].setAttribute('fill', t[0]); }
 
   function measure(path) {
     const seg = [];
     let L = 0;
     for (let i = 1; i < path.length; i++) {
       const a = path[i - 1], b = path[i];
-      const l = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const l = Math.max(1e-6, Math.hypot(b[0] - a[0], b[1] - a[1], (b[2] || 0) - (a[2] || 0))); // 경로 점은 [x, y] 또는 [x, y, z]
       seg.push([a, b, L, l]); L += l;
     }
     return { seg, L };
   }
   function along(m, s) {
     for (const [a, b, s0, l] of m.seg) {
-      if (s <= s0 + l) { const t = (s - s0) / l; return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]; }
+      if (s <= s0 + l) { const t = (s - s0) / l; return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, (a[2] || 0) + ((b[2] || 0) - (a[2] || 0)) * t]; }
     }
     const last = m.seg[m.seg.length - 1][1];
-    return [last[0], last[1]];
+    return [last[0], last[1], last[2] || 0];
   }
 
   function Flows(layer) {
@@ -185,11 +221,11 @@
     function place(p) {
       const { m } = p.f;
       const s = p.s <= m.L ? p.s : 2 * m.L - p.s;
-      const [x, y] = along(m, Math.max(0, s));
+      const [x, y, z] = along(m, Math.max(0, s));
       const sz = p.f.size || 9;
-      const [sx, sy] = P(x - sz / 2, y - sz / 2, 4);
+      const [sx, sy] = P(x - sz / 2, y - sz / 2, 4 + z);
       p.g.setAttribute('transform', `translate(${sx.toFixed(1)},${sy.toFixed(1)})`);
-      if (p.f.back && !p.back && p.s > p.f.m.L) { p.back = true; paint(p.faces, p.f.backTone || 'ok'); }
+      if (p.f.back && !p.back && p.s > p.f.m.L) { p.back = true; paintPk(p.faces, p.f.backTone || 'ok'); }
     }
     return {
       set(id, o) {
@@ -235,9 +271,9 @@
       },
       jump(target) { Object.assign(cur, target); Object.assign(from, cur); Object.assign(to, cur); },
       tick(now) {
-        const k = dur ? Math.min(1, (now - t0) / dur) : 1;
+        const k = dur ? Math.max(0, Math.min(1, (now - t0) / dur)) : 1;
         const e = ease(k);
-        for (const key in to) cur[key] = from[key] + (to[key] - from[key]) * e;
+        for (const key in to) cur[key] = to[key] == null || typeof to[key] !== 'number' ? to[key] : typeof from[key] !== 'number' ? to[key] : from[key] + (to[key] - from[key]) * e; // null·글자 값(시작이나 끝)은 트윈 없이 바로
         return k < 1;
       },
     };
@@ -251,5 +287,13 @@
     el('rect', { x: box[0], y: box[1], width: box[2], height: box[3], fill: 'url(#iso-grid)', class: 'grid-bg' }, svg);
   }
 
-  window.ISO = { P, el, TONES, mixTone, box, server, cyl, pawn, link, tag, spot, Flows, Tween, grid };
+  /* 옮길 수 있는 묶음: 안에 부품을 그리고 m.to(dx, dy, dz) 로 세계 좌표만큼 옮긴다 (CSS 등장 효과와 겹치지 않게 안쪽 g 에 건다) */
+  function mover(par, cls) {
+    const outer = el('g', { class: cls || '' }, par), g = el('g', {}, outer);
+    g.to = (dx = 0, dy = 0, dz = 0) => { const [x, y] = P(dx, dy, dz); g.setAttribute('transform', `translate(${x.toFixed(1)},${y.toFixed(1)})`); };
+    g.outer = outer;
+    return g;
+  }
+
+  window.ISO = { P, el, TONES, mixTone, box, reshape, paint, faceText, mover, server, cyl, pawn, link, tag, spot, Flows, Tween, grid };
 })();
