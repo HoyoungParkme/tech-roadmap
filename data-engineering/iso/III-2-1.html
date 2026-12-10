@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Apache Spark · Data Engineering</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Data Engineering III-2-1. Apache Spark — Driver 가 DAG 판을 쌓고, S3 의 partition 큐브가 Executor 4대(코어 4칸씩)로 흩어져 돈다 */
+(() => {
+  const { P, el, box, server, link, faceText, paint, reshape, TONES } = ISO;
+
+  // 기존 챕터의 코드 (data-engineering/part3/III-2-1.html 에서). 고친 줄:
+  //  executor_run.py 5·6줄(기본 maxPartitionBytes 128MB 기준 partition 수), 9줄(groupBy 할 user_id 를 select 에 포함), 19줄(filter(...) 자리표시 → 실제 조건)
+  //  dataframe_catalyst.py 17줄(join reorder → join 전략 선택), 19·20줄(explain 모드와 출력 모양을 맞춤)
+  const CODE = {
+    'driver_session.py': ["# Driver — SparkSession 생성 + DAG 빌드","from pyspark.sql import SparkSession","","# 클러스터 진입점 (Driver 프로세스에서 실행)","spark = (","    SparkSession.builder","    .appName(\"orders-daily\")","    .master(\"yarn\")                          # yarn / k8s / spark://...","    .config(\"spark.executor.instances\", 4)   # 워커 4대","    .config(\"spark.executor.cores\", 4)","    .config(\"spark.executor.memory\", \"8g\")","    .getOrCreate()",")","","# 아래 transformation은 \"계획\"만 만든다 — 실제 실행 X (lazy)","df = spark.read.parquet(\"s3://lake/orders/\")","daily = (","    df.filter(\"year = 2026\")","      .groupBy(\"day\")","      .sum(\"amount\")",")","# 여기까지는 DAG 빌드만 — Driver 메모리에 plan 저장","# action 호출 시 stage로 쪼개 Executor에 전송","daily.write.parquet(\"s3://lake/curated/daily/\")  # ← 실제 실행"],
+    'executor_run.py': ["# Executor 동작 — partition 단위 병렬 처리","# (Driver에서 본 코드, 실제 task는 Executor 4대에서 실행)","","df = spark.read.parquet(\"s3://lake/orders/\")","# 4 GB를 128 MB(maxPartitionBytes 기본값)씩 → 약 32 partition → 32 task","print(df.rdd.getNumPartitions())   # 약 32 (파일 구성에 따라 다름)","","# narrow transformation — partition 안에서만 (shuffle X, 빠름)","df2 = df.filter(\"amount > 100\").select(\"order_id\", \"user_id\", \"amount\")","","# wide transformation — shuffle 발생 (Executor 간 네트워크 이동)","df3 = df2.groupBy(\"user_id\").sum(\"amount\")","# - groupBy/join/distinct 는 같은 키끼리 모이려면 shuffle 필수","# - shuffle은 비싸다: 디스크 쓰기 + 네트워크 + 디스크 읽기","","# 캐시 — 자주 쓰는 중간 결과는 메모리에 (Executor 메모리 사용)","df3.cache()","df3.count()             # 첫 action 시 캐시 적재","df3.filter(\"user_id = 42\").show()  # 캐시에서 즉시 읽음"],
+    'dataframe_catalyst.py': ["# DataFrame API + Catalyst 자동 최적화","from pyspark.sql import functions as F","","orders = spark.read.parquet(\"s3://lake/orders/\")  # 컬럼 50개","users  = spark.read.parquet(\"s3://lake/users/\")","","# 사용자가 쓴 코드 (논리 계획)","result = (","    orders.join(users, \"user_id\")","          .filter(F.col(\"amount\") > 100)","          .select(\"user_id\", \"amount\", \"country\")",")","","# Catalyst가 자동으로 다시 쓴 물리 계획","#  1) Predicate pushdown : filter(amount>100)을 join 이전으로","#  2) Column pruning     : Parquet에서 user_id/amount/country만 읽음","#  3) Join 전략 선택     : 작은 쪽(users)을 broadcast해 build side로","","result.explain()","# == Physical Plan ==  (요약)","# *(2) Project [user_id, amount, country]","# +- *(2) BroadcastHashJoin [user_id], [user_id], Inner","#    :- *(1) Filter (amount > 100)","#    :  +- FileScan parquet [user_id,amount]","#    :     PushedFilters: [GreaterThan(amount,100)]","#    +- BroadcastExchange","#       +- FileScan parquet [user_id,country]"],
+    'aqe_broadcast.py': ["# 1) AQE — 런타임 자동 최적화 (Spark 3.0+)","spark.conf.set(\"spark.sql.adaptive.enabled\", True)","spark.conf.set(\"spark.sql.adaptive.coalescePartitions.enabled\", True)","spark.conf.set(\"spark.sql.adaptive.skewJoin.enabled\", True)","# - shuffle 후 작은 partition들을 자동으로 합침 (small-file 방지)","# - skew 감지 시 큰 partition을 자동 분할","","# 2) Broadcast Join — 작은 테이블은 모든 Executor에 복제 (shuffle X)","from pyspark.sql.functions import broadcast","big   = spark.read.parquet(\"s3://lake/events/\")    # 1 TB","small = spark.read.parquet(\"s3://lake/dim_user/\")  # 50 MB","","joined = big.join(broadcast(small), \"user_id\")","# - small을 모든 Executor로 복제 → shuffle 없이 local join","# - 보통 10MB~100MB 이하 테이블에 효과적","","# 3) Repartition — partition 수 조정","df = spark.read.parquet(\"s3://lake/raw/\")","# - partition 너무 많음 → task overhead, small file","# - 너무 적음 → Executor 메모리 부족, 병렬도 ↓","","df = df.repartition(200, \"user_id\")  # shuffle 후 200개로 (key 기반)","df = df.coalesce(50)                 # shuffle 없이 줄이기 (write 직전)"],
+  };
+
+  // 세계 좌표: Driver(왼쪽 위) → DAG 판이 오른쪽 아래로 줄지어 뜬다. S3 입력 더미(왼쪽), Executor 2×2(가운데), 결과 폴더(오른쪽 아래)
+  const DRV = { x: 0, y: -170, w: 70, d: 60, h: 70 };
+  const EX = [[200, -150], [330, -150], [200, -30], [330, -30]], EW = 84, ED = 74, EH = 46;
+  const ec = (i, z = EH) => [EX[i][0] + EW / 2, EX[i][1] + ED / 2, z];
+  const PILE = { x: -10, y: 30, cols: 8, rows: 4, s: 9, g: 12 };
+  const DAGX = (k) => 90 + k * 50, DAG_Y = -232, DAG_Z = 40;
+  const DIM = { x: 110, y: -40, w: 34, d: 30, h: 22 };
+  const OUT = { x: 470, y: -110, w: 80, d: 60, h: 26 };
+  const NPART = PILE.cols * PILE.rows; // 32
+  const R = {
+    task: (i) => [[DRV.x + DRV.w, DRV.y + 30, 50], ec(i, 70)],
+    read: (i) => [[PILE.x + 48, PILE.y + 24, 20], ec(i, 56)],
+    shuf: (a, b) => [ec(a, 60), [ec(a)[0], ec(a)[1], 84], [ec(b)[0], ec(b)[1], 84], ec(b, 60)],
+    write: (i) => [ec(i, 30), [OUT.x + 40, OUT.y + 30, 34]],
+    bc: (i) => [[DIM.x + 17, DIM.y + 15, 26], [DIM.x + 17, DIM.y + 15, 90], [ec(i)[0], ec(i)[1], 90], ec(i, 54)],
+    back: (i) => [ec(i, 60), [DRV.x + DRV.w, DRV.y + 30, 50]],
+  };
+  const PLAN_A = ['read', 'filter', 'groupBy', 'sum', 'write'];
+  const PLAN_B = ['read', 'join', 'filter', 'select', ''];
+  const PLAN_C = ['read', 'filter', 'join', 'select', ''];
+
+  // 수치: dag = 보이는 DAG 판 수, pile = S3 에 남은 partition, busy = Executor 마다 도는 코어 수, mem = 캐시 채움(0..1), e4 = 4번 Executor 쉼(1)
+  const BASE = { tasks: 0, shuf: '—', cols: null, dag: 0, pile: NPART, busy: 0, mem: 0, e4: 0, swap: 0 };
+  const LAZY = { ...BASE, dag: 4 };
+  const ACT = { ...BASE, dag: 5 };
+  const RUN = { ...ACT, tasks: 16, busy: 4, shuf: '없음' };
+  const SHUF = { ...RUN, shuf: '발생' };
+  const CAT = { ...BASE, dag: 4, cols: 50, shuf: '—' };
+  const BC = { ...RUN, dag: 4, shuf: '없음', cols: null };
+  const ALL = ['driver', 'dag', 'pile', 'execs', 'out'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Data Engineering', topicId: 'data-engineering', part: 'Part III Data Lake & Lakehouse', id: 'III-2-1', kick: 'Part III · Data Lake & Lakehouse · 챕터 3 / 4',
+      title: 'Apache Spark', sub: '주방장 한 명이 계획을 세우고, 보조 요리사 네 명이 나눠 굽는다.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-2-1.html', next: './III-2-2.html',
+    },
+    hud: [
+      { k: 'tasks', label: '동시에 도는 task', fmt: 'int', tone: (v) => (v >= 16 ? 'good' : '') },
+      { k: 'shuf', label: 'shuffle', tone: (v) => (v === '발생' ? 'bad' : v === '없음' ? 'good' : '') },
+      { k: 'cols', label: 'orders에서 읽는 컬럼', fmt: (v) => Math.round(v) + '<small>/ 50</small>', tone: (v) => (v >= 50 ? 'bad' : v <= 2 ? 'good' : '') },
+    ],
+    init: BASE,
+    viewBox: [-300, -215, 1000, 540],
+    boardPos: 'bl',
+    legend: [['#c2d5f7', 'Driver · 계획'], ['#fde0a8', 'partition · 데이터'], ['#c5e9b7', '도는 코어'], ['#a3e1d5', '캐시 · broadcast 복제'], ['#f8bdbd', 'shuffle']],
+    code: CODE,
+    learn: [['Driver가 계획을 세우고 action에서 실행하는 흐름', 2], ['partition·task와 shuffle 비용', 5], ['Catalyst의 pushdown과 broadcast join', 9], ['AQE와 partition 수 조정', 11]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const fl = (g, b, text, size, z) => faceText(g, { at: [b.x + 5, b.y + b.d, (b.z || 0) + (z != null ? z : b.h / 2 - 4)], face: 'left', text, size: size || 10 });
+
+      spot('driver', [DRV.x + 35, DRV.y + 30], 60); spot('pile', [PILE.x + 46, PILE.y + 24], 64); spot('execs', [265, -40], 150);
+      spot('dag', [DAGX(2) + 20, DAG_Y + 14], 120); spot('dim', [DIM.x + 17, DIM.y + 15], 34); spot('e4', ec(3).slice(0, 2), 56);
+
+      // Driver
+      const drv = node('driver', server(L.node, { ...DRV, tone: 'app' }));
+      fl(drv, DRV, 'Driver', 11, 20);
+
+      // DAG 판: Driver 옆에서 오른쪽 아래로 줄지어 뜬다
+      const dagG = node('dag', el('g', { class: 'n' }, L.node));
+      const D = [], DT = [];
+      for (let k = 0; k < 5; k++) {
+        if (k) link(dagG, [[DAGX(k) - 8, DAG_Y + 14, DAG_Z + 4], [DAGX(k), DAG_Y + 14, DAG_Z + 4]]);
+        D.push(box(dagG, { x: DAGX(k), y: DAG_Y, w: 42, d: 28, h: 7, z: DAG_Z, tone: 'app', noShadow: true }));
+        DT.push(faceText(dagG, { at: [DAGX(k) + 4, DAG_Y + 18, DAG_Z + 7], face: 'top', text: PLAN_A[k], size: 9 }));
+      }
+
+      // S3 입력: partition 큐브 32개 (8 × 4)
+      const pileG = node('pile', el('g', { class: 'n' }, L.node));
+      box(pileG, { x: PILE.x - 8, y: PILE.y - 8, w: PILE.cols * PILE.g + 12, d: PILE.rows * PILE.g + 12, h: 6, tone: 'mute' });
+      const PC = [];
+      for (let j = 0; j < PILE.rows; j++) for (let i = 0; i < PILE.cols; i++) PC.push(box(pileG, { x: PILE.x + i * PILE.g, y: PILE.y + j * PILE.g, w: PILE.s, d: PILE.s, h: 9, z: 6, tone: 'user', noShadow: true }));
+
+      // 브로드캐스트할 작은 테이블
+      const dim = node('dim', el('g', { class: 'n' }, L.node));
+      box(dim, { ...DIM, tone: 'cache' });
+
+      // Executor 4대: 윗면에 코어 4칸 + 메모리 막대
+      const execs = node('execs', el('g', { class: 'n' }, L.node));
+      const SL = [], MEM = [], BCP = [];
+      EX.forEach(([x, y], i) => {
+        const b = { x, y, w: EW, d: ED, h: EH };
+        server(execs, { ...b, tone: 'mute' }); fl(execs, b, 'E' + (i + 1), 11, 14);
+        const s = [];
+        for (let a = 0; a < 2; a++) for (let c = 0; c < 2; c++) s.push(box(execs, { x: x + 8 + a * 22, y: y + 10 + c * 26, w: 16, d: 20, h: 10, z: EH, tone: 'mute', noShadow: true }));
+        SL.push(s);
+        box(execs, { x: x + 56, y: y + 8, w: 20, d: 58, h: 3, z: EH, tone: 'mute', noShadow: true }); // 메모리 받침
+        MEM.push(box(execs, { x: x + 58, y: y + 10, w: 16, d: 54, h: 1, z: EH + 3, tone: 'cache', noShadow: true }));
+        BCP.push(box(execs, { x: x + 58, y: y + 10, w: 16, d: 16, h: 12, z: EH + 3, tone: 'cache', noShadow: true }));
+      });
+      const bcopies = node('bcopies', el('g', { class: 'n' }, L.node)); // 단계 show 로 켜는 복제본 표시
+      BCP.forEach((b) => bcopies.appendChild(b));
+
+      // 결과 폴더
+      const out = node('out', el('g', { class: 'n' }, L.node));
+      box(out, { ...OUT, tone: 'mute' }); fl(out, OUT, 'curated/daily/', 9, 8);
+
+      // 꼬리표
+      tag('driver', { at: [DRV.x + 35, DRV.y + 30, DRV.h], text: 'Driver · orders-daily', dx: -40, dy: -34 });
+      tag('execs', { at: [EX[1][0] + EW, EX[1][1] + 20, EH], text: 'Executor 4대 · 코어 4 · 8g', dx: 60, dy: -40 });
+      tag('cores', { at: [EX[0][0] + 20, EX[0][1] + 20, EH + 10], text: '코어 4칸 × 4대 = 16', dx: -110, dy: -40, tone: 'mono' });
+      tag('pile', { at: [PILE.x, PILE.y + 48, 6], text: 's3://lake/orders/ · 4 GB', dx: -60, dy: 40, tone: 'mono' });
+      tag('npart', { at: [PILE.x + 96, PILE.y + 10, 15], text: '128 MB씩 약 32조각', dx: 80, dy: 30, tone: 'brand' });
+      tag('lazy', { at: [DAGX(2) + 20, DAG_Y + 14, DAG_Z + 7], text: '아직 계획뿐', dx: 30, dy: -46, hand: true, tone: 'brand' });
+      tag('action', { at: [DAGX(4) + 20, DAG_Y + 14, DAG_Z + 7], text: 'write = action', dx: 50, dy: -30, tone: 'bad' });
+      tag('wave', { at: [...ec(1).slice(0, 2), EH + 10], text: '16개씩 두 번에 나눠 돈다', dx: 90, dy: -20, tone: 'brand' });
+      tag('narrow', { at: [...ec(0).slice(0, 2), EH + 10], text: '자기 partition 안에서 끝', dx: -30, dy: -70, tone: 'brand' });
+      tag('shuf', { at: [265, -40, 84], text: '디스크 → 네트워크 → 디스크', dx: 120, dy: -60, tone: 'bad' });
+      tag('mem', { at: [EX[3][0] + 66, EX[3][1] + 37, EH + 4], text: 'cache() · Executor 메모리', dx: 90, dy: 20, tone: 'brand' });
+      tag('push', { at: [DAGX(1) + 20, DAG_Y + 14, DAG_Z + 7], text: 'filter를 join 앞으로', dx: -30, dy: -50, hand: true, tone: 'brand' });
+      tag('prune', { at: [PILE.x + 48, PILE.y, 15], text: '50개 중 user_id · amount만', dx: 70, dy: -30, tone: 'brand' });
+      tag('dim', { at: [DIM.x + 17, DIM.y + 15, DIM.h], text: 'dim_user · 50 MB', dx: -70, dy: -24, tone: 'mono' });
+      tag('copy', { at: [...ec(1).slice(0, 2), 90], text: '모든 Executor에 복제', dx: 80, dy: -10, tone: 'brand' });
+      tag('e4', { at: [...ec(3).slice(0, 2), EH], text: '합쳐서 task ↓ · E4는 쉼', dx: 90, dy: 30, tone: 'mute' });
+      tag('out', { at: [OUT.x + 40, OUT.y + 30, OUT.h], text: '쓰기 직전 coalesce(50)', dx: 30, dy: 56, tone: 'mono' });
+
+      // 흐름
+      [0, 1, 2, 3].forEach((i) => {
+        FLOW['read' + i] = { path: R.read(i), rate: 0.9, speed: 260, tone: 'user', front: true };
+        FLOW['write' + i] = { path: R.write(i), rate: 0.6, speed: 220, tone: 'ok', front: true };
+      });
+      [[0, 3], [3, 0], [1, 2], [2, 1], [0, 1], [2, 3]].forEach(([a, b], k) => (FLOW['sh' + k] = { path: R.shuf(a, b), rate: 1.4, speed: 260, tone: 'bad', front: true }));
+
+      let key = '';
+      return {
+        draw(v, dt, step) {
+          const plan = (step && step.plan) === 'B' && v.swap > 0.5 ? 'C' : (step && step.plan) || 'A';
+          const dag = Math.round(v.dag), pile = Math.round(v.pile), busy = Math.round(v.busy), e4 = v.e4 > 0.5, mem = Math.max(0, Math.min(1, v.mem));
+          const k = [plan, dag, pile, busy, e4, Math.round(mem * 20)].join('|');
+          if (k === key) return; key = k;
+          const names = plan === 'C' ? PLAN_C : plan === 'B' ? PLAN_B : PLAN_A;
+          D.forEach((d, i) => { const on = i < dag && names[i]; d.classList.toggle('off', !on); DT[i].style.opacity = on ? 1 : 0; DT[i].textContent = names[i]; paint(d, names[i] === 'write' ? 'bad' : (plan === 'C' && i === 1) ? 'cache' : 'app'); });
+          PC.forEach((c, i) => c.classList.toggle('off', i >= pile));
+          SL.forEach((s, i) => s.forEach((b, j) => paint(b, j < busy && !(e4 && i === 3) ? 'ok' : 'mute')));
+          MEM.forEach((m) => { reshape(m, { h: 1 + 18 * mem }); m.style.opacity = mem > 0.02 ? 1 : 0; });
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: 'Driver', title: 'Driver가 클러스터를 연다',
+        body: ['Spark에서 사용자 코드를 받는 쪽은 <b>Driver</b>입니다. SparkSession.builder로 앱 이름과 클러스터(yarn)를 정하고, Executor 4대에 코어 4개, 메모리 8g씩을 요청합니다.', 'getOrCreate()에서 세션이 만들어집니다. Driver는 데이터를 직접 처리하지 않습니다. 할 일을 쪼개 Executor에게 나눠 주고 조율합니다.'],
+        code: ['driver_session.py', 1, 13, [7, 8, 9, 10, 11, 12]],
+        v: BASE, hudOff: ['cols'], show: ['driver', 'execs', 'pile'], tags: ['driver', 'execs', 'cores'], spot: 'driver', flows: [],
+        board: { h: '요청한 자원', l: 'executor.instances  4\nexecutor.cores      4\nexecutor.memory     8g\n→ 동시에 task <span class="hi">16개</span>' } },
+      { g: '원리', nm: 'lazy', title: 'transformation은 계획만 쌓는다',
+        body: ['read.parquet은 파일을 읽지 않습니다. filter, groupBy, sum도 마찬가지입니다. 줄마다 Driver 메모리의 실행 계획(<b>DAG</b>)에 노드가 하나씩 붙을 뿐입니다.', 'Executor는 아직 아무 일도 하지 않습니다. 이것을 <b>lazy evaluation</b>이라고 합니다.'],
+        code: ['driver_session.py', 15, 22, [16, 18, 19, 20, 22]],
+        v: LAZY, hudOff: ['cols'], show: ['driver', 'dag', 'execs', 'pile'], tags: ['lazy', 'pile'], spot: 'dag', flows: [],
+        board: { h: 'DAG (계획)', l: 'read.parquet → filter\n→ groupBy → sum\n실제 I/O  <span class="bad">0</span>' } },
+      { g: '해법', nm: 'action', title: 'write를 부르는 순간 실행된다',
+        body: ['write는 <b>action</b>입니다. 결과가 필요해진 이 순간 Driver가 DAG를 stage와 task로 쪼개 Executor에 보냅니다.', 'Executor는 S3에서 데이터를 읽어 계산하고, 결과를 curated/daily/에 씁니다. 계획이 실행으로 바뀝니다.'],
+        code: ['driver_session.py', 22, 24, [24]],
+        v: ACT, hudOff: ['cols'], show: ALL, tags: ['action'], spot: 'execs', flows: [],
+        board: { h: 'transformation vs action', l: 'filter · groupBy · sum  계획만\nwrite · count · show   <span class="hi">실행</span>' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let i = 0; i < 4; i++) api.shoot({ path: R.task(i), tone: 'app', speed: 300 });
+          await api.wait(1300); if (!api.alive()) return;
+          api.set({ tasks: 16, busy: 4, pile: 0 }, 800);
+          for (let i = 0; i < 4; i++) { api.flow('read' + i); }
+          await api.wait(2200); if (!api.alive()) return;
+          for (let i = 0; i < 4; i++) { api.flow('read' + i, false); api.flow('write' + i); }
+        } },
+      { g: '원리', nm: 'partition', title: '4 GB는 약 32조각이 된다',
+        body: ['Spark는 파일을 <b>partition</b>으로 나눠 읽습니다. 기본 최대 크기(maxPartitionBytes)가 128 MB라서 4 GB는 약 32조각이 되고, partition 하나가 task 하나입니다.', '코어는 4대 × 4개 = 16개입니다. 그래서 32개 task가 <b>16개씩 두 번</b>에 나눠 돕니다. partition이 병렬 처리의 단위입니다.'],
+        call: ['핵심', 'partition 수와 코어 수가 병렬도를 정합니다.'],
+        code: ['executor_run.py', 1, 6, [5, 6]],
+        v: { ...RUN, tasks: 0, busy: 0, pile: NPART }, hudOff: ['cols', 'shuf'], show: ALL, tags: ['npart', 'cores'], spot: 'pile', flows: [],
+        board: { h: 'partition과 task', l: '4 GB ÷ 128 MB ≈ <span class="hi">32</span> partition\n= 32 task\n코어 16개 → 두 번에 나눠 실행' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let w = 0; w < 2; w++) {
+            for (let i = 0; i < 4; i++) api.shoot({ path: R.read(i), tone: 'user', speed: 300 });
+            api.set({ pile: NPART - 16 * (w + 1), tasks: 16, busy: 4 }, 700);
+            await api.wait(1900); if (!api.alive()) return;
+            if (w === 0) { api.set({ busy: 0, tasks: 0 }, 300); await api.wait(600); if (!api.alive()) return; }
+          }
+          api.show('wave');
+        } },
+      { g: '원리', nm: 'narrow', title: '제자리에서 끝나는 일',
+        body: ['filter와 select는 <b>narrow transformation</b>입니다. 각 partition 안에서만 계산하면 되니 Executor끼리 데이터를 주고받지 않습니다.', '네트워크 이동이 없어서 16개 코어가 서로 기다리지 않고 동시에 빠르게 돕니다.'],
+        code: ['executor_run.py', 8, 9, [9]],
+        v: RUN, hudOff: ['cols'], show: ALL, tags: ['narrow'], spot: 'execs', flows: ['read0', 'read1', 'read2', 'read3'],
+        board: { h: 'narrow', l: 'df.filter("amount > 100")\n  .select("order_id", "user_id", "amount")\n→ shuffle <span class="ok">없음</span>' } },
+      { g: '문제', nm: 'shuffle', title: 'groupBy는 데이터를 섞는다',
+        body: ['groupBy("user_id")는 같은 user_id를 한 곳에 모아야 합니다. 그 값이 여러 Executor에 흩어져 있으니 서로 데이터를 주고받습니다. 이것이 <b>shuffle</b>입니다.', 'shuffle은 디스크에 쓰고, 네트워크로 보내고, 다시 디스크에서 읽습니다. groupBy, join, distinct가 <b>느려지는 자리</b>입니다.'],
+        code: ['executor_run.py', 11, 14, [12, 13, 14]],
+        v: SHUF, hudOff: ['cols'], show: ALL, tags: ['shuf'], spot: 'execs', flows: ['sh0', 'sh1', 'sh2', 'sh3', 'sh4', 'sh5'],
+        board: { h: 'wide transformation', l: 'groupBy · join · distinct\n1) shuffle write  디스크\n2) 네트워크 전송\n3) shuffle read   디스크' } },
+      { g: '해법', nm: 'cache', title: '다시 쓸 결과는 메모리에 둔다',
+        body: ['df3.cache()는 선언만 합니다. 첫 action인 count()에서 실제로 계산되면서 결과가 <b>Executor 메모리</b>에 올라갑니다.', '다음 show()는 shuffle을 다시 하지 않고 메모리에서 바로 읽습니다. 같은 중간 결과를 여러 번 쓸 때 효과가 큽니다.'],
+        code: ['executor_run.py', 16, 19, [17, 18, 19]],
+        v: { ...RUN, shuf: '없음' }, hudOff: ['cols'], show: ALL, tags: ['mem'], spot: null, flows: [],
+        board: { h: 'cache', l: 'cache()   선언만\ncount()   계산 + <span class="hi">메모리 적재</span>\nshow()    메모리에서 바로' },
+        run: async (api) => {
+          await api.wait(500);
+          api.set({ shuf: '발생' }, 100);
+          for (let k = 0; k < 6; k++) { api.flow('sh' + k); }
+          await api.wait(1800); if (!api.alive()) return;
+          for (let k = 0; k < 6; k++) api.flow('sh' + k, false);
+          api.set({ mem: 1, shuf: '없음' }, 1200);
+          await api.wait(1600); if (!api.alive()) return;
+          for (let i = 0; i < 4; i++) api.shoot({ path: R.back(i), tone: 'cache', speed: 280 });
+        } },
+      { g: '원리', nm: 'Catalyst', title: '쓴 순서대로 실행하지 않는다',
+        body: ['DataFrame은 스키마를 아는 분산 테이블이라 Spark가 계획을 고칠 수 있습니다. 사용자는 join → filter → select 순서로 썼습니다.', '<b>Catalyst</b> 옵티마이저는 filter를 join 앞으로 당기고(predicate pushdown), 컬럼 50개 중 필요한 것만 읽게 하고(column pruning), 작은 users를 broadcast할 쪽으로 고릅니다.'],
+        code: ['dataframe_catalyst.py', 7, 17, [9, 10, 11, 15, 16, 17]], plan: 'B',
+        v: CAT, show: ['driver', 'dag', 'pile', 'execs'], tags: ['prune'], spot: 'dag', flows: [],
+        board: { h: '사용자가 쓴 계획', l: 'orders.join(users)\n  .filter(amount > 100)\n  .select(user_id,\n          amount, country)' },
+        run: async (api) => {
+          await api.wait(1500); if (!api.alive()) return;
+          api.burst([DAGX(1) + 21, DAG_Y + 14, DAG_Z + 7], 'ok'); api.burst([DAGX(2) + 21, DAG_Y + 14, DAG_Z + 7], 'ok');
+          api.set({ swap: 1 }, 100);
+          await api.wait(300); if (!api.alive()) return;
+          api.show('push'); api.set({ cols: 2 }, 1200);
+        } },
+      { g: '결과', nm: '물리 계획', title: 'explain으로 바뀐 계획을 본다',
+        body: ['explain()은 실제로 실행될 물리 계획을 보여 줍니다. FileScan의 <b>PushedFilters</b>를 보면 amount > 100 조건이 Parquet을 읽는 단계까지 내려갔고, orders에서는 user_id와 amount 두 컬럼만 읽습니다.', 'join은 <b>BroadcastHashJoin</b>입니다. users 쪽이 BroadcastExchange로 각 Executor에 복제됩니다.'],
+        code: ['dataframe_catalyst.py', 19, 27, [22, 24, 25, 26]], plan: 'C',
+        v: { ...CAT, cols: 2 }, show: ['driver', 'dag', 'pile', 'execs'], tags: ['prune'], spot: 'pile', flows: ['read0', 'read1', 'read2', 'read3'],
+        board: { h: '== Physical Plan == (요약)', l: 'Project\n└ BroadcastHashJoin\n  ├ Filter amount > 100\n  │ └ FileScan [user_id,amount]\n  │   <span class="hi">PushedFilters</span> ✓\n  └ BroadcastExchange' } },
+      { g: '해법', nm: 'broadcast', title: '작은 쪽을 모두에게 복제한다',
+        body: ['1 TB events와 50 MB dim_user를 조인합니다. 둘 다 섞으면 1 TB가 shuffle됩니다. 대신 작은 쪽을 <b>broadcast(small)</b>로 감싸 모든 Executor에 한 벌씩 복제합니다.', '각 Executor는 자기 partition과 복제본을 그 자리에서 조인합니다. shuffle이 없습니다. 보통 10~100 MB 이하 테이블에 효과적입니다.'],
+        call: ['핵심', '큰 쪽을 옮기지 말고 작은 쪽을 나눠 줍니다.'],
+        code: ['aqe_broadcast.py', 8, 15, [11, 13, 14, 15]],
+        v: BC, show: ['driver', 'dim', 'pile', 'execs', 'out'], tags: ['dim', 'copy'], spot: 'dim', flows: [],
+        board: { h: 'broadcast join', l: 'big   events    1 TB\nsmall dim_user  50 MB\n→ small을 4대에 복제\n→ join shuffle <span class="ok">없음</span>' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let i = 0; i < 4; i++) api.shoot({ path: R.bc(i), tone: 'cache', speed: 320 });
+          await api.wait(1500); if (!api.alive()) return;
+          api.node('bcopies', true); for (let i = 0; i < 4; i++) api.burst(ec(i, 60), 'ok');
+          api.show('copy');
+          for (let i = 0; i < 4; i++) api.flow('read' + i);
+        } },
+      { g: '해법', nm: 'AQE', title: '실행 중에 계획을 다시 짠다',
+        body: ['<b>AQE</b>(Adaptive Query Execution)는 stage가 끝날 때마다 실제 결과 통계를 보고 다음 stage를 다시 짭니다. Spark 3.0에 들어왔고 3.2부터 기본으로 켜져 있습니다.', 'shuffle 뒤 잘게 남은 partition은 합쳐서 task 수를 줄이고, 한쪽으로 쏠린(skew) partition은 나눕니다. 합친 만큼 놀게 되는 코어도 생깁니다.'],
+        code: ['aqe_broadcast.py', 1, 6, [2, 3, 4, 5, 6]],
+        v: { ...BC, e4: 1 }, hudOff: ['tasks', 'cols'], show: ['driver', 'dim', 'bcopies', 'pile', 'execs', 'out'], tags: ['e4'], spot: 'e4', flows: ['write0', 'write1', 'write2'],
+        board: { h: 'AQE 켜기', l: 'adaptive.enabled                 true\ncoalescePartitions.enabled  true\nskewJoin.enabled              true' } },
+      { g: '정리', nm: 'partition 수', title: 'partition은 많아도 적어도 문제',
+        body: ['partition이 너무 많으면 task를 띄우는 비용이 커지고 작은 파일이 쏟아집니다. 너무 적으면 Executor 메모리가 모자라고 병렬도가 떨어집니다.', 'repartition(200, "user_id")은 shuffle로 키 기준 재분배하고, coalesce(50)은 shuffle 없이 수만 줄입니다. 그래서 쓰기 직전에는 <b>coalesce</b>를 씁니다.'],
+        call: ['정리', 'Driver는 계획하고 Executor는 partition 단위로 일합니다. 비용은 대부분 shuffle에서 나옵니다.'],
+        code: ['aqe_broadcast.py', 17, 23, [19, 20, 22, 23]],
+        v: { ...RUN, shuf: '없음' }, hudOff: ['cols'], show: ALL, tags: ['out'], spot: null, flows: ['write0', 'write1', 'write2', 'write3'],
+        board: { h: '수 조정', l: 'repartition(200, key)  shuffle <span class="bad">있음</span>\ncoalesce(50)           shuffle <span class="ok">없음</span>' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

@@ -2,6 +2,7 @@
    챕터 페이지는 ISO.Lesson({...}) 하나만 부른다. 틀이 머리·계기판·무대·설명 패널·단계 줄·배울 내용을 그리고
    단계 이동, 수치 트윈, 패킷 흐름, 꼬리표 등장, 키보드(←/→/Space/R)를 맡는다.
 
+   build 가 돌려주는 객체: { draw(v, dt, step) 매 프레임, enter(step, i, instant) 단계에 들어올 때 한 번 }
    ISO.Lesson({
      meta:  { topic, topicId, part, id, title, sub, kick, chips: ['입문', ...], back, old, next },
             // topicId 를 주면 마지막 단계에 닿을 때 주제 페이지 진도(localStorage trn-read-<topicId>)에 완료로 기록
@@ -15,23 +16,28 @@
      build(ctx) { ... return { draw(v) {} } },  // 장면을 세운다. ctx 는 아래
      steps: [{ g, nm, title, body: ['<p> 내용'], call: ['핵심'|'주의'|'정리', '글'], code: [file, from, to, [강조 줄]],
                v: {수치}, show: [노드 id], tags: [꼬리표 id], spot: 고리 id | null, flows: [흐름 id],
-               board: { h, l } | { h, cmp: [[이름, 전, 후, 단위]] } | null, run: async (api) => {} }],
+               board: { h, l } | { h, cmp: [[이름, 전, 후, 단위]] } | { h, rows: [[칸...]], head } | null, run: async (api) => {} }],
    })
 
-   ctx = { svg, L: { link, spot, pk, node, fx, tag }, N, T, S, FLOW, ISO, P, el, tag(id, o), spot(id, at, r), node(id, g) }
+   ctx = { svg, L: { floor, link, spot, pk, node, fx, tag }, N, T, S, FLOW, ISO, P, el, tag(id, o), spot(id, at, r), node(id, g) }
+     - L.floor: 선·패킷·노드보다 아래 층(바닥 판, 구역 바닥). box(L.floor, ...) 를 node(id, g) 로 등록하면 켜고 끌 수 있다.
      - N[id]: 단계의 show 로 켜고 끄는 노드(g). 꺼지면 위에서 내려오며 나타난다. g 에 class 'n' 이 있어야 움직임이 붙는다.
      - T[id]: 꼬리표. 단계의 tags 에 있으면 차례로 나타난다.
      - S[id]: 바닥 강조 고리. 단계의 spot 하나만 켜진다.
      - FLOW[id]: { path, rate, speed, tone, back, backTone, size, front } 패킷 흐름. front: true 면 노드 위에 그린다(상자 사이를 지나도 안 가려짐). path 점은 [x, y] 또는 [x, y, z](공중·판 위로 다님)
    api (run 안에서) = { alive(), wait(ms), shoot({path, tone, speed}), show(tagId), hide(tagId), say(tagId, 글), burst([x,y,z]),
-                        set(vals, ms), node(id, on), flow(id, on | {rate, ...덮어쓸 값}) }
+                        set(vals, ms), node(id, on), flow(id, on | {rate, ...덮어쓸 값}), slide(mover, [dx,dy,dz], ms) }
      - set 은 넘긴 수치만 바꾸고 나머지는 원래 가던 목표를 이어 간다.
      - flow(id, false) 로 끄고, flow(id) 또는 flow(id, { rate: 3 }) 로 켠다.
    step.hudOff: ['k', ...] — 이 단계에서 계기판 값을 '—'로 끈다(근거 수치가 없는 단계). 값이 null 이어도 '—'.
    v 의 값은 숫자(트윈), 글자(계기판에 그대로, 트윈 없음), null('—') 모두 된다.
+   step.view: [x, y, w, h] — 이 단계의 화면 틀(카메라 확대·이동). 기본 viewBox 안쪽을 잡는다. 꼬리표·카드가 그 틀 안에 들어오게.
+   step.dim: [노드 id] — 보이되 흐리게(점선 대신 '지금은 관계없음'). style.opacity 를 직접 주지 말 것(.off 를 덮는다).
    step.say: { tagId: '글' } — 이 단계에서만 꼬리표 글을 바꾼다(다른 단계에서는 원래 글).
    부품(iso.js): box({..., z}) 띄운 상자, reshape(g, {h, z}) 높이 바꾸기, paint(g, tone) 다시 칠하기,
-                 faceText(par, {at, face: 'left'|'right'|'top', text, size}) 면 위 글자, tag(...)._say(글),
+                 faceText(par, {at, face: 'left'|'right'|'top', text, size, fit}) 면 위 글자(fit: 면 폭, 넘으면 글자를 줄임), tag(...)._say(글),
+                 sortDepth(par) 앞뒤 가림 다시 맞추기(자식의 _at 기준), pawn({x, y, z}) 높이 위 사람,
+                 label(par, {at, text, cls, dx, dy}) 무대 글자(꼬리표 수에 안 듦), ctx.tag(id, {..., parent: mover}) 따라 움직이는 꼬리표,
                  mover(par) 옮길 수 있는 묶음(m.to(dx,dy,dz); 노드로 켜고 끌 땐 node(id, m.outer)), api.burst(at, 'ok'|'warn') 초록·주황 고리
 */
 (function () {
@@ -90,13 +96,13 @@
     const svg = document.getElementById('svg');
     const defs = el('defs', {}, svg);
     const Lgrid = el('g', {}, svg);
-    const L = { link: el('g', {}, svg), spot: el('g', {}, svg), pk: el('g', {}, svg), node: el('g', {}, svg), fx: el('g', {}, svg), tag: el('g', {}, svg) };
+    const L = { floor: el('g', {}, svg), link: el('g', {}, svg), spot: el('g', {}, svg), pk: el('g', {}, svg), node: el('g', {}, svg), fx: el('g', {}, svg), tag: el('g', {}, svg) };
     svg.setAttribute('viewBox', C.viewBox.join(' '));
     grid(Lgrid, defs, C.viewBox);
     const N = {}, T = {}, S = {}, FLOW = {};
     const ctx = {
       svg, L, N, T, S, FLOW, ISO, P, el,
-      tag: (id, o) => (T[id] = ISO.tag(L.tag, o)),
+      tag: (id, o) => (T[id] = ISO.tag(o.parent || L.tag, o)), // o.parent: mover 를 주면 함께 움직인다
       spot: (id, at, r) => (S[id] = ISO.spot(L.spot, at, r)),
       node: (id, g) => { N[id] = g; return g; },
     };
@@ -142,6 +148,8 @@
             const row = (cls, n) => `<div class="row"><div class="bar ${cls}" style="width:${Math.max(2, (n / mx) * 68)}%"></div><span>${f(n)}</span></div>`;
             return `<div class="m">${m}</div><div class="bars">${row('b', a)}${row('a', z)}</div>`;
           }).join('') + '</div>';
+        } else if (b.rows) { // 표: rows = [[칸, 칸, ...], ...], 첫 줄을 머리로 쓰려면 head: true
+          inner += '<table class="btab">' + b.rows.map((r, i) => `<tr>${r.map((c) => (b.head && i === 0 ? `<th>${c}</th>` : `<td>${c}</td>`)).join('')}</tr>`).join('') + '</table>';
         } else inner += `<div class="bl">${b.l}</div>`;
         board.innerHTML = inner;
         board.classList.remove('off');
@@ -187,6 +195,19 @@
     /* 단계 적용 */
     let cur = 0, token = 0, paused = false, hudOff = [];
     const now = () => performance.now();
+    // 카메라: viewBox 를 부드럽게 옮긴다 (확대·이동)
+    let cam = C.viewBox.slice(), camAnim = 0;
+    function camTo(vb, ms) {
+      const from = cam.slice(), t0 = performance.now(), id = ++camAnim, e = (k) => 1 - Math.pow(1 - k, 3);
+      const f = (now) => {
+        if (id !== camAnim) return;
+        const k = ms ? Math.min(1, (now - t0) / ms) : 1, q = e(k);
+        cam = from.map((v, i) => v + (vb[i] - v) * q);
+        svg.setAttribute('viewBox', cam.map((v) => v.toFixed(1)).join(' '));
+        if (k < 1) requestAnimationFrame(f);
+      };
+      if (ms) requestAnimationFrame(f); else f(t0);
+    }
     function setScene(s, instant) {
       svg.classList.toggle('instant', !!instant);
       hudOff = s.hudOff || [];
@@ -197,6 +218,7 @@
         else if (t._orig != null) { t._say(t._orig); t._orig = null; }
       }
       for (const id in N) N[id].classList.toggle('off', !(s.show || []).includes(id));
+      for (const id in N) N[id].classList.toggle('dim', (s.dim || []).includes(id)); // step.dim: 흐리게 둘 노드
       let d = 0;
       for (const id in T) {
         const on = (s.tags || []).includes(id);
@@ -204,6 +226,7 @@
         T[id].classList.toggle('off', !on);
       }
       for (const id in S) S[id].classList.toggle('off', s.spot !== id);
+      camTo(s.view || C.viewBox, instant ? 0 : 900); // step.view: 이 단계의 화면 틀(카메라). 없으면 기본 viewBox
       F.clearAll();
       (s.flows || []).forEach((f) => { if (!FLOW[f]) console.error('없는 흐름', f); else F.set(f, FLOW[f]); });
       if (instant) V.jump(s.v || {}); else V.go(s.v || {}, 1300, now());
@@ -215,6 +238,7 @@
       cur = i; token++;
       const s = C.steps[i];
       setScene(s, !!opts.instant);
+      if (scene.enter) scene.enter(s, i, !!opts.instant); // 단계에 들어올 때 한 번 (범주형 상태 바꾸기)
       if (changed && !opts.instant) for (const k in hudEl) {
         if (s.v && k in s.v && Math.round(V.cur[k]) !== Math.round(s.v[k])) { hudEl[k].classList.remove('flash'); void hudEl[k].offsetWidth; hudEl[k].classList.add('flash'); }
       }
@@ -241,7 +265,18 @@
         set: (vals, ms = 900) => { if (my === token) V.go(vals, ms, now()); },
         node: (id, on) => { if (my === token) N[id].classList.toggle('off', !on); },
         flow: (id, on = true) => { if (my === token) { if (on && FLOW[id]) F.set(id, typeof on === 'object' ? { ...FLOW[id], ...on } : FLOW[id]); else F.set(id, null); } },
-        say: (id, text) => { if (my === token) T[id]._say(text); },
+        say: (id, text) => { if (my === token) { const g = T[id]; if (g._orig == null) g._orig = [...g.querySelectorAll('tspan')].map((x) => x.textContent).join('\n'); g._say(text); } }, // 다음 단계에서 원래 글로 돌아간다
+        // mover 를 지금 자리에서 to([dx,dy,dz])까지 ms 동안 미끄러지게 옮긴다 (끝나면 resolve)
+        slide: (m, to, ms = 700) => new Promise((res) => {
+          const from = (m.pos || [0, 0, 0]).slice(), t0 = performance.now(), e = (k) => 1 - Math.pow(1 - k, 3);
+          const f = (now) => {
+            if (my !== token) return res();
+            const k = Math.min(1, (now - t0) / ms), q = e(k);
+            m.to(...from.map((v, i) => v + ((to[i] || 0) - v) * q));
+            if (k < 1) requestAnimationFrame(f); else res();
+          };
+          requestAnimationFrame(f);
+        }),
       };
     }
     function replay() {

@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CDC (Change Data Capture) · Data Engineering</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Data Engineering I-2-2. CDC — 통째로 복사하던 것을, 변경 로그(WAL)를 따라 읽는 것으로 */
+(() => {
+  const { el, box, server, cyl, link, faceText, mover, paint, mixTone } = ISO;
+
+  // 기존 챕터의 코드 (data-engineering/part1/I-2-2.html 에서 그대로, 고친 줄: snapshot-cron.yml 14·20, postgresql.conf 8, debezium-connector.yml 9·18)
+  const CODE = {
+    "snapshot-cron.yml": ["# 매일 새벽 2시 cron — 전체 dump","apiVersion: batch/v1","kind: CronJob","metadata:","  name: orders-snapshot","spec:","  schedule: \"0 2 * * *\"           # 매일 02:00","  jobTemplate:","    spec:","      template:","        spec:","          containers:","          - name: dump","            image: postgres:16          # aws CLI를 더한 이미지라고 가정","            command: [\"sh\", \"-c\"]","            args:","            - |","              pg_dump -h prod-db -t orders \\","                | aws s3 cp - s3://dw/orders/$(date +%F).sql","          restartPolicy: OnFailure","# 한계","# - 1억 row → SELECT 1시간, 운영 DB 부하 ↑","# - 24h 지연 (어제 데이터까지만)","# - DELETE된 row 추적 어려움","# - 변경 1% / 그대로 99% 인데 100% 다 복사","#","# → \"변경분만\" 가져올 수 없을까?"],
+    "postgresql.conf": ["# PostgreSQL — logical replication 활성화","# postgresql.conf","wal_level = logical              # WAL을 row 변경 단위로 기록","max_replication_slots = 10       # 동시 구독자 N개","max_wal_senders = 10","","# pg_hba.conf — replication 사용자 허용","# host  shop  cdc_user  10.0.0.0/8  scram-sha-256   # 논리 복제는 DB 이름으로 매칭","","---","# DB에서 publication + replication slot 생성","CREATE PUBLICATION orders_pub","  FOR TABLE orders, payments;","","SELECT pg_create_logical_replication_slot(","  'debezium_slot',","  'pgoutput'                    -- PG 내장 plugin",");","","# → INSERT/UPDATE/DELETE가 row로 흘러나옴","# → 운영 DB SELECT 부하 0","# → 슬롯 미소비 시 WAL 쌓임 (모니터링 필수)","#","# MySQL은 binlog (ROW format) 으로 동일 개념 제공","# binlog_format = ROW, binlog_row_image = FULL"],
+    "debezium-connector.yml": ["# Kafka Connect — Debezium PG connector","name: orders-pg-connector","config:","  connector.class: io.debezium.connector.postgresql.PostgresConnector","  database.hostname: prod-db.internal","  database.port: 5432","  database.user: cdc_user","  database.dbname: shop","  # database.server.name 은 Debezium 2.0에서 빠짐 → topic.prefix","  plugin.name: pgoutput","  slot.name: debezium_slot","  publication.name: orders_pub","  table.include.list: public.orders,public.payments","  topic.prefix: shop                # → topic: shop.public.orders","  snapshot.mode: initial            # 최초 스냅샷 + 이후 stream","","---","# Kafka topic envelope (before 전체 값은 REPLICA IDENTITY FULL 일 때)","# {","#   \"op\": \"u\",                    # c=create, u=update, d=delete","#   \"ts_ms\": 1714972800123,","#   \"before\": { \"id\": 2, \"status\": \"paid\",    \"amount\": 250 },","#   \"after\":  { \"id\": 2, \"status\": \"shipped\", \"amount\": 250 },","#   \"source\": { \"db\": \"shop\", \"table\": \"orders\", \"lsn\": \"0/1A2B40\" }","# }"],
+    "consumers.yml": ["# 같은 Kafka topic을 구독하는 여러 consumer","consumers:","  - name: cache-invalidator","    topic: shop.public.products","    action: redis DEL product:{pk}","    sla: stale 캐시 0","","  - name: dw-sink","    topic: shop.public.orders","    action: S3 / BigQuery upsert","    sla: T+1 → 분 단위","","  - name: search-indexer","    topic: shop.public.products","    action: Elasticsearch bulk upsert","    sla: 즉시 검색 반영","","  - name: audit-logger","    topic: shop.*","    action: S3 immutable append","    sla: 누가/언제/뭐 변경 추적","","# 주의사항","# - 전달 보장: at-least-once (중복 가능)","#   → consumer는 반드시 idempotent","#   → e.g. UPSERT BY pk, dedupe (table, pk, lsn)","# - 스키마 변경: schema registry 연동","# - 큰 테이블: incremental snapshot 옵션 사용","# - slot 미소비: WAL 쌓임 → lag 알람 필수"],
+  };
+
+  // 세계 좌표: PostgreSQL → WAL 테이프 → Debezium → Kafka 토픽 3개 → 소비자 4곳 (왼쪽 위 → 오른쪽 아래)
+  const DB = [0, 0], DB_R = 32;
+  const WAL_X = 56, WAL_STEP = 22, WAL_N = 8;
+  const DBZ = { x: 250, y: -25, w: 50, d: 50 };
+  const LANES = [-100, -140, -180]; // orders · payments · products
+  const K = { x: 330, w: 80 };
+  const FAN = 440, CX = 470;
+  const CONS = [-290, -210, -130, -50]; // cache · dw · search · audit
+  const BUCKET = { x: 170, y: -250, w: 80, d: 50 };
+  const WAL_OPS = ['ok', 'user', 'bad', 'user', 'ok', 'user', 'ok', 'bad']; // INSERT · UPDATE · DELETE
+  const walX = (k) => WAL_X + k * WAL_STEP;
+  const lane = (i) => [[DBZ.x + DBZ.w, 0, 10], [DBZ.x + DBZ.w + 14, 0, 10], [DBZ.x + DBZ.w + 14, LANES[i], 6], [K.x + K.w, LANES[i], 6]];
+  const fan = (li, ci) => [[K.x + K.w, LANES[li]], [FAN, LANES[li]], [FAN, CONS[ci]], [CX, CONS[ci]]];
+  const R = {
+    snap: [[DB_R - 2, -12], [110, -12], [110, BUCKET.y + 25], [BUCKET.x, BUCKET.y + 25]],
+    wal: [[DB_R, 0, 4], [walX(WAL_N) + 4, 0, 4]],
+    read: [[walX(5), 0, 12], [DBZ.x, 0, 12]],
+  };
+
+  const SNAP = { lag: '24시간', sel: '1억 행 · 1시간', copy: '100%', dump: 0, wal: 0, slot: 0, pile: 0, topic: 0, hot: 0 };
+  const LOG = { ...SNAP, lag: null, sel: '0', copy: '변경분만', dump: 5, wal: 4 };
+  const DBZV = { ...LOG, lag: '실시간', wal: 6, slot: 6, topic: 3 };
+  const BASE = ['db', 'rows'];
+  const LOGV = [...BASE, 'walTape', 'walLink'];
+  const CDCV = [...LOGV, 'slotFlag', 'dbz', 'kafka', 'kLinks'];
+  const FANV = [...CDCV, 'cons', 'fLinks'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Data Engineering', topicId: 'data-engineering', part: 'Part I 데이터 엔지니어링 개론', id: 'I-2-2', kick: 'Part I · 데이터 엔지니어링 개론 · 챕터 4 / 4',
+      title: 'CDC (Change Data Capture)', sub: '매일 통째로 복사하던 테이블을, 변경 로그를 따라 읽어 실시간으로.',
+      chips: ['중급'], back: '../index.html', old: '../part1/I-2-2.html', next: './II-1-1.html',
+    },
+    hud: [
+      { k: 'lag', label: 'DW 반영 지연', tone: (v) => (v === '24시간' ? 'bad' : v === '실시간' ? 'good' : '') },
+      { k: 'sel', label: '운영 DB 전체 SELECT', tone: (v) => (v === '0' ? 'good' : v && v !== '—' ? 'bad' : '') },
+      { k: 'copy', label: '옮기는 양' },
+    ],
+    init: SNAP,
+    viewBox: [-170, -140, 890, 420],
+    boardPos: 'bl',
+    legend: [['#c5e9b7', 'INSERT'], ['#fde0a8', 'UPDATE'], ['#f8bdbd', 'DELETE'], ['#a3e1d5', 'CDC 메시지'], ['#d9ccf4', '통째 복사']],
+    code: CODE,
+    learn: [['스냅샷 복사의 한계', 0], ['WAL과 replication slot', 2], ['Debezium이 만드는 표준 메시지', 6], ['여러 소비자와 운영 주의점', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 연결선
+      link(node('snapLink', el('g', { class: 'n' }, L.link)), R.snap);
+      link(node('walLink', el('g', { class: 'n' }, L.link)), [[DB_R, 0], [DBZ.x, 0]]);
+      const kl = node('kLinks', el('g', { class: 'n' }, L.link));
+      LANES.forEach((_, i) => link(kl, lane(i)));
+      const fl = node('fLinks', el('g', { class: 'n' }, L.link));
+      [[2, 0], [0, 1], [2, 2], [1, 3]].forEach(([l, c]) => link(fl, fan(l, c), 'soft'));
+
+      spot('db', DB, 56); spot('rows', [24, 74], 64); spot('bucket', [210, -225], 56); spot('wal', [walX(4), 0], 110);
+      spot('slot', [walX(6), 6], 34); spot('dbz', [275, 0], 46); spot('kafka', [370, -140], 70); spot('cons', [CX + 20, -170], 136);
+
+      // PostgreSQL 과 orders 테이블 (한 행 = 네 칸)
+      const db = node('db', cyl(L.node, { x: DB[0], y: DB[1], r: DB_R, h: 70, tone: 'db', bands: [0.33, 0.66] }));
+      const rowsG = node('rows', el('g', { class: 'n' }, L.node));
+      box(rowsG, { x: -36, y: 44, w: 120, d: 64, h: 4, tone: 'mute' });
+      const rows = [];
+      for (let k = 0; k < 5; k++) rows.push(['mute', 'user', 'ok', 'db'].map((t, c) => box(rowsG, { x: -30 + c * 28, y: 50 + k * 11, w: 26, d: 8, h: 7, z: 4, tone: t, noShadow: true })));
+
+      // 스냅샷: CronJob 과 S3 덤프 파일
+      const cron = node('cron', el('g', { class: 'n' }, L.node));
+      server(cron, { x: 50, y: -190, w: 34, d: 34, h: 28, tone: 'mute' });
+      faceText(cron, { at: [54, -156, 8], face: 'left', text: '02:00', size: 9 });
+      const bucket = node('bucket', el('g', { class: 'n' }, L.node));
+      box(bucket, { ...BUCKET, h: 5, tone: 'mute' });
+      const dump = [0, 1, 2, 3, 4].map((k) => box(bucket, { x: BUCKET.x + 14, y: BUCKET.y + 10, w: 52, d: 30, h: 6, z: 5 + k * 7, tone: 'db', noShadow: true }));
+      node('ghostRow', box(L.node, { x: -30, y: 105, w: 110, d: 8, h: 7, z: 4, dash: true, cls: 'ghost' }));
+
+      // WAL 테이프: 변경마다 한 칸 (INSERT 초록 · UPDATE 노랑 · DELETE 빨강)
+      const walG = node('walTape', el('g', { class: 'n' }, L.node));
+      const wal = WAL_OPS.map((t, k) => { const b = box(walG, { x: walX(k), y: -8, w: 16, d: 16, h: 10, tone: t }); b.classList.add('off'); return b; });
+
+      // replication slot: 어디까지 읽었는지 꽂아 두는 깃발
+      const slotM = mover(L.node, 'n');
+      box(slotM, { x: WAL_X + 4, y: 12, w: 8, d: 8, h: 36, tone: 'cache' });
+      box(slotM, { x: WAL_X + 4, y: 12, w: 8, d: 18, h: 10, z: 26, tone: 'cache', noShadow: true });
+      node('slotFlag', slotM.outer);
+
+      // Debezium (Kafka Connect)
+      node('dbz', server(L.node, { ...DBZ, h: 44, tone: 'cache' }));
+
+      // Kafka 토픽 3개
+      const kafka = node('kafka', el('g', { class: 'n' }, L.node));
+      const kCubes = LANES.map((y) => { box(kafka, { x: K.x, y: y - 9, w: K.w, d: 18, h: 3, tone: 'mute' }); return [0, 1, 2, 3].map((k) => { const b = box(kafka, { x: K.x + 6 + k * 18, y: y - 7, w: 12, d: 14, h: 9, z: 3, tone: 'cache', noShadow: true }); b.classList.add('off'); return b; }); });
+
+      // 소비자 4곳
+      const cons = node('cons', el('g', { class: 'n' }, L.node));
+      ['cache', 'app', 'ok', 'mute'].forEach((t, i) => server(cons, { x: CX, y: CONS[i] - 17, w: 40, d: 34, h: i === 3 ? 22 : 34, tone: t }));
+
+      // 꼬리표
+      tag('db', { at: [DB[0], 0, 70], text: 'PostgreSQL · shop', dx: 0, dy: -40 });
+      tag('rows', { at: [84, 108, 4], text: 'orders', dx: 60, dy: 20 });
+      tag('cron', { at: [84, -190, 28], text: 'CronJob · 매일 02:00', dx: 40, dy: -40 });
+      tag('bucket', { at: [BUCKET.x + BUCKET.w, BUCKET.y + 25, 5], text: 's3://dw/orders/날짜.sql', dx: 90, dy: 10, tone: 'mono' });
+      tag('changed', { at: [84, 66, 11], text: '바뀐 건 1행뿐', dx: 110, dy: 30, hand: true, tone: 'bad' });
+      tag('gone', { at: [-30, 113, 8], text: '지운 행은 흔적 없음', dx: 120, dy: 80, tone: 'bad' });
+      tag('wal', { at: [WAL_X, -8, 10], text: 'WAL · wal_level = logical', dx: 120, dy: -40, tone: 'mono' });
+      tag('pub', { at: [DB[0] + 20, -20, 50], text: 'PUBLICATION orders, payments', dx: 120, dy: -60, tone: 'mono' });
+      tag('slot', { at: [walX(6) + 8, 16, 36], text: 'debezium_slot · LSN 0/1A2B40', dx: 80, dy: -50, tone: 'brand mono' });
+      tag('slotOld', { at: [walX(2) + 8, 16, 36], text: 'slot이 멈춘 자리', dx: 60, dy: -60, tone: 'brand' });
+      tag('nosel', { at: [walX(3), 8, 10], text: 'SELECT 없이 읽는다', dx: 30, dy: 50, hand: true, tone: 'brand' });
+      tag('pile', { at: [walX(7) + 16, 8, 10], text: 'WAL이 쌓인다', dx: 50, dy: 60, hand: true, tone: 'bad' });
+      tag('dbz', { at: [DBZ.x + DBZ.w, DBZ.y, 44], text: 'Debezium · Kafka Connect', dx: 80, dy: 70, tone: 'brand' });
+      tag('topic', { at: [K.x, LANES[0] + 9, 3], text: 'shop.public.orders', dx: -60, dy: 80, tone: 'mono' });
+      tag('init', { at: [K.x, LANES[2] - 9, 3], text: 'snapshot.mode: initial', dx: 40, dy: -50, tone: 'mono' });
+      tag('cCache', { at: [CX + 40, CONS[0] + 17, 34], text: 'Redis DEL', dx: 0, dy: -40 });
+      tag('cDw', { at: [CX + 40, CONS[1] + 17, 34], text: 'DW upsert', dx: 50, dy: -10 });
+      tag('cSearch', { at: [CX + 40, CONS[2] + 17, 34], text: 'Elasticsearch', dx: 60, dy: 0 });
+      tag('cAudit', { at: [CX + 40, CONS[3] + 17, 22], text: '감사 로그 · append', dx: 60, dy: 10 });
+      tag('dup', { at: [CX, CONS[1], 34], text: '두 번 와도 한 번', dx: -90, dy: -70, hand: true, tone: 'brand' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        walIn: { path: R.wal, rate: 1.2, speed: 160, tone: 'cache', front: true },
+        read: { path: R.read, rate: 1.6, speed: 160, tone: 'cache', front: true },
+        k0: { path: lane(0), rate: 1.2, speed: 200, tone: 'cache', front: true },
+        k1: { path: lane(1), rate: 0.7, speed: 200, tone: 'cache', front: true },
+        k2: { path: lane(2), rate: 0.9, speed: 200, tone: 'cache', front: true },
+        f0: { path: fan(2, 0), rate: 0.9, speed: 190, tone: 'cache' },
+        f1: { path: fan(0, 1), rate: 1.2, speed: 190, tone: 'cache' },
+        f2: { path: fan(2, 2), rate: 0.9, speed: 190, tone: 'cache' },
+        f3: { path: fan(1, 3), rate: 0.9, speed: 190, tone: 'cache' },
+      });
+
+      let key = '';
+      return {
+        draw(v, dt, step) {
+          const k2 = [v.dump, v.wal, v.topic, v.pile].map(Math.round).join() + (step && step.mark ? step.mark : '');
+          if (k2 !== key) {
+            const [d, w, tp] = k2.split(',').map((s) => parseInt(s, 10));
+            dump.forEach((b, k) => b.classList.toggle('off', k >= d));
+            wal.forEach((b, k) => b.classList.toggle('off', k >= w));
+            kCubes.forEach((a) => a.forEach((b, k) => b.classList.toggle('off', k >= tp)));
+            rows.forEach((r, k) => r.forEach((b, c) => paint(b, step && step.mark === 'changed' && k !== 1 ? 'mute' : ['mute', 'user', 'ok', 'db'][c])));
+            key = k2;
+          }
+          slotM.to(v.slot * WAL_STEP, 0, 0);
+          paint(db, mixTone('db', 'bad', v.hot));
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '매일 통째 dump', title: '새벽 2시에 테이블 전체를 복사한다',
+        body: ['가장 단순한 방법입니다. Kubernetes CronJob이 매일 02:00에 컨테이너를 띄우고, pg_dump로 orders 테이블을 <b>통째로</b> 읽어 S3에 올립니다.', '바뀌었는지는 보지 않습니다. 첫 행부터 끝 행까지 그대로 다 복사합니다.'],
+        code: ['snapshot-cron.yml', 1, 20, [3, 7, 14, 18, 19]],
+        v: SNAP, show: [...BASE, 'cron', 'bucket', 'snapLink'], tags: ['db', 'rows', 'cron', 'bucket'], spot: 'bucket', flows: [],
+        board: { h: 'pg_dump → S3', l: 'pg_dump -h prod-db -t orders\n  | aws s3 cp - s3://dw/orders/<span class="hi">$(date +%F)</span>.sql' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let k = 0; k < 5; k++) {
+            await api.shoot({ path: R.snap, tone: 'db', speed: 380 }); if (!api.alive()) return;
+            api.set({ dump: k + 1 }, 150);
+          }
+        } },
+      { g: '문제', nm: '스냅샷의 한계', title: '느리고, 하루 늦고, 지운 행은 모른다',
+        body: ['1억 행이면 이 SELECT만 1시간이 걸리고 그동안 운영 DB가 무거워집니다. DW에 보이는 데이터는 늘 <b>24시간</b> 늦습니다.', '밤사이 지워진 행은 덤프에 아예 없으니 지워졌다는 사실도 알 수 없습니다. 게다가 바뀐 건 1%인데 100%를 복사합니다.'],
+        call: ['핵심', '필요한 것은 "바뀐 것만" 가져오는 방법입니다.'],
+        code: ['snapshot-cron.yml', 21, 27, [22, 23, 24, 25, 27]],
+        v: { ...SNAP, dump: 5, hot: 0.7 }, mark: 'changed', show: [...BASE, 'cron', 'bucket', 'snapLink', 'ghostRow'], tags: ['changed', 'gone', 'bucket'], spot: 'rows', flows: [],
+        board: { h: '한계', l: '1억 행 → SELECT <span class="bad">1시간</span>\n24시간 지연\nDELETE 추적 어려움\n변경 1%인데 <span class="bad">100%</span> 복사' } },
+      { g: '원리', nm: 'WAL', title: 'DB는 모든 변경을 로그에 먼저 쓴다',
+        body: ['PostgreSQL은 데이터를 바꾸기 전에 그 변경을 WAL(Write-Ahead Log)에 기록합니다. MySQL에는 binlog가 같은 역할을 합니다.', 'wal_level을 <b>logical</b>로 바꾸면 WAL에 행 단위 변경 내용이 남아, 밖에서 읽어 갈 수 있습니다. 구독용 슬롯과 sender는 10개까지 열어 둡니다.'],
+        code: ['postgresql.conf', 1, 8, [3, 4, 5, 8]],
+        v: { ...LOG, wal: 0 }, show: LOGV, tags: ['db', 'wal'], spot: 'wal', flows: ['walIn'],
+        board: { h: 'postgresql.conf', l: 'wal_level = <span class="hi">logical</span>\nmax_replication_slots = 10\nmax_wal_senders = 10' },
+        run: async (api) => {
+          for (let k = 1; k <= 6; k++) { await api.wait(650); if (!api.alive()) return; api.set({ wal: k }, 120); }
+        } },
+      { g: '원리', nm: 'publication · slot', title: '무엇을 읽고, 어디까지 읽었나',
+        body: ['PUBLICATION으로 orders와 payments 두 테이블만 발행 대상으로 묶습니다. 그리고 pgoutput 플러그인으로 replication slot을 만듭니다.', '슬롯은 구독자가 WAL을 어디까지 읽었는지 <b>LSN</b>(로그 위치)으로 기억하는 깃발입니다. 연결이 끊겼다 다시 붙어도 그 자리부터 이어 읽습니다.'],
+        code: ['postgresql.conf', 10, 18, [12, 13, 15, 16, 17]],
+        v: { ...LOG, wal: 6, slot: 2 }, show: [...LOGV, 'slotFlag'], tags: ['pub', 'slot', 'wal'], spot: 'slot', flows: ['walIn'],
+        board: { h: 'slot 만들기', l: "publication  orders_pub\nslot         debezium_slot\nplugin       'pgoutput'\n읽은 위치    <span class=\"hi\">LSN</span>으로 기억" },
+        run: async (api) => {
+          await api.wait(800);
+          for (let k = 3; k <= 6; k++) { await api.wait(900); if (!api.alive()) return; api.set({ slot: k }, 500); }
+        } },
+      { g: '결과', nm: 'SELECT 0', title: '행 변경이 스트림으로 흘러나온다',
+        body: ['슬롯을 통해 INSERT, UPDATE, DELETE가 행 단위로 차례로 나옵니다. 지운 행도 DELETE 이벤트로 남습니다.', '운영 DB에 SELECT를 한 번도 걸지 않습니다. 이미 쓰고 있던 로그를 따라 읽을 뿐이라 <b>조회 부하가 0</b>입니다.'],
+        code: ['postgresql.conf', 20, 21, [20, 21]],
+        v: { ...LOG, wal: 8, slot: 6 }, show: [...LOGV, 'slotFlag'], tags: ['wal', 'slot', 'nosel'], spot: 'wal', flows: ['walIn'],
+        board: { h: '흘러나오는 이벤트', l: '0/1A2B3C  <span class="ok">INSERT</span> orders #6\n0/1A2B40  UPDATE orders #2\n0/1A2B47  <span class="bad">DELETE</span> payments #11' } },
+      { g: '주의', nm: '슬롯 미소비', title: '아무도 안 읽으면 WAL이 쌓인다',
+        body: ['슬롯은 "여기부터는 아직 안 읽었다"고 붙잡아 둡니다. 구독자가 멈추면 PostgreSQL은 그 뒤의 WAL을 지우지 못하고 계속 쌓습니다. 디스크가 찰 수 있으니 <b>모니터링이 필수</b>입니다.', 'MySQL은 binlog_format = ROW, binlog_row_image = FULL로 같은 개념을 씁니다.'],
+        code: ['postgresql.conf', 22, 25, [22, 24, 25]],
+        v: { ...LOG, wal: 8, slot: 2, hot: 0.5 }, show: [...LOGV, 'slotFlag'], tags: ['slotOld', 'pile', 'db'], spot: 'slot', flows: ['walIn'],
+        board: { h: '적체', l: '읽은 곳  LSN (깃발)\n쓴 곳    맨 끝\n그 사이 → <span class="bad">지우지 못하는 WAL</span>' } },
+      { g: '해법', nm: 'Debezium', title: '표준 도구가 슬롯을 읽어 Kafka로',
+        body: ['직접 슬롯을 읽는 대신 <b>Debezium</b>을 씁니다. Kafka Connect 위에서 도는 오픈소스 CDC 커넥터로, PostgreSQL, MySQL, MongoDB 등을 지원합니다.', 'PostgresConnector에 앞에서 만든 debezium_slot과 orders_pub을 물리면, WAL을 읽고 깃발을 앞으로 옮기면서 Kafka에 메시지를 올립니다.'],
+        code: ['debezium-connector.yml', 1, 12, [4, 9, 10, 11, 12]],
+        v: { ...DBZV, topic: 1 }, show: CDCV, tags: ['dbz', 'slot', 'wal'], spot: 'dbz', flows: ['walIn', 'read', 'k0', 'k1', 'k2'],
+        board: { h: 'PostgresConnector', l: 'plugin.name       pgoutput\nslot.name         debezium_slot\npublication.name  orders_pub' } },
+      { g: '해법', nm: 'topic · 스냅샷', title: '토픽 이름과 처음 한 번의 스냅샷',
+        body: ['table.include.list로 public.orders와 public.payments만 고르고, topic.prefix를 shop으로 줍니다. 토픽 이름은 <b>shop.public.orders</b>처럼 접두어.스키마.테이블이 됩니다.', 'snapshot.mode가 initial이면 처음 한 번 전체 스냅샷을 뜨고, 그 뒤로는 변경분만 이어서 보냅니다.'],
+        code: ['debezium-connector.yml', 13, 15, [13, 14, 15]],
+        v: { ...DBZV }, show: CDCV, tags: ['topic', 'init', 'dbz'], spot: 'kafka', flows: ['walIn', 'read', 'k0', 'k1', 'k2'],
+        board: { h: '토픽 이름', l: 'topic.prefix = shop\n→ <span class="hi">shop.public.orders</span>\n→ shop.public.payments' } },
+      { g: '원리', nm: '표준 메시지', title: '모든 변경이 같은 모양으로 온다',
+        body: ['메시지는 op, before, after, source로 통일됩니다. op는 c(생성), u(수정), d(삭제)이고, source에는 DB, 테이블, LSN이 담깁니다.', 'UPDATE의 before에 이전 값 전체가 담기려면 테이블이 <b>REPLICA IDENTITY FULL</b>이어야 합니다. 기본 설정에서는 before가 비거나 키만 옵니다.'],
+        code: ['debezium-connector.yml', 17, 25, [18, 20, 22, 23, 24]],
+        v: { ...DBZV, topic: 4 }, show: CDCV, tags: ['topic', 'dbz'], spot: 'kafka', flows: ['read', 'k0', 'k1', 'k2'],
+        board: { h: 'envelope', l: 'op      "u"\nbefore  {status: "paid"}\nafter   {status: <span class="hi">"shipped"</span>}\nsource  {table: orders, lsn}' } },
+      { g: '결과', nm: '여러 소비자', title: '한 번 발행하면 여러 곳이 읽어 간다',
+        body: ['CDC는 운영 DB의 변경을 이벤트로 만들어 퍼뜨립니다. 같은 토픽을 여러 소비자가 각자 읽어 갑니다.', '상품이 바뀌면 Redis 키를 지우고(캐시 무효화), Elasticsearch가 검색 색인을 고칩니다. 주문 변경은 S3·BigQuery로 upsert되어 DW 반영이 T+1에서 <b>분 단위</b>로 줄고, 감사 로그는 shop.* 전체를 쌓습니다.'],
+        code: ['consumers.yml', 1, 21, [3, 5, 8, 10, 13, 15, 18, 19]],
+        v: { ...DBZV, topic: 4 }, show: FANV, tags: ['cCache', 'cDw', 'cSearch', 'cAudit'], spot: 'cons', flows: ['read', 'k0', 'k1', 'k2', 'f0', 'f1', 'f2', 'f3'],
+        board: { h: 'consumers', l: 'cache-invalidator  redis DEL\ndw-sink            <span class="hi">upsert</span>\nsearch-indexer     bulk upsert\naudit-logger       append' } },
+      { g: '정리', nm: '운영 주의점', title: '중복은 온다, 받는 쪽이 견뎌야 한다',
+        body: ['전달 보장은 at-least-once입니다. 장애 뒤에는 같은 메시지가 두 번 올 수 있으니, 소비자는 pk 기준 UPSERT나 (table, pk, lsn) 중복 제거로 <b>멱등</b>하게 받아야 합니다.', '스키마 변경은 schema registry로, 큰 테이블의 초기 적재는 incremental snapshot으로, 슬롯 적체는 lag 알람으로 막습니다.'],
+        call: ['정리', '스냅샷은 통째로, CDC는 바뀐 것만. 대신 슬롯과 중복을 챙겨야 합니다.'],
+        code: ['consumers.yml', 23, 29, [24, 25, 26, 27, 28, 29]],
+        v: { ...DBZV, topic: 4 }, show: FANV, tags: ['dup', 'cDw', 'slot'], spot: null, flows: ['read', 'k0', 'k1', 'k2', 'f0', 'f2', 'f3'],
+        board: { h: '주의사항', l: 'at-least-once → <span class="hi">UPSERT BY pk</span>\nschema registry 연동\nincremental snapshot\nslot lag 알람' },
+        run: async (api) => {
+          await api.wait(600);
+          api.shoot({ path: fan(0, 1), tone: 'cache', speed: 200 });
+          await api.wait(260); if (!api.alive()) return;
+          await api.shoot({ path: fan(0, 1), tone: 'cache', speed: 200 }); if (!api.alive()) return;
+          api.burst([CX + 20, CONS[1], 34], 'ok');
+        } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

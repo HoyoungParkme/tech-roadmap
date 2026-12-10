@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ACID와 트랜잭션 · SQLite</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* SQLite I-1-2. ACID와 트랜잭션 — rollback journal 로 지키는 원자성 */
+(() => {
+  const { el, box, paint, faceText, link } = ISO;
+
+  // 기존 챕터의 코드 (sqlite/part1/I-1-2.html 에서 그대로, 사실 오류 줄만 고침)
+  const CODE = {
+    'idle-state.sql': ['-- Step 1. 트랜잭션 시작 전의 안정 상태','','-- 디스크 상태','--   users.db          ← 메인 DB 파일','--   (journal 없음)    ← 트랜잭션 안 열림','','SELECT * FROM users WHERE id = 1;  -- 안전한 read','--   결과: 1 | Alice | alice@old.com','','-- 이 상태에서는:','--   • read 는 SHARED lock 만 잡는다 (reader 끼리 안 막음)','--   • write 가 없으니 journal 도 없음','--   • 파일 한 개만 백업하면 끝','','-- → 다음 단계 (Step 2): "BEGIN 하면 무슨 일이 일어나는가"'],
+    'begin-trx.sql': ['-- Step 2. BEGIN 뒤 첫 쓰기 — journal 파일이 만들어진다','','BEGIN TRANSACTION;','','-- BEGIN 직후의 디스크 (BEGIN 은 파일을 만들지 않는다)','--   users.db           ← 변경 전 상태 그대로','--   (journal 없음)     ← 첫 쓰기(UPDATE) 때 생긴다','','UPDATE users SET email = \'alice@new.com\' WHERE id = 1;','--   ↑ SQLite 내부 동작:','--     1) id=1 행이 들어있는 페이지를 식별 (예: page 7)','--     2) page 7 의 "변경 전 원본"을 users.db-journal 로 복사 (이때 생성)','--     3) 캐시상의 page 7 만 수정 (디스크 main 은 아직 안 건드림)','','-- journal 내용 (간단화)','--   header   : 매직 d9d505f9 20a163d7 + 페이지 수 등 (fsync 때 채움)','--   page 7   : 페이지 번호 + 변경 전 데이터 4096B + 체크섬','','-- → 다음 단계 (Step 3): "변경된 페이지를 main 에 쓴다"'],
+    'main-write.sql': ['-- Step 3. COMMIT 이 시작되면 — 변경된 페이지를 main 파일에 쓴다','','-- (그 전까지 변경은 메모리 캐시에만 있다)','','-- SQLite 내부 동작:','--   1) journal 에 page 7 원본을 썼다 → fsync(users.db-journal)','--   2) main 파일 page 7 위치에 새 내용을 쓴다','--   3) fsync(users.db) 로 디스크에 강제 동기화','','-- 디스크 상태','--   users.db          ← page 7 가 \'alice@new.com\' 으로 변경됨','--   users.db-journal  ← 여전히 \'alice@old.com\' 원본 보관 중','','-- 만약 이 시점에 정전이 나면?','--   → 다음 접속의 첫 읽기가 journal 을 발견 →','--     "끝나지 않은 트랜잭션이 있다" 판단 →','--     journal 의 원본 page 7 을 main 으로 다시 복사 → 원래대로 복원','--   이것이 Atomicity 와 Durability 의 정체','','-- → 다음 단계 (Step 4): "COMMIT 으로 journal 을 지운다"'],
+    'commit.sql': ['-- Step 4. COMMIT 의 끝 — journal 파일 삭제 = 트랜잭션 확정','','COMMIT;','','-- SQLite 내부 동작 (Step 3 에 이어서):','--   1) journal fsync → main 쓰기 → main fsync 가 끝나면','--   2) users.db-journal 파일을 삭제 ← 이 순간이 커밋','--   3) (디렉터리 fsync 는 PRAGMA synchronous=EXTRA 일 때만)','','-- 이 시점의 디스크','--   users.db          ← 변경 확정 상태','--   (journal 없음)    ← 트랜잭션 종료','','-- "journal 의 존재 = 트랜잭션 진행 중" 이라는 흑백 논리','--   이 단순함이 SQLite ACID 의 핵심','','SELECT email FROM users WHERE id = 1;','--   결과: alice@new.com  ← 변경 반영 확인','','-- → 다음 단계 (Step 5): "만약 ROLLBACK 또는 CRASH 였다면?"'],
+    'crash-recovery.py': ['"""','Step 5. CRASH 시나리오 + 자동 복구 검증','','의존성: 표준 라이브러리 sqlite3','"""','import os','import sqlite3','from pathlib import Path','','DB_PATH = Path("users.db")','JOURNAL_PATH = Path("users.db-journal")','','def simulate_crash_during_update() -> None:','    """UPDATE 도중 프로세스가 죽는 상황을 흉내."""','    conn = sqlite3.connect(DB_PATH, isolation_level="DEFERRED")','    conn.execute("BEGIN")','    conn.execute("UPDATE users SET email = \'X\' WHERE id = 1")','    # COMMIT 직전 — 강제로 죽는다 (close 없음)','    os._exit(1)  # journal 파일이 디스크에 남음','','def reopen_and_check() -> str:','    """다음 접속에서 읽으면 변경 전 값이 나온다."""','    # main 은 그대로다. 커밋 도중에 죽었다면 첫 읽기 때 journal 로 롤백','    with sqlite3.connect(DB_PATH) as conn:','        row = conn.execute(','            "SELECT email FROM users WHERE id = 1"','        ).fetchone()','    return row[0]  # 변경 전 원본 값이 그대로 보존됨','','# 핵심:','#   • journal 이 남아있으면 "미완료 트랜잭션 있음" 판단','#   • SQLite 가 알아서 원본 페이지로 main 을 되돌림','#   • 사용자 코드는 별다른 처리 없이 다음 접속만 하면 됨'],
+  };
+
+  // 세계 좌표: 왼쪽 위 앱 프로세스(메모리 캐시 포함) → 가운데 디스크의 users.db → 오른쪽 아래 journal
+  const PG = (k) => 168 + k * 55;                 // users.db 의 k번째 페이지 x
+  const PY = -100, PD = 70, PH = 24, DZ = 6;       // 페이지 y 시작, 깊이, 높이, 디스크 판 두께
+  const TGT = [PG(2) + 24, PY + PD / 2, DZ + PH];     // id=1 이 든 페이지 윗면 가운데
+  const JPG = [474, PY + PD / 2, DZ + PH];            // journal 안 원본 페이지 윗면 가운데
+  const MEM = [65, -120, 22];                      // 메모리 캐시 페이지 윗면 가운데
+  const R = {
+    read: [[20, -40], [140, -40], [TGT[0], -40, DZ + PH]],
+    find: [[20, -40], [140, -40], [TGT[0], -40, TGT[2]]],
+    copy: [TGT, [TGT[0], TGT[1], 62], [JPG[0], JPG[1], 62], JPG],
+    toMem: [[TGT[0], TGT[1], 62], [MEM[0], MEM[1], 62], MEM],
+    write: [MEM, [MEM[0], MEM[1], 62], [TGT[0], TGT[1], 62], TGT],
+  };
+
+  const OLD = 'alice@old.com', NEW = 'alice@new.com';
+  const IDLE = { files: 1, cache: null, main: OLD, jr: null, crash: 0 };
+  const DIRTY = { files: 2, cache: NEW, main: OLD, jr: OLD, crash: 0 };
+  const WRITTEN = { files: 2, cache: NEW, main: NEW, jr: OLD, crash: 0 };
+  const DONE = { files: 1, cache: NEW, main: NEW, jr: null, crash: 0 };
+  const BASE = ['proc', 'disk', 'db', 'link'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'SQLite', topicId: 'sqlite', part: 'Part I SQLite의 본질', id: 'I-1-2', kick: 'Part I · SQLite의 본질 · 챕터 2 / 4',
+      title: 'ACID와 트랜잭션', sub: 'UPDATE 도중 전원이 나가도 users.db가 반쯤 바뀐 채 남지 않는 이유.',
+      chips: ['입문'], back: '../index.html', old: '../part1/I-1-2.html', next: './I-2-1.html',
+    },
+    hud: [
+      { k: 'files', label: '디스크의 파일 수', fmt: 'int', tone: (v) => (v >= 2 ? 'bad' : '') },
+      { k: 'cache', label: '메모리 캐시의 email' },
+      { k: 'main', label: 'users.db의 email', tone: (v) => (v === NEW ? 'good' : '') },
+      { k: 'jr', label: 'journal의 email' },
+    ],
+    init: IDLE,
+    viewBox: [-130, -178, 900, 484],
+    boardPos: 'bl',
+    legend: [['#d9ccf4', 'DB 페이지 (옛 값)'], ['#c5e9b7', '새 값'], ['#fde0a8', 'journal'], ['#c2d5f7', '앱 프로세스'], ['#f8bdbd', '정전']],
+    code: CODE,
+    learn: [['journal이 생기는 때와 담는 것', 3], ['COMMIT이 쓰는 순서와 fsync', 5], ['정전 뒤 첫 읽기의 자동 복구', 6], ['journal 삭제가 커밋 시점인 이유', 7]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      link(node('link', el('g', { class: 'n' }, L.link)), [[20, -40], [160, -40]]);
+
+      spot('app', [-10, -40], 60); spot('mem', [65, -120], 46); spot('tgt', [TGT[0], TGT[1]], 52);
+      spot('jr', [484, PY + PD / 2], 80); spot('db', [272, PY + PD / 2], 130);
+
+      // 앱 프로세스: 판 위에 앱 상자와 메모리 캐시(페이지 한 장)
+      const proc = node('proc', el('g', { class: 'n' }, L.node));
+      box(proc, { x: -50, y: -160, w: 150, d: 156, h: 6, tone: 'mute' });
+      const app = box(proc, { x: -40, y: -70, w: 60, d: 60, h: 46, z: 6, tone: 'app' });
+      faceText(app, { at: [-34, -10, 22], face: 'left', text: 'sqlite3', size: 11 });
+      const mem = box(proc, { x: 41, y: -144, w: 48, d: 48, h: 16, z: 6, tone: 'ok' });
+
+      // 디스크: 판 위에 users.db(페이지 넷)와 journal
+      const disk = node('disk', el('g', { class: 'n' }, L.node));
+      box(disk, { x: 150, y: -125, w: 420, d: 120, h: DZ, tone: 'mute' });
+      const db = node('db', el('g', { class: 'n' }, L.node));
+      box(db, { x: 160, y: PY - 10, w: 230, d: PD + 20, h: 34, z: DZ, dash: true });
+      const pages = [0, 1, 2, 3].map((k) => box(db, { x: PG(k), y: PY, w: 48, d: PD, h: PH, z: DZ, tone: 'db' }));
+      const tgt = pages[2];
+      const jr = el('g', { class: 'n' }, L.node);
+      box(jr, { x: 420, y: PY - 10, w: 128, d: PD + 20, h: 34, z: DZ, dash: true });
+      box(jr, { x: 428, y: PY, w: 16, d: PD, h: PH, z: DZ, tone: 'user' });
+      const jpage = box(jr, { x: 450, y: PY, w: 48, d: PD, h: PH, z: DZ, tone: 'db' });
+      faceText(jpage, { at: [453, PY + PD, DZ + 8], face: 'left', text: 'old', size: 11 });
+
+      // 꼬리표
+      tag('app', { at: [-10, -70, 52], text: '앱 프로세스', dx: -70, dy: -30 });
+      tag('mem', { at: [65, -144, 22], text: '메모리 · 페이지 캐시', dx: 20, dy: -44 });
+      tag('db', { at: [160, PY - 10, DZ + 34], text: 'users.db', dx: 10, dy: -50, tone: 'mono' });
+      tag('disk', { at: [570, -125, DZ], text: '디스크', dx: 50, dy: 24, tone: 'mute' });
+      tag('noJ', { at: [484, PY + PD / 2, DZ], text: '(journal 없음)', dx: 40, dy: 50, tone: 'mute' });
+      tag('jr', { at: [548, PY - 10, DZ + 34], text: 'users.db-journal', dx: 40, dy: -40, tone: 'mono' });
+      tag('shared', { at: [120, -40, 0], text: 'SELECT · SHARED 락', dx: -10, dy: 46, tone: 'mono' });
+      tag('begin', { at: [-10, -10, 30], text: '아직 그대로', dx: 70, dy: 90, hand: true, tone: 'brand' });
+      tag('tgt', { at: [TGT[0], PY, TGT[2]], text: 'id=1이 든 페이지', dx: 30, dy: -70 });
+      tag('magic', { at: [436, PY, DZ + PH], text: '헤더 512B · 매직', dx: -10, dy: -74, tone: 'mono' });
+      tag('jpg', { at: [498, PY + PD / 2, DZ + 12], text: '번호 + 원본 4096B + 체크섬', dx: 80, dy: 50, tone: 'mono' });
+      tag('fsJ', { at: [436, PY, DZ + PH], text: '1. fsync(journal)', dx: -30, dy: -76, tone: 'brand mono' });
+      tag('wr', { at: [TGT[0], PY, TGT[2]], text: '2. users.db에 쓰기', dx: -10, dy: -70, tone: 'mono' });
+      tag('fsM', { at: [390, PY + PD + 10, DZ], text: '3. fsync(users.db)', dx: 30, dy: 46, tone: 'brand mono' });
+      tag('crash', { at: [-10, -40, 52], text: '정전!', dx: 80, dy: -70, hand: true, tone: 'bad' });
+      tag('hot', { at: [JPG[0], PY, JPG[2]], text: '첫 읽기 → journal로 되돌림', dx: -30, dy: -74, tone: 'brand' });
+      tag('del', { at: [484, PY + PD / 2, DZ + 34], text: '삭제 = 커밋', dx: 60, dy: -66, hand: true, tone: 'brand' });
+      tag('exit', { at: [-10, -40, 52], text: 'os._exit(1)', dx: 70, dy: -70, tone: 'bad mono' });
+      tag('left', { at: [JPG[0], PY, JPG[2]], text: 'journal 남음 · 헤더 빔', dx: 40, dy: -80, tone: 'mute' });
+      tag('same', { at: [TGT[0], PY + PD, DZ + 12], text: 'users.db는 그대로', dx: -40, dy: 70, tone: 'brand' });
+
+      Object.assign(FLOW, {
+        read: { path: R.read, rate: 0.6, speed: 170, tone: 'user', back: true, backTone: 'ok' },
+      });
+
+      let st = '';
+      return {
+        draw(v) {
+          const s = [v.files, v.cache, v.main, v.crash > 0.5].join('|');
+          if (s === st) return; st = s;
+          jr.classList.toggle('off', Math.round(v.files) < 2);
+          mem.classList.toggle('off', v.cache == null);
+          if (v.cache != null) paint(mem, v.cache === 'X' ? 'bad' : 'ok');
+          paint(tgt, v.main === NEW ? 'ok' : 'db');
+          paint(app, v.crash > 0.5 ? 'bad' : 'app');
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '평소 상태', title: '쓰는 도중 전원이 나가면?',
+        body: ['UPDATE 한 줄도 디스크에는 여러 번의 쓰기입니다. 쓰는 도중 전원이 나가면 파일이 <b>반쯤 바뀐 채</b> 남을 수 있습니다. SQLite는 이 문제를 journal 파일 하나로 풉니다.', '지금은 아무도 쓰지 않습니다. 디스크에는 users.db 하나뿐이고, SELECT는 SHARED 락만 잡고 alice@old.com을 읽습니다.'],
+        code: ['idle-state.sql', 3, 13, [4, 5, 7, 8]],
+        v: IDLE, show: BASE, tags: ['app', 'db', 'noJ', 'shared', 'disk'], spot: 'db', flows: ['read'],
+        board: { h: '디스크', l: 'users.db\n(journal 없음)\nSELECT … id = 1\n→ alice@old.com' } },
+      { g: '원리', nm: 'BEGIN', title: 'BEGIN은 아직 아무것도 만들지 않는다',
+        body: ['BEGIN을 실행해도 디스크는 그대로입니다. 파이썬 sqlite3로 확인해 보면 BEGIN 직후에는 journal 파일이 없습니다.', '기본 BEGIN은 DEFERRED라서 락도 파일도 <b>첫 읽기·쓰기</b>까지 미룹니다.'],
+        code: ['begin-trx.sql', 3, 7, [3, 5, 6, 7]],
+        v: IDLE, show: BASE, tags: ['app', 'db', 'noJ', 'begin'], spot: 'app', flows: [],
+        board: { h: 'BEGIN 직후 (실측)', l: 'users.db            있음\nusers.db-journal    <span class="hi">없음</span>' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: [[20, -40], [140, -40]], tone: 'user', speed: 200 }); if (!api.alive()) return;
+          api.burst([140, -40, 0], 'warn');
+        } },
+      { g: '원리', nm: '첫 쓰기', title: '첫 쓰기: 원본 페이지를 journal에 먼저',
+        body: ['UPDATE가 오면 SQLite는 id=1 행이 든 페이지를 찾습니다. 그리고 그 페이지의 <b>변경 전 원본</b>을 users.db-journal에 복사합니다. journal 파일은 이때 생깁니다.', '새 값은 메모리의 페이지 캐시에만 씁니다. 디스크의 users.db는 아직 한 바이트도 바뀌지 않았습니다.'],
+        call: ['핵심', '바꾸는 단위는 행이 아니라 페이지입니다. 행 하나를 바꿔도 페이지 한 장이 통째로 journal에 갑니다.'],
+        code: ['begin-trx.sql', 9, 13, [9, 11, 12, 13]],
+        v: IDLE, show: BASE, tags: ['tgt', 'jr', 'mem'], spot: 'tgt', flows: [],
+        board: { h: 'UPDATE users SET email', l: "  = 'alice@new.com' WHERE id = 1\n1) 페이지 찾기 (예: page 7)\n2) 원본 → <span class=\"hi\">journal</span>\n3) 캐시의 페이지만 수정" },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: R.find, tone: 'user', speed: 300, front: true }); if (!api.alive()) return;
+          api.burst([TGT[0], TGT[1], TGT[2]], 'warn'); api.set({ files: 2, jr: OLD }, 600);
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.copy, tone: 'db', speed: 300, front: true }); if (!api.alive()) return;
+          await api.shoot({ path: R.toMem, tone: 'ok', speed: 340, front: true }); if (!api.alive()) return;
+          api.set({ cache: NEW }, 400); api.burst(MEM, 'ok');
+        } },
+      { g: '원리', nm: 'journal 속', title: 'journal 안에는 원본 페이지가 그대로',
+        body: ['한 행을 바꾼 뒤 journal을 재 보면 <b>4,616바이트</b>입니다. 512바이트 헤더 뒤에 페이지 기록 하나가 붙어 있습니다.', '페이지 기록은 페이지 번호 4바이트, 원본 4096바이트, 체크섬 4바이트입니다. 헤더의 매직 바이트(d9d505f9 20a163d7)는 journal을 fsync할 때 채웁니다.'],
+        code: ['begin-trx.sql', 15, 17, [16, 17]],
+        v: DIRTY, show: BASE, tags: ['jr', 'magic', 'jpg', 'mem'], spot: 'jr', flows: [],
+        board: { h: 'users.db-journal (실측 4,616B)', l: '헤더      512B  매직 + 페이지 수\n페이지    4 + <span class="hi">4096</span> + 4 바이트\n          번호 · 원본 · 체크섬' } },
+      { g: '해법', nm: 'journal fsync', title: 'COMMIT 1단계: journal부터 디스크에 못 박는다',
+        body: ['COMMIT을 부르면 그때 디스크 쓰기가 시작됩니다. 첫 순서는 journal을 <b>fsync</b>해서 원본 사본이 정말 디스크에 닿게 하는 일입니다.', '사본이 확정되기 전에는 users.db를 건드리지 않습니다. 여기서 죽어도 users.db는 처음 그대로입니다.'],
+        code: ['main-write.sql', 3, 6, [3, 6]],
+        v: DIRTY, show: BASE, tags: ['fsJ', 'jr', 'mem', 'db'], spot: 'jr', flows: [],
+        board: { h: 'COMMIT 순서', l: '<span class="hi">1. fsync(journal)</span>\n2. users.db에 쓰기\n3. fsync(users.db)\n4. journal 삭제' },
+        run: async (api) => {
+          await api.wait(600);
+          for (let i = 0; i < 2; i++) { api.burst([484, PY + PD / 2, DZ + 34], 'ok'); await api.wait(450); if (!api.alive()) return; }
+        } },
+      { g: '해법', nm: 'main 쓰기', title: 'COMMIT 2·3단계: users.db에 새 페이지를 쓴다',
+        body: ['이제 캐시의 새 페이지를 users.db의 그 자리에 쓰고, 다시 <b>fsync</b>로 디스크에 밀어 넣습니다.', '이 순간 두 파일의 값이 다릅니다. users.db에는 alice@new.com, journal에는 alice@old.com이 있습니다. 이 잠깐의 불일치가 복구의 근거입니다.'],
+        code: ['main-write.sql', 5, 12, [7, 8, 11, 12]],
+        v: DIRTY, show: BASE, tags: ['wr', 'fsM', 'jr', 'mem'], spot: 'tgt', flows: [],
+        board: { h: 'COMMIT 순서', l: '1. fsync(journal)\n<span class="hi">2. users.db에 쓰기</span>\n<span class="hi">3. fsync(users.db)</span>\n4. journal 삭제' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: R.write, tone: 'ok', speed: 300, front: true }); if (!api.alive()) return;
+          api.set({ main: NEW }, 300);
+          await api.wait(400); if (!api.alive()) return;
+          api.burst([TGT[0], TGT[1], TGT[2]], 'ok');
+        } },
+      { g: '주의', nm: '정전', title: '이 순간 정전이 나면',
+        body: ['fsync 사이 어디서 전원이 나가도 디스크에는 원본이 든 journal이 남습니다. 다음 접속에서 <b>첫 읽기</b>가 이 journal을 발견합니다.', 'SQLite는 journal의 원본 페이지를 users.db에 다시 써서 트랜잭션 전으로 되돌리고 journal을 지웁니다. 반쯤 바뀐 상태는 남지 않습니다.'],
+        call: ['핵심', '복구 코드는 우리가 쓰지 않습니다. 첫 읽기 안에서 SQLite가 합니다.'],
+        code: ['main-write.sql', 14, 18, [15, 16, 17]],
+        v: WRITTEN, show: BASE, tags: ['crash', 'hot', 'jr'], spot: 'jr', flows: [],
+        board: { h: '정전 → 다시 접속', l: '첫 SELECT\n→ journal 발견 (매직 확인)\n→ 원본 페이지를 users.db로\n→ journal 삭제 · <span class="ok">alice@old.com</span>' },
+        run: async (api) => {
+          api.hide('hot');
+          await api.wait(700); if (!api.alive()) return;
+          api.burst([-10, -40, 52]); api.set({ crash: 1, cache: null }, 200);
+          await api.wait(1400); if (!api.alive()) return;
+          api.set({ crash: 0 }, 200);
+          await api.shoot({ path: R.read, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          api.show('hot');
+          await api.shoot({ path: [...R.copy].reverse(), tone: 'db', speed: 260, front: true }); if (!api.alive()) return;
+          api.set({ main: OLD }, 300); api.burst([TGT[0], TGT[1], TGT[2]], 'ok');
+          await api.wait(600); if (!api.alive()) return;
+          api.set({ files: 1, jr: null }, 300);
+        } },
+      { g: '결과', nm: '커밋', title: 'journal을 지우는 순간이 커밋',
+        body: ['정전 없이 3단계까지 끝나면 SQLite는 journal을 지웁니다. <b>이 삭제가 커밋 시점</b>입니다. 지우기 전에 죽으면 journal로 되돌리고, 지운 뒤에 죽으면 새 값이 남습니다.', '디스크는 다시 파일 하나가 되고, 읽으면 alice@new.com이 나옵니다. 삭제 뒤 디렉터리 fsync는 synchronous=EXTRA일 때만 합니다.'],
+        call: ['핵심', 'journal이 있으면 미완료, 없으면 완료. 중간이 없어서 원자적입니다.'],
+        code: ['commit.sql', 3, 18, [3, 7, 8, 17, 18]],
+        v: WRITTEN, show: BASE, tags: ['del', 'db', 'mem'], spot: 'db', flows: [],
+        board: { h: 'COMMIT 순서', l: '1. fsync(journal)\n2. users.db에 쓰기\n3. fsync(users.db)\n<span class="ok">4. journal 삭제 = 커밋</span>' },
+        run: async (api) => {
+          await api.wait(900); if (!api.alive()) return;
+          api.burst([484, PY + PD / 2, DZ + 20], 'ok'); api.set({ files: 1, jr: null }, 300);
+          await api.wait(900); if (!api.alive()) return;
+          api.flow('read');
+        } },
+      { g: '주의', nm: 'COMMIT 전 종료', title: 'COMMIT 전에 죽으면 users.db는 그대로',
+        body: ['파이썬으로 UPDATE 뒤 COMMIT 없이 <b>os._exit(1)</b>로 죽이면 journal 파일이 디스크에 남습니다. 새 값은 메모리에만 있었으니 users.db는 처음부터 바뀐 적이 없습니다.', '이 journal은 fsync 전이라 헤더의 매직이 비어 있어 복구에 쓰이지 않습니다. 다시 접속해 읽으면 원래 값이 나옵니다.'],
+        code: ['crash-recovery.py', 13, 28, [16, 17, 19, 24, 28]],
+        v: IDLE, show: BASE, tags: ['exit', 'left', 'same'], spot: 'tgt', flows: [],
+        board: { h: '다시 접속해서 읽기 (실측)', l: "UPDATE … email = 'X'\nos._exit(1)  → journal 남음\nSELECT email → <span class=\"ok\">alice@old.com</span>" },
+        run: async (api) => {
+          api.hide('exit'); api.hide('left'); api.hide('same');
+          await api.wait(500);
+          await api.shoot({ path: R.find, tone: 'user', speed: 300, front: true }); if (!api.alive()) return;
+          api.set({ files: 2, jr: OLD, cache: 'X' }, 400);
+          await api.wait(800); if (!api.alive()) return;
+          api.show('exit'); api.burst([-10, -40, 52]); api.set({ crash: 1, cache: null }, 200);
+          await api.wait(1200); if (!api.alive()) return;
+          api.show('left'); api.set({ crash: 0 }, 200);
+          await api.shoot({ path: R.read, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          api.show('same'); api.burst([TGT[0], TGT[1], TGT[2]], 'ok');
+        } },
+      { g: '정리', nm: '원자성', title: 'journal 하나로 지키는 원자성',
+        body: ['변경 전 원본을 먼저 journal에 두고, 확정한 뒤에 users.db를 고치고, 마지막에 journal을 지웁니다. 이 순서 덕분에 어느 순간에 죽어도 트랜잭션 전이나 후, 둘 중 하나만 남습니다.', '사용자 코드는 복구를 위해 할 일이 없습니다. 다시 연결해서 읽으면 됩니다.'],
+        call: ['정리', '원본을 journal에 → fsync → users.db 쓰기 → fsync → journal 삭제(= 커밋).'],
+        code: ['crash-recovery.py', 30, 33, [31, 32, 33]],
+        v: DONE, show: BASE, tags: ['db', 'mem', 'noJ'], spot: null, flows: ['read'],
+        board: { h: '죽는 시점 → 결과', l: '삭제 전  journal로 되돌림  → <span class="hi">전</span>\n삭제 뒤  새 값 그대로     → <span class="ok">후</span>' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

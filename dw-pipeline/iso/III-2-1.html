@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dbt로 변환 계층 관리 · DW Pipeline</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* DW Pipeline III-2-1. dbt로 변환 계층 관리 */
+(() => {
+  const { el, box, cyl, link, faceText, paint, reshape } = ISO;
+
+  // 기존 챕터의 코드 (dw-pipeline/part3/III-2-1.html 에서 그대로, fct_orders.sql 13·24행과 schema.yml 28행만 고침)
+  const CODE = /*@CODE@*/ {
+    "chaos.sql": ["-- ❌ 안티패턴: 스케줄러 곳곳에 흩어진 변환 쿼리","--    (크론 A, 에어플로우 태스크 B, 저장 프로시저 C ...)","","-- [크론 job_03.sql] — 매일 02:00","INSERT INTO analytics.orders_joined","SELECT o.*, c.region","FROM   raw.orders o","JOIN   raw.customers c ON c.id = o.customer_id;","--  ⚠️ raw.customers 적재가 아직 안 끝났다면? → 빈 결과","","-- [에어플로우 task_stats] — 매일 03:00 (job_03 끝났길 \"기대\")","INSERT INTO analytics.daily_sales","SELECT region, SUM(amount) AS revenue","FROM   analytics.orders_joined   -- ← 위 테이블에 의존","GROUP  BY region;","","-- 🔥 무엇이 문제인가:","--   1) 의존성: orders_joined → daily_sales 관계가 코드 어디에도 없다","--   2) 순서:   시각(02:00/03:00) 으로만 \"암묵적\" 보장 → 밀리면 깨짐","--   3) 테스트: customer_id NULL·중복 검증 없음 → 조용히 오염","--   4) 문서:   region 이 무슨 값인지, 누가 쓰는지 기록 없음","--","-- 결론: 변환을 \"코드\" 로 모아 의존·테스트·문서를 붙여야 한다.","--        → 그 도구가 dbt (data build tool) 다."],
+    "stg_orders.sql": ["-- models/staging/stg_orders.sql","-- ✅ dbt 모델 = 파일 하나에 담긴 SELECT 하나.","--    테이블 생성/순서는 dbt 가 담당, 개발자는 SELECT 만 쓴다.","","with source as (","    -- 원천 참조는 source() 로 (원천 위치를 한 곳에서 관리)","    select * from {{ source('raw', 'orders') }}","),","cleaned as (","    select","        id                       as order_id,","        customer_id,","        lower(trim(status))      as status,     -- 정제","        coalesce(amount, 0)      as amount,      -- NULL 방어","        ordered_at","    from source","    where ordered_at is not null",")","select * from cleaned","","-- models/marts/int_orders_joined.sql (다른 파일)","--   FROM {{ ref('stg_orders') }}  ← 하드코딩 대신 ref()","--   JOIN {{ ref('stg_customers') }}","--   → dbt 가 \"int 는 stg 두 개에 의존\" 을 읽어 DAG 구성","--   → dbt run 하면 stg 먼저, int 나중 — 순서 자동 보장"],
+    "fct_orders.sql": ["-- models/marts/fct_orders.sql","-- ✅ incremental: 새로 들어온 행만 덧붙인다 (대용량 팩트에 필수)","{{","  config(","    materialized = 'incremental',","    unique_key   = 'order_id'   -- 중복 시 이 키로 갱신","  )","}}","","select","    order_id,","    customer_id,","    status, amount,","    ordered_at","from {{ ref('int_orders_joined') }}","","{% if is_incremental() %}","  -- 🔑 증분 실행일 때만 이 필터가 붙는다","  --    최초 run: 이 블록 무시 → 전체 적재","  --    이후 run: 지난번 최대 시각 이후 행만","  where ordered_at > (select max(ordered_at) from {{ this }})","{% endif %}","","-- 머티리얼라이제이션 주요 4종 (1.6부터 materialized_view 도 있다):","--   view        : 저장 0, 조회마다 재계산 (작고 가벼움)","--   table       : 통째 구체화, 조회 빠름 (무겁게 자주 읽힘)","--   incremental : 새 행만 append (대용량 로그·이벤트)","--   ephemeral   : 테이블 X, CTE 로 인라인 (재사용 조각)"],
+    "schema.yml": ["# models/marts/schema.yml","# ✅ 선언만 하면 dbt 가 데이터 테스트로 실행하고, 문서를 생성한다","version: 2","","models:","  - name: fct_orders","    description: \"주문 팩트 — 분석의 기준 테이블\"   # → dbt docs","    columns:","      - name: order_id","        description: \"주문 고유 키\"","        tests:","          - unique          # 중복 금지","          - not_null        # 빈 값 금지","      - name: customer_id","        tests:","          - relationships:  # 외래키 무결성","              to: ref('dim_customers')","              field: customer_id","      - name: status","        tests:","          - accepted_values:   # 허용된 코드값만","              values: ['paid', 'shipped', 'canceled']","","# $ dbt test","#   PASS unique_fct_orders_order_id","#   PASS not_null_fct_orders_order_id","#   PASS relationships_fct_orders_customer_id","#   FAIL accepted_values_fct_orders_status  (got 'refunded')","#   → 1건 실패로 CI 차단, 오염 데이터 배포 중단"],
+    "dbt_project.yml": ["# dbt_project.yml — 프로젝트의 루트 설정","name: 'shop_analytics'","profile: 'shop_analytics'   # 환경(dev/prod) 접속 정보는 profiles.yml","","models:","  shop_analytics:","    staging:","      +materialized: view      # staging 은 가볍게 view","    marts:","      +materialized: table     # marts 는 조회 빠르게 table","","# ── 프로젝트 구조 ──────────────────────────────","#   models/     staging → intermediate → marts (변환)","#   tests/      커스텀 데이터 테스트 (SQL)","#   seeds/      작은 참조 CSV → 테이블 (dbt seed)","#   snapshots/  원천 변경을 SCD Type2 로 자동 기록 (II-2-1)","#   macros/     재사용 Jinja 매크로","#","# ── 환경 분리 (같은 코드, 다른 대상 스키마) ──────","#   dbt run --target dev    → 내 개발 스키마","#   dbt run --target prod   → 프로덕션 스키마","#   ref() 가 환경별 실제 이름을 치환 → 코드는 그대로","#","# ── Core vs Cloud ────────────────────────────","#   dbt Core  : 오픈소스 CLI, 직접 스케줄링(에어플로우 등)","#   dbt Cloud : 호스팅 IDE·스케줄러·문서 사이트","#","# 다음 장 → 멱등성·backfill: 매일 안전하게 재실행하기"],
+  } /*@END@*/;
+
+  // 세계 좌표: 원천(x=0) → stg(130) → int(270) → marts(410) → CI 문(505) → BI(570). 주문 줄 y=-40, 고객 줄 y=60
+  const YO = -60, YC = 70, XS = 150, XI = 320, XM = 490, XG = 590, XB = 660;
+  const R = {
+    o: [[24, YO], [XS - 25, YO], [XS + 25, YO], [XI - 28, YO + 30], [XI + 28, YO + 30], [XM - 25, YO]],
+    c: [[24, YC], [XS - 25, YC], [XS + 25, YC], [XI - 28, YO + 50], [XI + 28, YO + 50], [XM - 25, YO + 10]],
+    d: [[XS + 25, YC], [XM - 25, YC]],
+    bi: [[XM + 25, YO], [XB - 20, YO]],
+    jobA: [[24, YO], [XI - 28, YO + 30]],
+    jobB: [[XI + 28, YO + 30], [XM - 25, YO]],
+  };
+
+  const CH = { order: '시각 맞추기', tests: 0, docs: '없음', late: 0, broke: 0, view: 0, inc: 0, lit: 3, gate: 0 };
+  const DBT = { order: 'ref() DAG', tests: 0, docs: '—', late: 0, broke: 0, view: 0, inc: 0, lit: 3, gate: 0 };
+  const TESTED = { ...DBT, tests: 4, docs: 'dbt docs' };
+  const CHAOS = ['rawO', 'rawC', 'int', 'fct', 'cron', 'airflow', 'proc', 'soft'];
+  const DAG = ['rawO', 'rawC', 'stgO', 'stgC', 'int', 'fct', 'dim', 'edges'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'DW Pipeline', topicId: 'dw-pipeline', part: 'Part III ETL/ELT와 변환', id: 'III-2-1', kick: 'Part III · ETL/ELT와 변환 · 챕터 3 / 4',
+      title: 'dbt로 변환 계층 관리', sub: '흩어진 변환 SQL 수백 개를 의존·테스트·문서가 붙은 코드로 모은다.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-2-1.html', next: './III-2-2.html',
+    },
+    hud: [
+      { k: 'order', label: '실행 순서를 정하는 것', tone: (v) => (v === '시각 맞추기' ? 'bad' : v === 'ref() DAG' ? 'good' : '') },
+      { k: 'tests', label: '데이터 테스트', fmt: (v) => Math.round(v) + '<small>개</small>', tone: (v) => (v < 0.5 ? 'bad' : v > 3.5 ? 'good' : '') },
+      { k: 'docs', label: '문서', tone: (v) => (v === '없음' ? 'bad' : v === 'dbt docs' ? 'good' : '') },
+    ],
+    init: CH,
+    viewBox: [-200, -95, 990, 514],
+    boardPos: 'bl',
+    legend: [['#efe8fc', '원천(raw)'], ['#dfeaff', 'staging · intermediate'], ['#d3f3ec', 'marts'], ['#fde0a8', '새로 든 행'], ['#f8bdbd', '빈 결과 · 실패']],
+    code: CODE,
+    learn: [['흩어진 변환 SQL이 겪는 네 가지 문제', 2], ['모델과 ref()로 DAG가 생기는 원리', 4], ['머티리얼라이제이션과 incremental', 6], ['데이터 테스트·프로젝트 구조·환경 분리', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 의존 간선 (dbt 가 ref() 로 읽어 낸 것) · 크론 시절의 암묵적 의존(점선)
+      const edges = node('edges', el('g', { class: 'n' }, L.link));
+      link(edges, [[0, YO], [XS, YO], [XI, YO + 30], [XM, YO]]);
+      link(edges, [[0, YC], [XS, YC], [XI, YO + 50]]);
+      link(edges, [[XS, YC], [XM, YC]]);
+      const soft = node('soft', el('g', { class: 'n' }, L.link));
+      link(soft, [[0, YO], [XI, YO + 30]], 'soft'); link(soft, [[0, YC], [XI, YO + 50]], 'soft'); link(soft, [[XI, YO + 30], [XM, YO]], 'soft');
+      link(node('rel', el('g', { class: 'n' }, L.link)), [[XM, YO + 22], [XM, YC - 20]], 'dash');
+      link(node('ciLink', el('g', { class: 'n' }, L.link)), [[XM, YO], [XB, YO]]);
+
+      spot('int', [XI, YO + 40], 56); spot('stg', [XS, 10], 90); spot('fct', [XM, YO], 50);
+      spot('gate', [XG, YO], 50); spot('dim', [XM, YC], 46); spot('raw', [0, 10], 90);
+
+      // 원천
+      const rawO = node('rawO', cyl(L.node, { x: 0, y: YO, r: 24, h: 44, tone: 'db', bands: [0.5] }));
+      const rawC = node('rawC', cyl(L.node, { x: 0, y: YC, r: 24, h: 44, tone: 'db', bands: [0.5] }));
+      // staging (view 일 때는 점선만 남는다)
+      const stgO = node('stgO', box(L.node, { x: XS - 25, y: YO - 20, w: 50, d: 40, h: 22, tone: 'app' }));
+      const stgC = node('stgC', box(L.node, { x: XS - 25, y: YC - 20, w: 50, d: 40, h: 22, tone: 'app' }));
+      const gView = node('stgView', el('g', { class: 'n' }, L.node));
+      box(gView, { x: XS - 25, y: YO - 20, w: 50, d: 40, h: 22, dash: true }); box(gView, { x: XS - 25, y: YC - 20, w: 50, d: 40, h: 22, dash: true });
+      // intermediate · marts
+      const int = node('int', box(L.node, { x: XI - 28, y: YO + 17, w: 56, d: 46, h: 30, tone: 'app' }));
+      const fct = node('fct', box(L.node, { x: XM - 25, y: YO - 22, w: 50, d: 44, h: 36, tone: 'cache' }));
+      const slice = box(fct, { x: XM - 25, y: YO - 22, w: 50, d: 44, h: 1, z: 36, tone: 'user', noShadow: true });
+      const dim = node('dim', box(L.node, { x: XM - 20, y: YC - 20, w: 40, d: 40, h: 30, tone: 'cache' }));
+      // snapshot: 고객 차원의 지난 버전들 (SCD Type 2)
+      const gSnap = node('snap', el('g', { class: 'n' }, L.node));
+      [0, 1].forEach((k) => box(gSnap, { x: XM + 26 + k * 10, y: YC - 20, w: 6, d: 40, h: 30 - k * 6, tone: 'mute', noShadow: true }));
+      // 크론 시절의 실행 주체들
+      const sched = (id, x, y, t) => { const b = node(id, box(L.node, { x, y, w: 30, d: 30, h: 20, tone: 'mute' })); faceText(b, { at: [x + 5, y + 30, 6], face: 'left', text: t, size: 10 }); };
+      sched('cron', XI - 15, YO - 75, 'cron'); sched('airflow', XM - 15, YO - 90, 'DAG'); sched('proc', XS - 15, YC + 50, 'SP');
+      // CI 문과 BI
+      const gate = node('gate', box(L.node, { x: XG - 6, y: YO - 34, w: 12, d: 68, h: 40, tone: 'ok' }));
+      const bi = node('bi', box(L.node, { x: XB - 20, y: YO - 24, w: 40, d: 48, h: 34, tone: 'user' }));
+      faceText(bi, { at: [XB - 14, YO + 24, 12], face: 'left', text: 'BI', size: 13 });
+
+      // 꼬리표
+      tag('rawO', { at: [-24, YO, 30], text: 'raw.orders', dx: -60, dy: -10, tone: 'mono' });
+      tag('rawC', { at: [-24, YC, 22], text: 'raw.customers', dx: -30, dy: 50, tone: 'mono' });
+      tag('cron', { at: [XI, YO - 75, 20], text: 'cron 02:00', dx: -40, dy: -40, tone: 'mono' });
+      tag('airflow', { at: [XM, YO - 90, 20], text: 'Airflow 03:00', dx: 30, dy: -44, tone: 'mono' });
+      tag('proc', { at: [XS - 15, YC + 80, 10], text: '저장 프로시저', dx: -50, dy: 30 });
+      tag('joined', { at: [XI + 28, YO + 63, 15], text: 'orders_joined', dx: 40, dy: 50, tone: 'mono' });
+      tag('daily', { at: [XM + 25, YO, 30], text: 'daily_sales', dx: 70, dy: -10, tone: 'mono' });
+      tag('late', { at: [0, YC + 24, 30], text: '아직 적재 중', dx: -40, dy: 60, hand: true, tone: 'bad' });
+      tag('empty', { at: [XI + 28, YO + 63, 15], text: '에러 없이 빈 결과', dx: 40, dy: 50, tone: 'bad' });
+      tag('wrong', { at: [XM + 25, YO, 30], text: '집계도 비었다', dx: 70, dy: -10, tone: 'bad' });
+      tag('noDep', { at: [XI, YO + 30, 30], text: '의존 관계는 머릿속에만', dx: 30, dy: -110, hand: true, tone: 'bad' });
+      tag('stgO', { at: [XS, YO - 20, 22], text: 'stg_orders', dx: -10, dy: -46, tone: 'mono' });
+      tag('stgC', { at: [XS - 25, YC, 11], text: 'stg_customers', dx: -70, dy: 30, tone: 'mono' });
+      tag('srcFn', { at: [XS - 25, YO + 20, 11], text: "source('raw', 'orders')", dx: -100, dy: 34, tone: 'mono' });
+      tag('model', { at: [XS + 25, YO + 20, 11], text: '파일 하나 = SELECT 하나', dx: 30, dy: 70, hand: true, tone: 'brand' });
+      tag('int', { at: [XI + 28, YO + 63, 15], text: 'int_orders_joined', dx: 40, dy: 50, tone: 'mono' });
+      tag('fct', { at: [XM + 25, YO, 30], text: 'fct_orders', dx: 70, dy: -10, tone: 'mono' });
+      tag('dim', { at: [XM + 20, YC, 15], text: 'dim_customers', dx: 60, dy: 40, tone: 'mono' });
+      tag('o1', { at: [XS, YO, 22], text: '1차', dx: 0, dy: -30, tone: 'brand' });
+      tag('o2', { at: [XI, YO + 40, 30], text: '2차', dx: 0, dy: -30, tone: 'brand' });
+      tag('o3', { at: [XM, YO, 36], text: '3차', dx: 0, dy: -30, tone: 'brand' });
+      tag('ref', { at: [XI, YO + 17, 30], text: "{{ ref('stg_orders') }}", dx: 60, dy: -100, tone: 'mono' });
+      tag('view', { at: [XS, YO - 20, 22], text: 'view · 저장 0', dx: -10, dy: -46 });
+      tag('table', { at: [XM + 20, YC, 15], text: 'table · 통째로 다시', dx: 60, dy: 30 });
+      tag('incr', { at: [XM + 25, YO, 40], text: 'incremental · 새 행만', dx: 70, dy: -20, tone: 'brand' });
+      tag('isInc', { at: [XM, YO - 22, 40], text: 'ordered_at > max(this)', dx: 20, dy: -60, tone: 'mono' });
+      tag('tU', { at: [XM, YO - 22, 36], text: 'unique · not_null ✓', dx: 20, dy: -60, tone: 'brand' });
+      tag('tR', { at: [XM, (YO + YC) / 2, 0], text: 'relationships ✓', dx: 90, dy: 0, tone: 'brand' });
+      tag('tA', { at: [XM + 25, YO, 30], text: 'accepted_values', dx: 70, dy: -10, tone: 'mono' });
+      tag('fail', { at: [XG, YO - 34, 40], text: "'refunded' → FAIL", dx: 40, dy: -50, tone: 'bad mono' });
+      tag('block', { at: [XB, YO + 24, 20], text: '배포 중단', dx: 60, dy: 40, hand: true, tone: 'bad' });
+      tag('seeds', { at: [XS - 25, YC, 11], text: 'seeds · 참조 CSV', dx: -70, dy: 30 });
+      tag('snap', { at: [XM + 36, YC + 20, 20], text: 'snapshots · SCD Type 2', dx: 50, dy: 40 });
+      tag('layer', { at: [XS, YO - 20, 22], text: 'staging +materialized: view', dx: -10, dy: -50, tone: 'mono' });
+      tag('marts', { at: [XM + 25, YO, 30], text: 'marts +materialized: table', dx: 70, dy: -20, tone: 'mono' });
+      tag('target', { at: [XI, YO + 40, 30], text: '--target dev → 내 스키마', dx: 30, dy: -110, tone: 'mono' });
+      tag('core', { at: [XB + 20, YO, 20], text: 'dbt Core · dbt Cloud', dx: 30, dy: 50 });
+
+      // 흐름
+      Object.assign(FLOW, {
+        o: { path: R.o, rate: 1.2, speed: 170, tone: 'user' },
+        c: { path: R.c, rate: 0.8, speed: 170, tone: 'user' },
+        d: { path: R.d, rate: 0.6, speed: 150, tone: 'user' },
+        bi: { path: R.bi, rate: 0.8, speed: 150, tone: 'ok' },
+      });
+
+      // 매 프레임: 수치 → 장면
+      const LV = [[stgO, 1, 'app'], [stgC, 1, 'app'], [int, 2, 'app'], [fct, 3, 'cache'], [dim, 3, 'cache']];
+      let key = '';
+      return {
+        draw(v) {
+          const lit = Math.round(v.lit), late = v.late > 0.5, broke = v.broke > 0.5, view = v.view > 0.5, gateBad = v.gate > 0.5;
+          const k = [lit, late, broke, view, gateBad].join();
+          if (k !== key) {
+            LV.forEach(([g, lv, t]) => paint(g, lv <= lit ? t : 'mute'));
+            if (broke) { paint(int, 'bad'); paint(fct, 'bad'); }
+            rawC.style.opacity = late ? 0.35 : ''; // 인라인 1 을 두면 .n.off 숨김을 덮으므로 비운다
+            stgO.style.opacity = stgC.style.opacity = view ? 0.25 : '';
+            paint(gate, gateBad ? 'bad' : 'ok');
+            key = k;
+          }
+          reshape(slice, { h: Math.max(1, v.inc * 12) });
+          slice.style.opacity = v.inc < 0.05 ? 0 : 1;
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '흩어진 SQL', title: '변환 쿼리가 스케줄러 곳곳에 흩어져 산다',
+        body: ['DW에는 조인·정제·집계하는 변환 SQL이 계속 쌓여 금세 수백 개가 됩니다. 그런데 이 쿼리들은 크론, Airflow 태스크, 저장 프로시저에 <b>뿔뿔이</b> 흩어져 있습니다.', '새벽 2시에 크론이 주문과 고객을 붙여 orders_joined를 채웁니다. 이 쿼리는 두 원천이 이미 적재됐다고 가정합니다.'],
+        code: ['chaos.sql', 1, 8, [4, 5, 7, 8]],
+        v: CH, show: CHAOS, tags: ['rawO', 'rawC', 'cron', 'airflow', 'proc', 'joined'], spot: null, flows: [],
+        board: { h: '실행 주체가 셋', l: 'cron      job_03.sql   02:00\nAirflow   task_stats   03:00\n저장 프로시저  …\n→ 전체를 보는 곳이 없다' } },
+      { g: '문제', nm: '빈 결과', title: '고객 적재가 늦으면 조용히 빈 결과가 나온다',
+        body: ['raw.customers 적재가 늦어지면 02:00의 조인은 아무것도 못 찾습니다. 에러는 나지 않고 <b>빈 테이블</b>만 남습니다.', '03:00의 Airflow 태스크는 앞 작업이 끝났기를 기대하고 orders_joined를 집계합니다. 실제 의존은 FROM 절에 생겼지만 어디에도 선언된 적이 없습니다.'],
+        code: ['chaos.sql', 9, 15, [9, 11, 14]],
+        v: { ...CH, late: 1 }, show: CHAOS, tags: ['late', 'cron', 'airflow', 'joined', 'daily'], spot: 'int', flows: [],
+        board: { h: '02:00 → 03:00', l: 'raw.customers  <span class="bad">적재 중</span>\norders_joined  <span class="bad">0행</span> (에러 없음)\ndaily_sales    <span class="bad">0행</span> (에러 없음)' },
+        run: async (api) => {
+          await api.wait(900); if (!api.alive()) return;
+          for (let k = 0; k < 3; k++) { api.shoot({ path: R.jobA, tone: 'user', speed: 200 }); await api.wait(250); }
+          await api.wait(1500); if (!api.alive()) return;
+          api.set({ broke: 1 }, 200); api.burst([XI, YO + 40, 30]); api.hide('joined'); api.show('empty');
+          await api.wait(1400); if (!api.alive()) return;
+          await api.shoot({ path: R.jobB, tone: 'bad', speed: 180 }); if (!api.alive()) return;
+          api.burst([XM, YO, 36]); api.hide('daily'); api.show('wrong');
+        } },
+      { g: '문제', nm: '4대 고질병', title: '의존·순서·테스트·문서가 모두 비어 있다',
+        body: ['orders_joined → daily_sales 관계는 코드 어디에도 없습니다. 순서는 02:00과 03:00이라는 시각으로만 맞추니 하나가 밀리면 깨집니다.', 'customer_id의 NULL이나 중복을 검사하는 테스트도, region이 무슨 값인지 적은 문서도 없습니다. 오염은 <b>조용히</b> 대시보드까지 갑니다.'],
+        call: ['핵심', '해법은 변환을 한 프로젝트의 코드로 모아 의존·테스트·문서를 붙이는 것입니다. 그 도구가 dbt(data build tool)입니다.'],
+        code: ['chaos.sql', 17, 24, [18, 19, 20, 21, 24]],
+        v: { ...CH, broke: 1 }, show: CHAOS, tags: ['noDep', 'empty', 'wrong'], spot: null, flows: [],
+        board: { h: '빠진 네 가지', l: '1) 의존성  선언 없음\n2) 순서    시각으로만\n3) 테스트  없음\n4) 문서    없음' } },
+      { g: '해법', nm: '모델', title: 'dbt 모델은 파일 하나에 담긴 SELECT 하나',
+        body: ['dbt에서 변환의 단위는 <b>모델</b>입니다. 파일 하나에 SELECT 하나를 쓰면 테이블을 만드는 일과 실행 순서는 dbt가 맡습니다.', '원천은 이름을 박아 넣지 않고 source()로 부릅니다. stg_orders는 id를 order_id로 바꾸고, status를 소문자로 맞추고, amount의 NULL을 0으로 막습니다.'],
+        code: ['stg_orders.sql', 1, 19, [5, 7, 11, 13, 14]],
+        v: { ...DBT, lit: 1 }, show: ['rawO', 'rawC', 'stgO', 'stgC'], tags: ['srcFn', 'stgO', 'stgC', 'model'], spot: 'stg', flows: [],
+        board: { h: 'cleaned', l: 'id                as order_id\nlower(trim(status)) as status\ncoalesce(amount, 0) as amount\nwhere ordered_at is not null' } },
+      { g: '해법', nm: 'ref → DAG', title: 'ref()를 읽어 의존 그래프를 스스로 만든다',
+        body: ['다른 모델에서는 테이블 이름 대신 <b>ref(\'stg_orders\')</b>로 가리킵니다. dbt는 ref()를 훑어 int_orders_joined가 stg 두 개에 기대고 있다는 그래프(DAG)를 만듭니다.', 'dbt run은 이 DAG를 위상 정렬해 stg를 먼저, int를 나중에 돌립니다. 시각으로 순서를 맞추던 일이 사라집니다.'],
+        code: ['stg_orders.sql', 21, 25, [22, 23, 24, 25]],
+        v: DBT, show: DAG, tags: ['ref', 'int', 'fct'], spot: null, flows: ['o', 'c', 'd'],
+        board: { h: 'dbt run', l: '① stg_orders · stg_customers\n② int_orders_joined\n③ fct_orders · dim_customers\n→ 순서는 ref()가 정한다' },
+        run: async (api) => {
+          api.set({ lit: 0 }, 200);
+          await api.wait(900); if (!api.alive()) return;
+          api.set({ lit: 1 }, 200); api.show('o1'); api.burst([XS, YO, 22], 'ok');
+          await api.wait(1300); if (!api.alive()) return;
+          api.set({ lit: 2 }, 200); api.show('o2'); api.burst([XI, YO + 40, 30], 'ok');
+          await api.wait(1300); if (!api.alive()) return;
+          api.set({ lit: 3 }, 200); api.show('o3'); api.burst([XM, YO, 36], 'ok');
+        } },
+      { g: '원리', nm: '물리화', title: '같은 SELECT라도 저장 방식은 고른다',
+        body: ['결과를 어떻게 저장할지가 머티리얼라이제이션입니다. <b>view</b>는 저장 공간이 0이지만 조회할 때마다 다시 계산하고, table은 통째로 구체화해 조회가 빠른 대신 매번 다시 만듭니다.', 'incremental은 새 행만 덧붙이고, ephemeral은 테이블 없이 CTE로 끼워 넣습니다. 이 넷이 주로 쓰이고, dbt 1.6부터는 materialized_view도 있습니다.'],
+        code: ['fct_orders.sql', 24, 28, [25, 26, 27, 28]],
+        v: { ...DBT, view: 1 }, show: [...DAG, 'stgView'], tags: ['view', 'table', 'incr'], spot: null, flows: ['o', 'c', 'd'],
+        board: { h: '주요 4종', l: 'view         저장 0 · 조회마다 계산\ntable        통째 구체화 · 조회 빠름\nincremental  새 행만 덧붙임\nephemeral    테이블 X · CTE로 인라인' } },
+      { g: '해법', nm: 'incremental', title: '대용량 팩트는 새로 든 행만 덧붙인다',
+        body: ['fct_orders는 config에서 materialized를 incremental로, unique_key를 order_id로 둡니다. 같은 주문이 다시 들어오면 새 행이 아니라 <b>갱신</b>이 됩니다.', '처음 실행에서는 is_incremental() 블록이 빠져 전체가 적재되고, 그다음부터는 자기 테이블({{ this }})의 최대 ordered_at 이후 행만 처리합니다.'],
+        code: ['fct_orders.sql', 3, 22, [5, 6, 17, 21]],
+        v: { ...DBT, inc: 1 }, show: DAG, tags: ['isInc', 'incr'], spot: 'fct', flows: ['o'],
+        board: { h: '{% if is_incremental() %}', l: 'where ordered_at >\n  (select max(ordered_at)\n   from {{ this }})\n→ 최초: 전체 · 이후: <span class="hi">새 행만</span>' },
+        run: async (api) => {
+          api.set({ inc: 0 }, 200);
+          await api.wait(1000); if (!api.alive()) return;
+          for (let k = 0; k < 3; k++) { api.shoot({ path: R.o, tone: 'user', speed: 260 }); await api.wait(350); }
+          await api.wait(2200); if (!api.alive()) return;
+          api.set({ inc: 1 }, 900); api.burst([XM, YO, 48], 'ok');
+        } },
+      { g: '해법', nm: '테스트 선언', title: 'schema.yml에 적으면 데이터 테스트가 된다',
+        body: ['schema.yml에 규칙을 선언하면 dbt가 실제 데이터에 SQL로 돌립니다. 기본 키에는 <b>unique</b>와 not_null, customer_id에는 dim_customers에 실제로 있는지 보는 relationships를 겁니다.', 'status에는 accepted_values로 허용 목록 세 가지를 겁니다. description은 그대로 dbt docs 문서 사이트에 실립니다.'],
+        code: ['schema.yml', 1, 22, [7, 12, 13, 16, 17, 21, 22]],
+        v: TESTED, show: [...DAG, 'rel'], tags: ['tU', 'tR', 'tA', 'dim'], spot: 'fct', flows: ['o', 'c', 'd'],
+        board: { h: 'fct_orders 테스트', l: 'order_id     unique · not_null\ncustomer_id  relationships\n             → dim_customers\nstatus       accepted_values\n             paid · shipped · canceled' } },
+      { g: '결과', nm: 'CI 차단', title: '하나라도 깨지면 CI가 배포를 막는다',
+        body: ['dbt test를 돌리면 키와 외래키 검사는 통과합니다. 그런데 status에 허용 목록에 없는 값이 섞여 accepted_values가 실패합니다.', '실패 하나로 CI가 멈추고, 오염된 데이터는 <b>프로덕션 대시보드에 닿기 전에</b> 잡힙니다. 코드가 아니라 데이터를 시험하는 테스트입니다.'],
+        call: ['핵심', '변환을 소프트웨어처럼 다룬다는 말은 데이터 테스트가 CI에서 돈다는 뜻입니다.'],
+        code: ['schema.yml', 24, 29, [25, 26, 27, 28, 29]],
+        v: { ...TESTED }, show: [...DAG, 'rel', 'gate', 'bi', 'ciLink'], tags: ['tU', 'tR'], spot: 'gate', flows: ['o', 'bi'],
+        board: { h: '$ dbt test (줄인 예시)', l: '<span class="ok">PASS</span> unique_…_order_id\n<span class="ok">PASS</span> not_null_…_order_id\n<span class="ok">PASS</span> relationships_…\n<span class="bad">FAIL</span> accepted_values_…_status' },
+        run: async (api) => {
+          await api.wait(2500); if (!api.alive()) return;
+          api.flow('bi', false); api.set({ gate: 1 }, 200); api.burst([XG, YO, 40]); api.show('fail');
+          await api.wait(800); if (!api.alive()) return;
+          await api.shoot({ path: [[XM + 25, YO], [XG - 8, YO]], tone: 'bad', speed: 160 }); if (!api.alive()) return;
+          api.show('block');
+        } },
+      { g: '해법', nm: '프로젝트 구조', title: '계층마다 기본 물리화, 폴더마다 역할',
+        body: ['dbt_project.yml에서 계층 단위로 기본값을 정합니다. staging은 가볍게 view, 분석가가 반복해 읽는 marts는 table입니다. 접속 정보는 profiles.yml로 따로 둡니다.', '작은 참조표는 seeds로 올리고, <b>snapshots</b>는 원천이 바뀔 때 지난 행을 만료시키고 새 행을 끊어 SCD Type 2 이력을 자동으로 쌓습니다.'],
+        code: ['dbt_project.yml', 1, 17, [3, 8, 10, 15, 16]],
+        v: { ...TESTED, view: 1 }, show: [...DAG, 'stgView', 'snap'], tags: ['layer', 'marts', 'seeds', 'snap'], spot: 'dim', flows: ['o', 'c', 'd'],
+        board: { h: '프로젝트 구조', l: 'models/     staging → int → marts\ntests/      커스텀 데이터 테스트\nseeds/      참조 CSV → 테이블\nsnapshots/  SCD Type 2 이력\nmacros/     재사용 Jinja' } },
+      { g: '정리', nm: '환경 분리', title: '같은 코드를 dev와 prod에 따로 배포한다',
+        body: ['dbt run --target dev는 내 개발 스키마에, --target prod는 프로덕션 스키마에 만듭니다. ref()가 환경별 실제 이름으로 바뀌니 <b>코드는 그대로</b>입니다.', '오픈소스 CLI인 dbt Core를 Airflow 같은 스케줄러로 돌릴 수도 있고, IDE·스케줄러·문서 사이트가 붙은 dbt Cloud를 쓸 수도 있습니다. 남은 숙제는 이 변환을 매일 안전하게 다시 돌리는 법입니다.'],
+        call: ['정리', '변환이 버전·테스트·문서가 붙은 코드가 됐습니다. 다음 장은 멱등성과 backfill입니다.'],
+        code: ['dbt_project.yml', 19, 28, [20, 21, 22, 25, 26, 28]],
+        v: { ...TESTED }, show: [...DAG, 'rel', 'gate', 'bi', 'ciLink', 'snap'], tags: ['target', 'core', 'int', 'fct'], spot: null, flows: ['o', 'c', 'd', 'bi'],
+        board: { h: '환경 분리', l: 'dbt run --target dev\n  → 내 개발 스키마\ndbt run --target prod\n  → 프로덕션 스키마' },
+        run: async (api) => {
+          await api.wait(3200); if (!api.alive()) return;
+          api.say('target', '--target prod → 프로덕션'); api.burst([XI, YO + 40, 30], 'ok');
+        } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

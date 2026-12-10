@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Airflow ML DAG · MLOps</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* MLOps V-2-1. Airflow ML DAG 패턴 — 매일 03:00 도는 재학습 컨베이어: Sensor → Fetch+Train → Evaluate → Deploy */
+(() => {
+  const { el, box, server, cyl, link, faceText, paint } = ISO;
+
+  // 기존 챕터의 코드 (mlops/part5/V-2-1.html 에서. 고친 줄: extract_train.py 4·7·12·16–23, evaluate.py 29)
+  const CODE = {
+    "sensor.py": ["# Airflow Sensor — 데이터 도착 대기", "from airflow.decorators import dag", "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor", "from airflow.sensors.external_task import ExternalTaskSensor", "from datetime import datetime, timedelta", "", "@dag(", "    dag_id=\"fraud_retrain_daily\",", "    schedule=\"0 3 * * *\",                  # 매일 03:00", "    start_date=datetime(2026, 1, 1),", "    catchup=False,", "    default_args={\"retries\": 2, \"retry_delay\": timedelta(minutes=5)},", ")", "def fraud_retrain():", "", "    # 1. 어제 거래 데이터가 S3 에 도착했나?", "    wait_data = S3KeySensor(", "        task_id=\"wait_for_data\",", "        bucket_name=\"fraud-data-prod\",", "        bucket_key=\"transactions/{{ ds }}/data.parquet\",", "        aws_conn_id=\"aws_default\",", "        poke_interval=60,                  # 1분마다 확인", "        timeout=60 * 60 * 2,               # 2시간 timeout", "        mode=\"reschedule\",                 # worker slot 점유 안 함", "    )", "", "    # 2. 업스트림 ETL DAG 가 끝났나?", "    wait_etl = ExternalTaskSensor(", "        task_id=\"wait_for_etl\",", "        external_dag_id=\"raw_to_feature_etl\",", "        external_task_id=\"export_features\",", "        execution_delta=timedelta(0),", "        mode=\"reschedule\",", "    )", "", "# 강점 - 데이터 안 오면 학습 자동 skip + 알람", "# 강점 - 사람이 새벽에 깰 일 없음"],
+    "extract_train.py": ["# Extract + Train task", "from airflow.decorators import task", "import mlflow", "from kubernetes.client import models as k8s", "@task", "def fetch_data(ds: str) -> dict:", "    \"\"\"ds (실행 날짜) 의 feature 폴더를 읽어 행 수·경로 반환\"\"\"", "    import pandas as pd", "    df = pd.read_parquet(f\"s3://fraud-data-prod/features/{ds}/\")", "    return {", "        \"rows\": len(df),", "        \"path\": f\"s3://fraud-data-prod/features/{ds}/\",  # Pod 끼리 공유되는 경로", "        \"saved_at\": ds,", "    }", "", "@task(executor_config={", "    \"pod_override\": k8s.V1Pod(             # KubernetesExecutor + GPU", "        spec=k8s.V1PodSpec(containers=[k8s.V1Container(", "            name=\"base\",", "            resources=k8s.V1ResourceRequirements(limits={\"nvidia.com/gpu\": \"1\"}),", "        )])", "    )                                      # dict 가 아니라 V1Pod 객체", "})", "def train_model(meta: dict) -> str:", "    \"\"\"학습 + MLflow 자동 로깅 → run_id 반환\"\"\"", "    import pandas as pd", "    from xgboost import XGBClassifier", "    df = pd.read_parquet(meta[\"path\"])", "    X, y = df.drop(\"label\", axis=1), df[\"label\"]", "", "    mlflow.set_tracking_uri(\"http://mlflow:5000\")", "    with mlflow.start_run(run_name=f\"airflow-{meta['saved_at']}\") as run:", "        model = XGBClassifier(n_estimators=300, max_depth=8)", "        model.fit(X, y)", "        mlflow.log_metric(\"train_accuracy\", model.score(X, y))", "        mlflow.xgboost.log_model(model, \"model\")", "        return run.info.run_id", "", "# TaskFlow 자동 의존성 — 출력이 다음 task 입력으로", "data_meta = fetch_data()", "run_id    = train_model(data_meta)"],
+    "evaluate.py": ["# Evaluate + 분기 — 임계 미달이면 배포 차단", "from airflow.operators.python import BranchPythonOperator", "from airflow.operators.empty import EmptyOperator", "import mlflow", "", "@task", "def evaluate(run_id: str) -> dict:", "    \"\"\"holdout set 으로 검증 → metric dict 반환\"\"\"", "    import pandas as pd", "    holdout = pd.read_parquet(\"s3://fraud-data-prod/holdout/\")", "    model = mlflow.pyfunc.load_model(f\"runs:/{run_id}/model\")", "    preds = model.predict(holdout.drop(\"label\", axis=1))", "    accuracy  = (preds == holdout[\"label\"]).mean()", "    return {", "        \"run_id\": run_id,", "        \"accuracy\": float(accuracy),", "    }", "", "def decide_deploy(metrics: dict) -> str:", "    \"\"\"임계 통과 여부에 따라 다음 task 결정\"\"\"", "    # 임계: accuracy >= 0.85", "    if metrics[\"accuracy\"] >= 0.85:", "        return \"deploy_to_registry\"     # 통과 → 출하", "    return \"alert_low_quality\"          # 미달 → abort", "", "decide = BranchPythonOperator(", "    task_id=\"decide\",", "    python_callable=decide_deploy,", "    op_args=[evaluate(run_id)],             # XComArg: dict 그대로 전달", ")", "", "skip_alert = EmptyOperator(task_id=\"alert_low_quality\")", "", "# 강점 - 자동 게이팅, 운영팀이 quality 대시보드 안 봐도 안전", "# 한계 - 라벨 지연 도메인은 holdout 대신 backtest 필요"],
+    "deploy.py": ["# Deploy task — Registry + Stage + Slack", "from airflow.providers.slack.operators.slack import SlackAPIPostOperator", "from mlflow import MlflowClient", "", "@task(task_id=\"deploy_to_registry\")", "def deploy(metrics: dict):", "    \"\"\"Registry 등록 + Stage 전환 + 이전 버전 Archive\"\"\"", "    client = MlflowClient()", "", "    # 1. Registry 등록", "    result = mlflow.register_model(", "        model_uri=f\"runs:/{metrics['run_id']}/model\",", "        name=\"fraud-detector\",", "    )", "", "    # 2. Staging → Production (이전 버전 자동 Archive)", "    client.transition_model_version_stage(", "        name=\"fraud-detector\",", "        version=result.version,", "        stage=\"Production\",", "        archive_existing_versions=True,", "    )", "", "    # 3. tag 로 평가 메트릭 첨부", "    client.set_model_version_tag(", "        name=\"fraud-detector\", version=result.version,", "        key=\"accuracy\", value=str(metrics[\"accuracy\"]),", "    )", "    return {\"version\": result.version, \"accuracy\": metrics[\"accuracy\"]}", "", "# Slack 알림 — 출하 보고", "notify = SlackAPIPostOperator(", "    task_id=\"notify_slack\",", "    channel=\"#ml-fraud-deploys\",", "    text=(", "        \"🚀 fraud-detector v{{ ti.xcom_pull(task_ids='deploy_to_registry')['version'] }} \"", "        \"Production deployed\"", "    ),", ")", "", "# DAG 의존성 (TaskFlow 자동 연결)", "# wait_data >> fetch_data >> train_model >> evaluate >> decide", "# decide >> [deploy_to_registry, alert_low_quality]", "# deploy_to_registry >> notify_slack"],
+  };
+
+  // 세계 좌표: task 상자 (x, y, 너비, 높이)
+  const TK = {
+    wd: [-150, -12, 40, 28], we: [-150, -132, 40, 28], fe: [-40, -24, 48, 36], tr: [110, -28, 56, 50],
+    ev: [240, -24, 48, 36], de: [350, -18, 36, 26], dp: [460, -110, 48, 36], al: [460, 62, 48, 36], nt: [580, -110, 44, 30],
+  };
+  const CX = (k) => TK[k][0] + TK[k][2] / 2, CY = (k) => TK[k][1] + TK[k][2] / 2;
+  const S3 = [-240, 8], ETL = [-265, -137], MLF = [138, -170], REG = [484, -212];
+  const R = {
+    s3: [[S3[0] + 24, 8], [TK.wd[0], 8]],
+    etl: [[ETL[0] + 50, -112], [TK.we[0], -112]],
+    wd: [[-110, 8], [TK.fe[0], 8]],
+    we: [[-110, -112], [CX('fe'), -112], [CX('fe'), -24]],
+    xcom: [[TK.fe[0] + 48, 0], [70, 0, 50], [TK.tr[0], 0]],
+    mlf: [[CX('tr'), -28], [CX('tr'), MLF[1] + 26]],
+    tr: [[166, 0], [TK.ev[0], 0]],
+    ev: [[288, 0], [TK.de[0], 0]],
+    dp: [[CX('de'), -18], [CX('de'), CY('dp')], [TK.dp[0], CY('dp')]],
+    al: [[CX('de'), 18], [CX('de'), CY('al')], [TK.al[0], CY('al')]],
+    reg: [[CX('dp'), -110], [CX('dp'), REG[1] + 28]],
+    nt: [[508, CY('dp')], [TK.nt[0], CY('dp')]],
+  };
+
+  // task 상태: 0 없음 · 1 실행 중 · 2 성공 · 3 건너뜀 · 4 실패(abort 경로)
+  const STC = ['mute', 'user', 'ok', 'mute', 'bad'];
+  const KEYS = Object.keys(TK);
+  const st = (o) => Object.fromEntries(KEYS.map((k) => ['s_' + k, o[k] || 0]));
+  const BASE = { pokes: 0, acc: null, ver: 'v46', ...st({}) };
+  const V1 = { ...BASE, pokes: 3, ...st({ wd: 2 }) };
+  const V2 = { ...V1, ...st({ wd: 2, we: 2 }) };
+  const V3 = { ...V2, ...st({ wd: 2, we: 2, fe: 2 }) };
+  const V4 = { ...V3, ...st({ wd: 2, we: 2, fe: 2, tr: 1 }) };
+  const V5 = { ...V3, ...st({ wd: 2, we: 2, fe: 2, tr: 2 }) };
+  const V6 = { ...V5, acc: 0.91, ...st({ wd: 2, we: 2, fe: 2, tr: 2, ev: 2 }) };
+  const V7 = { ...V6, ...st({ wd: 2, we: 2, fe: 2, tr: 2, ev: 2, de: 2, al: 3 }) };
+  const V8 = { ...V7, ver: 'v47', ...st({ wd: 2, we: 2, fe: 2, tr: 2, ev: 2, de: 2, al: 3, dp: 2 }) };
+  const V9 = { ...V8, ...st({ wd: 2, we: 2, fe: 2, tr: 2, ev: 2, de: 2, al: 3, dp: 2, nt: 2 }) };
+  const SENSE = ['clock', 's3', 'wd', 'etl', 'we', 'dagLinks'];
+  const TRAIN = [...SENSE, 'fe', 'xcom', 'tr', 'mlf'];
+  const ALL = [...TRAIN, 'ev', 'de', 'dp', 'al', 'reg', 'nt'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'MLOps', topicId: 'mlops', part: 'Part V 실전 도구', id: 'V-2-1', kick: 'Part V · 실전 도구 · 챕터 3 / 4',
+      title: 'Airflow ML DAG 패턴', sub: '데이터가 오면 학습하고, 검수를 통과해야 출하한다. 매일 03:00 도는 재학습 컨베이어.',
+      chips: ['중급'], back: '../index.html', old: '../part5/V-2-1.html', next: './V-2-2.html',
+    },
+    hud: [
+      { k: 'pokes', label: 'S3 poke 횟수', fmt: 'int' },
+      { k: 'acc', label: 'holdout accuracy', fmt: (v) => v.toFixed(2), tone: (v) => (v >= 0.85 ? 'good' : 'bad') },
+      { k: 'ver', label: 'Production 버전' },
+    ],
+    init: BASE,
+    viewBox: [-330, -272, 1110, 594],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '데이터·XCom'], ['#c2d5f7', 'task'], ['#d9ccf4', 'MLflow'], ['#c5e9b7', '성공'], ['#f8bdbd', 'abort']],
+    code: CODE,
+    learn: [['Sensor로 데이터 도착을 기다리는 법', 2], ['TaskFlow·XCom으로 task를 잇는 법', 5], ['Branch로 나쁜 모델의 출하를 막는 법', 7], ['Registry 등록과 출하 알림까지 자동화', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 연결선 (DAG 화살표)
+      const dl = node('dagLinks', el('g', {}, L.link));
+      [R.s3, R.etl].forEach((p) => link(dl, p));
+      const tl = node('trainLinks', el('g', {}, L.link));
+      [R.wd, R.we, R.xcom, R.mlf].forEach((p) => link(tl, p));
+      const el2 = node('evLinks', el('g', {}, L.link));
+      [R.tr, R.ev, R.dp, R.reg, R.nt].forEach((p) => link(el2, p));
+      link(el2, R.al, 'dash');
+      [...L.link.children].forEach((g) => g.classList.add('n'));
+
+      // 바닥 강조 고리
+      spot('wd', [CX('wd'), 8], 46); spot('we', [CX('we'), -112], 46); spot('fe', [CX('fe'), 0], 50); spot('tr', [CX('tr'), 0], 56);
+      spot('ev', [CX('ev'), 0], 50); spot('de', [CX('de'), 0], 66); spot('dp', [CX('dp'), CY('dp')], 50); spot('nt', [CX('nt'), CY('dp')], 46);
+      spot('clock', [-20, -230], 40);
+
+      // 스케줄러 시계, S3 버킷, 업스트림 ETL DAG
+      const clock = node('clock', box(L.node, { x: -40, y: -250, w: 40, d: 40, h: 24, tone: 'user' }));
+      faceText(clock, { at: [-36, -220, 24], face: 'top', text: '03:00', size: 11 });
+      node('etl', server(L.node, { x: ETL[0], y: ETL[1], w: 50, d: 50, h: 40, tone: 'mute' }));
+      node('s3', cyl(L.node, { x: S3[0], y: S3[1], r: 24, h: 32, tone: 'user', bands: [0.5] }));
+      node('obj', box(L.node, { x: S3[0] - 9, y: S3[1] - 9, w: 18, d: 18, h: 8, z: 32, tone: 'ok', noShadow: true }));
+
+      // task 상자 + 상태등
+      const lamps = {};
+      const task = (k, label, tone, g) => {
+        const [x, y, w, h] = TK[k];
+        const s = box(g || node(k, el('g', { class: 'n' }, L.node)), { x, y, w, d: w, h, tone: tone || 'app' });
+        if (label) faceText(s, { at: [x + 4, y + w, 5], face: 'left', text: label, size: 8.5 });
+        lamps[k] = cyl(s, { x: x + 10, y: y + 10, r: 5, h: 5, z: h, tone: 'mute' });
+        return s;
+      };
+      task('we', 'etl', 'cache'); task('wd', 'S3', 'cache');
+      node('mlf', cyl(L.node, { x: MLF[0], y: MLF[1], r: 26, h: 40, tone: 'db', bands: [0.5] }));
+      task('fe', 'fetch_data');
+      node('xcom', box(L.node, { x: 58, y: -12, w: 24, d: 24, h: 14, z: 44, tone: 'user' }));
+      task('tr', 'train_model');
+      node('gpu', box(L.node, { x: TK.tr[0] + 30, y: TK.tr[1] + 6, w: 20, d: 20, h: 7, z: 50, tone: 'ok', noShadow: true }));
+      task('ev', 'evaluate');
+      node('reg', cyl(L.node, { x: REG[0], y: REG[1], r: 28, h: 40, tone: 'db', bands: [0.33, 0.66] }));
+      task('dp', 'deploy');
+      task('de', '', 'user');
+      task('nt', 'slack', 'user');
+      task('al', 'alert', 'mute');
+
+      // 꼬리표
+      tag('clock', { at: [-20, -210, 12], text: 'schedule "0 3 * * *"', dx: 80, dy: 16, tone: 'mono' });
+      tag('retry', { at: [-20, -250, 24], text: 'retries 2 · 5분 · catchup=False', dx: 100, dy: -34, tone: 'mono' });
+      tag('miss', { at: [S3[0], S3[1], 32], text: '어제 데이터가 없다면?', dx: -10, dy: 64, hand: true, tone: 'bad' });
+      tag('s3', { at: [S3[0], S3[1] + 24, 16], text: 'transactions/{{ ds }}/data.parquet', dx: 60, dy: 84, tone: 'mono' });
+      tag('poke', { at: [CX('wd'), 8, 33], text: 'poke 60s · reschedule', dx: 50, dy: -60, tone: 'brand mono' });
+      tag('found', { at: [S3[0], S3[1], 40], text: '12.4 MB 도착', dx: -10, dy: -56, hand: true, tone: 'brand' });
+      tag('etl', { at: [ETL[0] + 25, ETL[1] + 25, 40], text: 'raw_to_feature_etl.export_features', dx: 150, dy: -14, tone: 'mono' });
+      tag('fe', { at: [CX('fe'), CY('fe'), 36], text: '@task fetch_data(ds)', dx: -40, dy: -60, tone: 'mono' });
+      tag('xcom', { at: [70, 0, 58], text: 'XCom: rows · path · saved_at', dx: 90, dy: -50, tone: 'brand mono' });
+      tag('gpu', { at: [TK.tr[0] + 40, TK.tr[1] + 16, 57], text: 'pod_override · nvidia.com/gpu 1', dx: 130, dy: -80, tone: 'brand mono' });
+      tag('k8s', { at: [CX('tr'), 28, 20], text: 'KubernetesExecutor가 Pod 생성', dx: -30, dy: 70 });
+      tag('mlf', { at: [MLF[0], MLF[1], 40], text: 'MLflow run airflow-{ds}', dx: -40, dy: -40, tone: 'mono' });
+      tag('auto', { at: [100, 0, 0], text: '호출만으로 화살표', dx: -10, dy: 60, hand: true, tone: 'brand' });
+      tag('ev', { at: [CX('ev'), CY('ev'), 36], text: 'holdout → accuracy', dx: 20, dy: -60, tone: 'mono' });
+      tag('thr', { at: [CX('de'), 0, 26], text: 'accuracy ≥ 0.85 ?', dx: 30, dy: -56, tone: 'mono' });
+      tag('bad70', { at: [CX('al'), CY('al'), 36], text: '0.70 → abort', dx: 70, dy: -10, hand: true, tone: 'bad' });
+      tag('ok91', { at: [CX('dp'), CY('dp'), 36], text: '0.91 → 출하', dx: 0, dy: -76, tone: 'brand' });
+      tag('al', { at: [CX('al'), CY('al') + 24, 18], text: 'alert_low_quality (EmptyOperator)', dx: 170, dy: -6, tone: 'mono' });
+      tag('reg', { at: [REG[0], REG[1], 40], text: 'fraud-detector v47 · Production', dx: -80, dy: -30, tone: 'brand mono' });
+      tag('arch', { at: [REG[0] + 20, REG[1] + 20, 20], text: 'v46 → Archived', dx: 80, dy: 6, tone: 'mono' });
+      tag('nt', { at: [CX('nt'), CY('nt'), 30], text: '#ml-fraud-deploys', dx: 40, dy: -50, tone: 'mono' });
+      tag('daily', { at: [-20, -230, 24], text: '매일 03:00 자동', dx: 90, dy: -30, hand: true, tone: 'brand' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        s3: { path: R.s3, rate: 0.8, speed: 140, tone: 'user' },
+        etl: { path: R.etl, rate: 0.6, speed: 140, tone: 'user' },
+        start: { path: R.wd, rate: 0.7, speed: 150, tone: 'user' },
+        xcom: { path: R.xcom, rate: 0.8, speed: 140, tone: 'user' },
+        mlf: { path: R.mlf, rate: 0.7, speed: 120, tone: 'db' },
+        tr: { path: R.tr, rate: 0.7, speed: 140, tone: 'db' },
+        ev: { path: R.ev, rate: 0.7, speed: 140, tone: 'user' },
+        dp: { path: R.dp, rate: 0.7, speed: 150, tone: 'ok' },
+        reg: { path: R.reg, rate: 0.6, speed: 120, tone: 'db' },
+        nt: { path: R.nt, rate: 0.6, speed: 140, tone: 'user' },
+      });
+
+      // 매 프레임: 수치 → 장면
+      const last = {};
+      return {
+        draw(v) {
+          KEYS.forEach((k) => {
+            const s = Math.round(v['s_' + k] || 0);
+            if (last[k] !== s) { paint(lamps[k], STC[s]); last[k] = s; }
+          });
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '03:00 DAG', title: '데이터가 오기 전에 학습이 돌면',
+        body: ['재학습은 사람이 새벽에 깨서 돌릴 일이 아닙니다. <b>@dag</b>에 DAG id와 cron 스케줄 "0 3 * * *"을 걸어 매일 03:00에 돌게 합니다.', 'default_args의 retries 2, retry_delay 5분은 DAG 안 모든 task에 상속되고, catchup=False라 지난 날짜를 몰아서 다시 돌리지 않습니다. 남은 문제는 하나입니다. 03:00에 어제 데이터가 아직 S3에 없으면 빈 데이터로 학습하게 됩니다.'],
+        code: ['sensor.py', 7, 14, [8, 9, 11, 12]],
+        v: BASE, hudOff: ['pokes', 'acc'], show: ['clock', 's3', 'etl'], tags: ['clock', 'retry', 'miss'], spot: 'clock', flows: [],
+        board: { h: 'fraud_retrain_daily', l: 'schedule      <span class="hi">0 3 * * *</span>\nstart_date    2026-01-01\ncatchup       False\nretries       2 · 5분 간격' } },
+      { g: '해법', nm: 'S3KeySensor', title: '파일이 올 때까지 1분마다 찔러 본다',
+        body: ['<b>S3KeySensor</b>가 {{ ds }}로 실행 날짜가 끼워진 S3 키 하나를 감시합니다. poke_interval=60이라 1분마다 확인하고, 2시간이 지나면 timeout입니다.', 'mode="reschedule"이라 기다리는 동안 worker slot을 놓아 줍니다. 세 번째 poke에서 12.4 MB 파일을 찾으면 sensor가 성공하고 다음 task로 넘어갑니다.'],
+        code: ['sensor.py', 16, 25, [17, 20, 22, 23, 24]],
+        v: V1, hudOff: ['acc'], show: [...SENSE, 'obj'], tags: ['s3', 'poke', 'found'], spot: 'wd', flows: [],
+        board: { h: 'wait_for_data', l: 'bucket   fraud-data-prod\nkey      transactions/{{ ds }}/…\npoke     60s · timeout 2h\nmode     <span class="hi">reschedule</span>' },
+        run: async (api) => {
+          api.set({ pokes: 0, s_wd: 1 }, 1); api.node('obj', false); api.hide('found');
+          for (let i = 1; i <= 3; i++) {
+            await api.wait(700); if (!api.alive()) return;
+            if (i === 3) api.node('obj', true);
+            await api.shoot({ path: [[TK.wd[0], 8], [S3[0] + 24, 8]], tone: 'mute', speed: 200 }); if (!api.alive()) return;
+            api.set({ pokes: i }, 300);
+            if (i === 3) { api.burst([S3[0], S3[1], 40], 'ok'); api.show('found'); }
+          }
+          await api.shoot({ path: R.s3, tone: 'user', speed: 160 }); if (!api.alive()) return;
+          api.set({ s_wd: 2 }, 1); api.burst([CX('wd'), 8, 33], 'ok');
+        } },
+      { g: '해법', nm: 'ETL도 확인', title: '앞 DAG가 끝났는지도 함께 기다린다',
+        body: ['파일만 와서는 부족합니다. feature를 만드는 다른 DAG raw_to_feature_etl도 끝나 있어야 합니다.', '<b>ExternalTaskSensor</b>가 그 DAG의 export_features task가 성공할 때까지 기다립니다. 두 sensor가 모두 초록이 되어야 학습이 시작되니, 데이터가 빠진 채 학습하는 사고가 막힙니다.'],
+        call: ['핵심', '데이터가 안 오면 학습은 자동으로 기다리고, 끝내 안 오면 timeout으로 알립니다. 사람이 새벽에 깰 일이 없습니다.'],
+        code: ['sensor.py', 27, 37, [28, 30, 31, 33, 36, 37]],
+        v: V2, hudOff: ['acc'], show: [...SENSE, 'obj'], tags: ['etl'], spot: 'we', flows: ['etl', 's3'],
+        board: { h: 'wait_for_etl', l: 'external_dag_id   raw_to_feature_etl\nexternal_task_id  <span class="hi">export_features</span>\nmode              reschedule' } },
+      { g: '원리', nm: '@task와 XCom', title: '반환한 dict가 XCom에 실려 넘어간다',
+        body: ['<b>@task</b>를 붙인 함수는 그대로 Airflow task가 됩니다. 인자 이름이 ds라서 실행 날짜가 자동으로 들어오고, 그날의 feature 폴더를 읽습니다.', '돌려준 dict(rows, path, saved_at)는 XCom에 실려 다음 task의 입력이 됩니다. 직렬화는 TaskFlow가 맡습니다. path는 다음 Pod도 읽을 수 있는 S3 경로여야 합니다.'],
+        code: ['extract_train.py', 5, 14, [5, 6, 9, 10, 11, 12, 13]],
+        v: V3, hudOff: ['acc'], show: [...TRAIN, 'obj', 'trainLinks'], tags: ['fe', 'xcom'], spot: 'fe', flows: ['start', 'xcom'],
+        board: { h: 'XCom (fetch_data)', l: 'rows      len(df)\npath      s3://…/features/{ds}/\nsaved_at  ds' } },
+      { g: '해법', nm: 'GPU Pod', title: '학습 task 하나만 GPU Pod에서 뜬다',
+        body: ['train_model의 executor_config에 <b>pod_override</b>를 줍니다. KubernetesExecutor가 이 task만 GPU 한 장(nvidia.com/gpu: 1)을 요청한 Pod로 띄웁니다.', 'pod_override에는 dict가 아니라 kubernetes 클라이언트의 V1Pod 객체를 넣어야 합니다. dict를 넣으면 Pod를 만들 때 TypeError가 납니다.'],
+        code: ['extract_train.py', 16, 23, [17, 18, 19, 20]],
+        v: V4, hudOff: ['acc'], show: [...TRAIN, 'obj', 'trainLinks', 'gpu'], tags: ['gpu', 'k8s'], spot: 'tr', flows: ['xcom'],
+        board: { h: 'train_model Pod', l: 'container  base\nlimits     <span class="hi">nvidia.com/gpu: "1"</span>\n나머지 task는 기본 Pod' } },
+      { g: '결과', nm: 'MLflow로 기록', title: '학습 결과는 MLflow run에 남는다',
+        body: ['train_model은 meta["path"]를 읽어 X와 y로 나누고, XGBClassifier(n_estimators=300, max_depth=8)를 학습합니다.', 'start_run 블록 안에서 train_accuracy와 모델을 기록하고 <b>run_id</b>를 돌려줍니다. fetch_data()의 결과를 train_model()에 넘긴 것만으로 DAG 화살표가 생겼습니다. set_upstream을 따로 쓰지 않습니다.'],
+        code: ['extract_train.py', 24, 41, [28, 32, 35, 36, 37, 40, 41]],
+        v: V5, hudOff: ['acc'], show: [...TRAIN, 'obj', 'trainLinks', 'gpu'], tags: ['mlf', 'auto'], spot: 'tr', flows: ['xcom', 'mlf'],
+        board: { h: 'MLflow run', l: 'run_name  airflow-{ds}\nmetric    train_accuracy\nmodel     xgboost flavor\n→ <span class="hi">run_id</span> 반환' } },
+      { g: '원리', nm: 'holdout 평가', title: '따로 떼어 둔 holdout으로 다시 잰다',
+        body: ['evaluate는 run_id로 방금 학습한 모델을 runs:/&lt;run_id&gt;/model에서 다시 불러옵니다. 학습에 쓰지 않은 holdout set을 읽어 예측합니다.', '예측과 라벨을 비교한 accuracy는 <b>0.91</b>입니다. run_id와 함께 dict로 내보냅니다.'],
+        code: ['evaluate.py', 6, 17, [7, 10, 11, 13, 15, 16]],
+        v: V6, show: [...ALL, 'obj', 'trainLinks', 'gpu', 'evLinks'], tags: ['ev'], spot: 'ev', flows: ['tr'],
+        board: { h: 'evaluate → XCom', l: 'run_id    …\naccuracy  <span class="ok">0.91</span>' } },
+      { g: '해법', nm: 'Branch 게이트', title: '0.85를 못 넘으면 출하 라인이 막힌다',
+        body: ['decide_deploy는 accuracy가 0.85 이상이면 "deploy_to_registry", 아니면 "alert_low_quality"를 돌려줍니다. <b>BranchPythonOperator</b>는 이 문자열을 다음에 돌 task id로 쓰고, 나머지 길은 skipped가 됩니다.', 'metric은 evaluate(run_id)의 XComArg로 넘깁니다. Jinja 템플릿 "{{ ti.xcom_pull(…) }}"로 넘기면 dict가 아니라 문자열로 렌더링되어 metrics["accuracy"]에서 오류가 납니다.'],
+        call: ['주의', '라벨이 늦게 붙는 도메인에서는 holdout 대신 backtest가 필요합니다.'],
+        code: ['evaluate.py', 19, 35, [21, 22, 23, 24, 26, 29, 32]],
+        v: V7, show: [...ALL, 'obj', 'trainLinks', 'gpu', 'evLinks'], tags: ['thr', 'bad70', 'ok91'], spot: 'de', flows: [],
+        board: { h: '분기', l: '0.70 → alert_low_quality  <span class="bad">abort</span>\n0.91 → deploy_to_registry <span class="ok">출하</span>' },
+        run: async (api) => {
+          api.set({ acc: 0.70, s_de: 0, s_al: 0, s_dp: 0 }, 1); api.hide('ok91'); api.hide('bad70');
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.ev, tone: 'user', speed: 160 }); if (!api.alive()) return;
+          api.set({ s_de: 1 }, 1);
+          await api.shoot({ path: R.al, tone: 'bad', speed: 170 }); if (!api.alive()) return;
+          api.set({ s_al: 4 }, 1); api.show('bad70'); api.burst([CX('al'), CY('al'), 36]);
+          await api.wait(1500); if (!api.alive()) return;
+          api.set({ acc: 0.91, s_al: 0, s_de: 0 }, 600);
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.ev, tone: 'user', speed: 160 }); if (!api.alive()) return;
+          api.set({ s_de: 2, s_al: 3 }, 1);
+          await api.shoot({ path: R.dp, tone: 'ok', speed: 170 }); if (!api.alive()) return;
+          api.show('ok91'); api.burst([CX('dp'), CY('dp'), 36], 'ok');
+        } },
+      { g: '해법', nm: 'Registry 등록', title: '통과한 모델은 Registry로 간다',
+        body: ['deploy_to_registry는 run의 model을 fraud-detector 이름으로 등록합니다. 새 버전 <b>v47</b>이 생깁니다.', 'stage를 Production으로 옮기며 archive_existing_versions=True를 주니 v46은 자동으로 Archived가 됩니다. 평가 accuracy는 모델 버전 태그로 남겨, 왜 이 버전을 올렸는지 나중에 추적합니다.'],
+        code: ['deploy.py', 5, 29, [11, 13, 17, 20, 21, 25, 27]],
+        v: V8, show: [...ALL, 'obj', 'trainLinks', 'gpu', 'evLinks'], tags: ['reg', 'arch'], spot: 'dp', flows: ['dp', 'reg'],
+        board: { h: 'fraud-detector', l: 'v47  <span class="ok">Production</span>  tag accuracy=0.91\nv46  Archived' } },
+      { g: '결과', nm: 'Slack 알림', title: '출하하면 채널에 알린다',
+        body: ['SlackAPIPostOperator가 #ml-fraud-deploys 채널에 메시지를 보냅니다. 버전 번호는 <b>xcom_pull</b>로 deploy_to_registry의 반환값에서 꺼내 끼웁니다.', 'Jinja 안에서 꺼낸 dict에 ["version"]을 바로 붙이니 메시지는 "fraud-detector v47 Production deployed"가 됩니다. 여기에 canary 배포를 이어 붙이면 트래픽을 조금씩 여는 출하가 됩니다.'],
+        code: ['deploy.py', 31, 39, [32, 34, 36, 37]],
+        v: V9, show: [...ALL, 'obj', 'trainLinks', 'gpu', 'evLinks'], tags: ['nt', 'reg'], spot: 'nt', flows: ['nt'],
+        board: { h: '#ml-fraud-deploys', l: 'fraud-detector <span class="hi">v47</span>\nProduction deployed' } },
+      { g: '정리', nm: '매일 03:00', title: '다섯 단계가 한 줄로 매일 돈다',
+        body: ['sensor → fetch → train → evaluate → decide를 지나 deploy와 notify까지, 사람 손 없이 매일 03:00에 돕니다. decide 뒤에는 출하와 알람 두 갈래가 있습니다.', '데이터가 안 오면 기다리고, 모델이 나쁘면 막고, 통과하면 등록하고 알립니다. 오늘 run은 <b>모든 task가 성공</b>하고 alert 길만 건너뛰었습니다.'],
+        call: ['정리', 'Sensor가 원료를 기다리고, TaskFlow가 가공하고, Branch가 검수하고, Registry와 Slack이 출하합니다.'],
+        code: ['deploy.py', 41, 44, [42, 43, 44]],
+        v: V9, show: [...ALL, 'obj', 'trainLinks', 'gpu', 'evLinks'], tags: ['daily', 'al'], spot: null, flows: ['start', 'xcom', 'tr', 'ev', 'dp', 'nt'],
+        board: { h: 'DAG 의존성', l: 'wait_data >> fetch_data >> train_model\n  >> evaluate >> decide\ndecide >> [<span class="ok">deploy</span>, alert]\ndeploy >> notify_slack' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

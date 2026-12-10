@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>비용·성능 — 파티셔닝·클러스터링 · DW Pipeline</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* DW Pipeline V-2-1. 비용·성능 — 3년치 주문 테이블을 날짜로 쪼개고(파티션), 그 안을 region 으로 모으고(클러스터), 컬럼만 골라 읽는다(열 지향) */
+(() => {
+  const { el, box, link, pawn, cyl, faceText, paint } = ISO;
+
+  // 기존 챕터의 코드 (dw-pipeline/part5/V-2-1.html). ① 3·14줄, ② 27줄, ③ 24–27줄, ④ 6·18줄, ⑤ 28줄은 고쳤다 (보고 참고)
+  const CODE = {
+    "① partitioning.sql": ["-- partitioning.sql","-- ① 스캔량 = 비용: 클라우드 DW(BigQuery)는 읽은 바이트로 과금","--    요금 가정: on-demand $6.25 / TiB 스캔","","-- 분석가의 \"지난주 매출\" 쿼리 (테이블은 그냥 쌓여만 있다)","SELECT DATE(ordered_at) AS d,","       SUM(amount)      AS revenue","FROM   dw.orders_fact                 -- 3년치 = 3.6 TB","WHERE  ordered_at >= '2026-07-27'      -- 최근 7일만 원함","GROUP  BY d;","","-- 실행 전 반드시 스캔량을 예측한다 (dry-run):","--   $ bq query --dry_run --use_legacy_sql=false \"...\"","--   → \"... running this query will process 3600000000000 bytes of data.\"","","-- 🔥 청구 계산:","--   3.6 TB × $6.25 = $22.5  (약 29,250원) — 쿼리 \"한 번\"에","--   그런데 실제 필요분은 7일치 ≈ 25 GB (0.025 TB)","--   → 3.6 TB / 0.025 TB = 144배 를 헛돈 주고 읽는 셈","","-- ❌ WHERE 를 걸어도 소용없다:","--    테이블이 물리적으로 정리돼 있지 않으면","--    엔진은 \"전체를 읽은 뒤\" 조건을 적용한다.","--","-- → 해법: 날짜로 물리 분할 = 파티셔닝 (다음 단계)"],
+    "② partitioning.sql": ["-- partitioning.sql","-- ② 파티셔닝: 날짜로 물리 분할 → 필요한 파티션만 스캔","","-- 테이블을 \"일자(DAY)\" 로 파티셔닝해서 다시 만든다","CREATE TABLE dw.orders_fact_part","PARTITION BY DATE(ordered_at)          -- 🔑 파티션 키 = 날짜","AS SELECT * FROM dw.orders_fact;","","-- 같은 \"지난주 매출\" 쿼리 — 코드는 그대로다","SELECT DATE(ordered_at) AS d,","       SUM(amount)      AS revenue","FROM   dw.orders_fact_part","WHERE  ordered_at >= '2026-07-27'      -- 이 조건이 프루닝을 켠다","GROUP  BY d;","","-- dry-run 결과가 극적으로 바뀐다:","--   전:  3.6 TB  (29,250원)","--   후:  25 GB   (약 203원)  → 약 144배 절감","","-- ⚠️ 파티션 키 선택 규칙:","--   • 쿼리가 \"항상 거는 필터 컬럼\" 으로 (보통 날짜)","--   • WHERE 에 파티션 키가 없으면 프루닝이 안 걸린다","","-- ⚠️ 과파티셔닝의 함정:","--   초/분 단위로 쪼개면 파티션이 수만 개 → 작은 파일 폭증","--   메타데이터·스캔 오버헤드가 커져 오히려 느려진다.","--   BigQuery 는 테이블당 파티션 10,000개 상한도 있다."],
+    "③ partitioning.sql": ["-- partitioning.sql","-- ③ 클러스터링: 파티션 내부를 필터 컬럼으로 정렬 → 블록 프루닝","","-- 파티션(날짜) + 클러스터(region) 를 함께 건다","CREATE TABLE dw.orders_fact_pc","PARTITION BY DATE(ordered_at)          -- 큰 단위: 날짜로 자르고","CLUSTER BY region                      -- 🔑 세부: region 으로 군집","AS SELECT * FROM dw.orders_fact;","","-- region 필터가 붙는 쿼리에서 추가 절감이 나온다","SELECT SUM(amount) AS revenue","FROM   dw.orders_fact_pc","WHERE  ordered_at >= '2026-07-27'      -- ① 파티션 프루닝","  AND  region = 'SEOUL'                -- ② 블록 프루닝(클러스터)",";","","-- 스캔량이 한 번 더 줄어든다:","--   파티션만:        25 GB","--   파티션+클러스터:  6 GB   (SEOUL 블록만)","","-- 원리: 블록마다 region 의 min/max 가 기록돼 있어","--   'SEOUL' 이 범위 밖인 블록은 통째로 스킵(블록 프루닝).","","-- ⚠️ 클러스터 키 고르기:","--   • 너무 낮음(성별 2종) → 군집 이득 거의 없음","--   • 아주 높음(주문ID)  → 그 값으로 거르면 BigQuery 에선 효과 큼","--   • 핵심은 \"자주 거는 필터\" — region 같은 범주형이 무난"],
+    "④ partitioning.sql": ["-- partitioning.sql","-- ④ 파일 포맷: 열 지향(Parquet)으로 \"필요한 컬럼만\" 읽는다","","-- orders_fact 는 컬럼이 22개지만, 이 쿼리가 쓰는 건 2개뿐","SELECT region, SUM(amount) AS revenue   -- region, amount 만 참조","FROM   dw.orders_fact_pc                -- 열 지향(Capacitor) 저장","WHERE  ordered_at >= '2026-07-27'","GROUP  BY region;","","-- 행 지향 vs 열 지향 — 같은 데이터, 다른 읽는 양","--   행 지향(CSV) : 행 전체를 끌어옴 → 22개 컬럼 다 읽음","--   열 지향(Parquet): region·amount 파일만 → 2개 컬럼만 읽음","--   → 컬럼 프루닝만으로 대략 1/10 수준","","-- 게다가 같은 컬럼끼리 모여 압축·인코딩이 잘 먹힌다:","--   • 딕셔너리 인코딩: region 값 종류가 적어 사전으로 치환","--   • RLE(런렌스): 정렬된 반복값을 \"값×횟수\" 로 압축","--   → 물리 바이트·I/O 는 줄지만 BigQuery 온디맨드 요금은 논리(비압축) 바이트 기준","","-- 외부 데이터를 적재할 때도 포맷을 지정한다:","LOAD DATA INTO dw.orders_fact_pc","FROM FILES(format='PARQUET',            -- 열 지향으로 적재","           uris=['gs://lake/orders/*.parquet']);","--","-- 워크로드가 갈림길: 분석=많은 행×소수 컬럼 집계 → 열 지향","--                    운영(OLTP)=한 행 통째 R/W    → 행 지향"],
+    "⑤ cost_review.py": ["\"\"\"","cost_review.py — 클라우드 DW 비용 최적화 체크리스트를 코드로","  분석(비싼 쿼리 찾기) → 설계(파티션·클러스터) → 재사용 → 문화","\"\"\"","from dataclasses import dataclass","","","@dataclass","class OptTactic:","    name: str          # 최적화 수단","    saves: str         # 무엇을 줄이나","    note: str          # 실무 주의점","","","# 스캔량(=돈)을 줄이는 4계층 무기","TACTICS = [","    OptTactic(\"파티셔닝\",   \"스캔 파티션 수\", \"키=늘 거는 날짜, 과파티셔닝 주의\"),","    OptTactic(\"클러스터링\", \"파티션 내 블록\", \"키=자주 거는 필터, 카디널리티 적당\"),","    OptTactic(\"열 지향 포맷\", \"읽는 컬럼 수\",  \"Parquet/ORC + 압축·인코딩\"),","    OptTactic(\"결과 재사용\", \"반복 계산\",     \"결과캐시·구체화뷰·집계테이블(그레인)\"),","]","","","def find_expensive_queries() -> str:","    \"\"\"가장 비싼 쿼리부터 찾는다 — 최적화는 여기서 시작한다.\"\"\"","    return \"\"\"","    SELECT query, total_bytes_billed","    FROM   `region-us`.INFORMATION_SCHEMA.JOBS","    WHERE  creation_time > TIMESTAMP_SUB(CURRENT_TIMESTAMP(),","                                         INTERVAL 7 DAY)","    ORDER  BY total_bytes_billed DESC   -- 스캔량 랭킹","    LIMIT  20;","    \"\"\"","","","if __name__ == \"__main__\":","    for t in TACTICS:","        print(f\"[{t.name}] {t.saves} ↓  — {t.note}\")","","# ── 한 문장 요약 ────────────────────────────────","#   스토리지는 싸고 컴퓨트(스캔)는 비싸다.","#   → \"스캔을 반복하지 않게\" 설계하는 것이 비용 최적화다.","#   다음 장: 운영 지식 종합(마무리)로 이어진다."],
+  };
+
+  // 테이블: 36개월 = 12열 × 3줄 (칸 하나 = 한 달치 파티션 묶음). 맨 뒤 줄 맨 오른쪽이 최근 달, 그 마지막 1/4 이 최근 7일
+  const T = 34, TW = 30;
+  const CUBE = { x: 230, y: -170, cw: 8, bd: 30, h: 36 }; // 최근 파티션 확대: 컬럼 22 × region 4
+  const SEOUL = 3, COLS = [2, 9];                        // 앞 줄 = SEOUL, region·amount 컬럼
+  const Q = {
+    full: [[-50, -100], [-50, -20], [200, -20], [200, 0]],
+    prune: [[-50, -100], [-50, -20], [400, -20], [400, 0]],
+  };
+  // v.mode: 0 실행 전 · 1 풀스캔 · 2 파티션 프루닝 · 3 + 블록 프루닝 · 4 + 컬럼 프루닝
+  const V0 = { scan: null, won: null, cols: 22, range: '—', mode: 0, sweep: 36 };
+  const FULL = { ...V0, scan: 3600, won: 29250, range: '3년 전체', mode: 1 };
+  const PART = { ...V0, scan: 25, won: 203, range: '최근 7일', mode: 2 };
+  const CLUS = { ...V0, scan: 6, won: null, range: '7일 · SEOUL', mode: 3 };
+  const FMT = { ...CLUS, scan: '약 1/10', cols: 2, range: '7일 · 컬럼 2개', mode: 4 };
+  const BASE = ['analyst'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'DW Pipeline', topicId: 'dw-pipeline', part: 'Part V 품질과 운영', id: 'V-2-1', kick: 'Part V · 품질과 운영 · 챕터 3 / 4',
+      title: '비용·성능 — 파티셔닝·클러스터링', sub: '"지난주 매출" 한 번에 3년치를 읽고 있었다. 읽는 양을 줄이는 세 겹의 무기.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-2-1.html', next: './V-2-2.html',
+    },
+    hud: [
+      { k: 'scan', label: '스캔량', fmt: (v) => (typeof v === 'string' ? v : v >= 1000 ? (v / 1000).toFixed(1) + '<small>TB</small>' : Math.round(v) + '<small>GB</small>'), tone: (v) => (typeof v === 'number' && v >= 1000 ? 'bad' : typeof v === 'number' || typeof v === 'string' ? 'good' : '') },
+      { k: 'won', label: '쿼리 한 번 요금', fmt: (v) => Math.round(v).toLocaleString('en-US') + '<small>원</small>', tone: (v) => (v >= 10000 ? 'bad' : 'good') },
+      { k: 'range', label: '읽는 범위', fmt: (v) => v },
+      { k: 'cols', label: '읽는 컬럼', fmt: (v) => Math.round(v) + '<small>/ 22</small>', tone: (v) => (v < 22 ? 'good' : '') },
+    ],
+    init: V0,
+    viewBox: [-300, -150, 920, 440],
+    boardPos: 'bl',
+    legend: [['#f8bdbd', '읽은 데이터 (요금)'], ['#e6e6e1', '건너뛴 데이터'], ['#fde0a8', '쿼리'], ['#a3e1d5', '결과 재사용']],
+    code: CODE,
+    learn: [['스캔량이 곧 요금인 이유', 0], ['파티션 프루닝과 키 선택', 3], ['클러스터링과 블록 건너뛰기', 6], ['열 지향 포맷과 비용 최적화 순서', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      link(L.link, [[-50, -100], [-50, -20], [400, -20]], 'soft');
+      const zoom = node('zoom', el('g', { class: 'n' }, L.link));
+      link(zoom, [[400, 15, 16], [406, -80, 0]], 'dash');
+
+      spot('tbl', [200, 49], 230); spot('last', [400, 15], 26); spot('cube', [318, -110], 110); spot('analyst', [-50, -110], 34);
+      spot('reuse', [60, -185], 60);
+
+      node('analyst', pawn(L.node, { x: -50, y: -110 }));
+
+      // 쪼개기 전: 한 덩어리 테이블
+      const mono = node('mono', el('g', { class: 'n' }, L.node));
+      const monoBox = box(mono, { x: 0, y: 0, w: 12 * T - 4, d: 3 * T - 4, h: 16, tone: 'mute' });
+      faceText(mono, { at: [12, 98, 4], face: 'left', text: 'dw.orders_fact · 3년 · 22 컬럼', size: 11 });
+
+      // 쪼갠 뒤: 달별 칸 36개 (최근 달은 주 4칸)
+      const tiles = node('tiles', el('g', { class: 'n' }, L.node));
+      const cells = [];
+      for (let r = 0; r < 3; r++) for (let m = 0; m < 12; m++) {
+        const age = r * 12 + (11 - m); // 0 = 최근 달
+        if (age === 0) for (let k = 0; k < 4; k++) cells.push({ x: m * T + k * 7.5, y: r * T, w: 7.5, age: k === 3 ? -1 : 0 });
+        else cells.push({ x: m * T, y: r * T, w: TW, age });
+      }
+      cells.sort((a, b) => a.x + a.y - (b.x + b.y)).forEach((c) => (c.g = box(tiles, { x: c.x, y: c.y, w: c.w, d: TW, h: 16, tone: 'mute' })));
+
+      // 최근 파티션 확대: 컬럼 22 × region 4 블록
+      const cube = node('cube', el('g', { class: 'n' }, L.node));
+      const blocks = [];
+      for (let b = 0; b < 4; b++) for (let c = 0; c < 22; c++) blocks.push({ b, c, x: CUBE.x + c * CUBE.cw, y: CUBE.y + b * CUBE.bd });
+      blocks.sort((p, q) => p.x + p.y - (q.x + q.y)).forEach((p) => (p.g = box(cube, { x: p.x, y: p.y, w: CUBE.cw, d: CUBE.bd, h: CUBE.h, tone: 'bad', noShadow: true })));
+
+      // 결과 재사용: 결과 캐시 · 집계 테이블
+      const reuse = node('reuse', el('g', { class: 'n' }, L.node));
+      cyl(reuse, { x: 40, y: -205, r: 20, h: 30, tone: 'cache' });
+      box(reuse, { x: 76, y: -170, w: 36, d: 26, h: 12, tone: 'cache' });
+
+      // 꼬리표
+      tag('analyst', { at: [-50, -110, 26], text: '분석가', dx: -40, dy: -30 });
+      tag('mono', { at: [200, 0, 16], text: '3년치 3.6 TB', dx: 60, dy: -60, tone: 'mono' });
+      tag('want', { at: [390, 15, 16], text: '원하는 건 7일 ≈ 25 GB', dx: 60, dy: -50, tone: 'mono' });
+      tag('rate', { at: [-50, -100, 0], text: 'TiB당 $6.25', dx: -70, dy: 30, tone: 'mono' });
+      tag('dry', { at: [-50, -110, 26], text: '--dry_run → 3.6 TB', dx: 110, dy: 6, tone: 'bad mono' });
+      tag('x144', { at: [200, 49, 16], text: '144배를 헛돈', dx: -40, dy: 70, hand: true, tone: 'bad' });
+      tag('filter', { at: [200, 49, 16], text: '다 읽고 나서 WHERE', dx: -40, dy: 74, tone: 'bad' });
+      tag('part', { at: [200, 0, 16], text: 'PARTITION BY DATE(ordered_at)', dx: 60, dy: -60, tone: 'brand mono' });
+      tag('cell', { at: [17, 85, 16], text: '칸 하나 = 한 달치', dx: -60, dy: 50, tone: 'mute' });
+      tag('pruned', { at: [400, 15, 16], text: '이 칸만 읽는다', dx: 60, dy: -50, hand: true, tone: 'brand' });
+      tag('nokey', { at: [390, 15, 16], text: 'WHERE 에 날짜 없음 → 풀스캔', dx: 60, dy: -50, tone: 'bad' });
+      tag('limit', { at: [17, 85, 16], text: '초·분 단위 → 작은 파일 폭증', dx: -40, dy: 54, tone: 'mute' });
+      tag('cluster', { at: [318, -170, 36], text: 'CLUSTER BY region', dx: 40, dy: -40, tone: 'brand mono' });
+      tag('seoul', { at: [406, -65, 18], text: "region = 'SEOUL'", dx: 80, dy: 10, tone: 'mono' });
+      tag('minmax', { at: [318, -140, 36], text: '블록 min/max 밖 → 건너뜀', dx: 50, dy: -50, tone: 'mono' });
+      tag('card', { at: [318, -170, 36], text: '성별 2종 ✕ · region ○', dx: 40, dy: -40, tone: 'mono' });
+      tag('colR', { at: [CUBE.x + COLS[0] * 8 + 4, -65, 36], text: 'region', dx: -60, dy: -30, tone: 'bad mono' });
+      tag('colA', { at: [CUBE.x + COLS[1] * 8 + 4, -65, 36], text: 'amount', dx: 30, dy: -60, tone: 'bad mono' });
+      tag('fmt', { at: [406, -65, 18], text: '열 지향 · 22 → 2 컬럼', dx: 80, dy: 10, tone: 'brand' });
+      tag('enc', { at: [CUBE.x + COLS[1] * 8 + 4, -65, 36], text: '딕셔너리 · RLE → 물리 바이트 ↓', dx: 30, dy: -66, tone: 'mono' });
+      tag('logical', { at: [406, -65, 18], text: '요금은 논리(비압축) 바이트', dx: 80, dy: 10, tone: 'bad' });
+      tag('cache', { at: [40, -205, 30], text: '결과 캐시 · 24h', dx: 80, dy: -16, tone: 'brand' });
+      tag('agg', { at: [94, -157, 12], text: '구체화 뷰 · 집계 테이블', dx: 110, dy: 6, tone: 'brand' });
+      tag('jobs', { at: [-50, -110, 26], text: 'JOBS 스캔 랭킹 TOP 20', dx: 100, dy: 22, tone: 'mono' });
+
+      Object.assign(FLOW, {
+        ask: { path: Q.full, rate: 0.7, speed: 200, tone: 'user' },
+        prune: { path: Q.prune, rate: 0.9, speed: 260, tone: 'user' },
+        reuse: { path: [[-50, -110], [40, -205]], rate: 1, speed: 120, tone: 'user', back: true, backTone: 'cache' },
+      });
+
+      // 수치 → 장면: 칸마다 읽었나(빨강) · 건너뛰었나(회색)
+      const key = {};
+      const once = (id, k, fn) => { if (key[id] !== k) { key[id] = k; fn(); } };
+      return {
+        draw(v) {
+          const m = Math.round(v.mode || 0), sw = Math.round(v.sweep);
+          once('mono', m, () => paint(monoBox, m === 1 ? 'bad' : 'mute'));
+          once('tiles', m + ':' + sw, () => cells.forEach((c) => {
+            const read = m === 1 ? c.age < sw : m >= 2 ? c.age === -1 : false;
+            paint(c.g, read ? 'bad' : 'mute');
+          }));
+          once('cube', m, () => blocks.forEach((p) => {
+            const read = m <= 2 ? true : m === 3 ? p.b === SEOUL : p.b === SEOUL && COLS.includes(p.c);
+            paint(p.g, read ? 'bad' : 'mute');
+          }));
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '읽은 만큼', title: '클라우드 DW는 읽은 바이트로 요금을 매긴다',
+        body: ['온프렘 DB는 서버를 사 두면 쿼리를 아무리 날려도 추가 요금이 없습니다. BigQuery 같은 클라우드 DW는 다릅니다. on-demand 요금은 스캔한 데이터 <b>1 TiB당 $6.25</b>입니다.', '분석가가 "지난주 매출"을 묻습니다. WHERE로 최근 7일만 걸었으니 필요한 양은 약 25 GB입니다.'],
+        code: ['① partitioning.sql', 1, 10, [3, 8, 9]],
+        v: V0, hudOff: ['cols'], show: [...BASE, 'mono'], tags: ['analyst', 'mono', 'rate'], spot: 'analyst', flows: ['ask'],
+        board: { h: '지난주 매출', l: 'SELECT DATE(ordered_at) AS d,\n       SUM(amount) AS revenue\nFROM   dw.orders_fact\nWHERE  ordered_at >= <span class="hi">\'2026-07-27\'</span>\nGROUP  BY d;' } },
+      { g: '문제', nm: 'dry-run', title: 'dry-run을 돌리면 3.6 TB가 나온다',
+        body: ['실행 전에 bq query --dry_run으로 스캔량을 물으면 3.6 TB, 3년치 전체가 나옵니다. 돈이 나가기 전에 스캔량을 확인하는 안전장치입니다.', '3.6 TB × $6.25 = $22.5, 약 <b>29,250원</b>이 쿼리 한 번에 나갑니다. 필요한 25 GB와 비교하면 144배를 헛돈 주고 읽는 셈입니다.'],
+        code: ['① partitioning.sql', 12, 19, [13, 14, 17, 19]],
+        v: { ...FULL, sweep: 36 }, show: [...BASE, 'mono'], tags: ['dry', 'mono', 'x144'], spot: null, flows: ['ask'],
+        board: { h: '청구 계산', l: '3.6 TB × $6.25 = <span class="bad">$22.5</span>\n필요분  25 GB (0.025 TB)\n3.6 / 0.025 = <span class="bad">144배</span>' } },
+      { g: '원리', nm: 'WHERE의 한계', title: 'WHERE를 걸어도 다 읽고 나서 거른다',
+        body: ['테이블이 그냥 쌓여만 있으면 엔진은 어디에 7일치가 있는지 모릅니다. <b>전체를 읽은 뒤에</b> 조건을 적용합니다.', 'WHERE는 결과를 줄일 뿐 읽는 양을 줄이지 못합니다. 대시보드가 하루 수십 번 이 쿼리를 돌리면 요금도 그만큼 곱해집니다.'],
+        call: ['핵심', '읽는 양을 줄이려면 데이터가 물리적으로 나뉘어 있어야 합니다.'],
+        code: ['① partitioning.sql', 21, 25, [21, 22, 23, 25]],
+        v: FULL, show: [...BASE, 'mono'], tags: ['filter', 'mono'], spot: 'tbl', flows: ['ask'],
+        board: null },
+      { g: '해법', nm: '파티션 테이블', title: '날짜로 쪼갠 테이블을 새로 만든다',
+        body: ['PARTITION BY DATE(ordered_at)으로 같은 데이터를 날짜별 물리 조각으로 나눈 테이블을 만듭니다.', '만드는 순간에는 아직 절감이 없습니다. 절감은 이 테이블에 날짜 조건을 걸고 <b>조회할 때</b> 나타납니다. 그림의 칸 하나는 한 달치 파티션 묶음입니다.'],
+        code: ['② partitioning.sql', 4, 7, [5, 6, 7]],
+        v: FULL, show: [...BASE, 'tiles'], tags: ['part', 'cell'], spot: 'tbl', flows: ['ask'],
+        board: { h: '파티션 테이블', l: 'CREATE TABLE dw.orders_fact_part\n<span class="hi">PARTITION BY DATE(ordered_at)</span>\nAS SELECT * FROM dw.orders_fact;' } },
+      { g: '결과', nm: '프루닝', title: '같은 쿼리가 최근 7일 파티션만 읽는다',
+        body: ['쿼리 문장은 FROM만 바꾸고 그대로입니다. WHERE의 날짜 조건을 본 엔진이 해당 날짜 파티션만 고르고 나머지는 건드리지 않습니다. 이것이 파티션 프루닝입니다.', 'dry-run 결과가 3.6 TB에서 <b>25 GB</b>로, 요금이 29,250원에서 약 203원으로 내려갑니다. 약 144배 절감입니다.'],
+        code: ['② partitioning.sql', 9, 18, [12, 13, 17, 18]],
+        v: PART, show: [...BASE, 'tiles'], tags: ['pruned', 'cell'], spot: 'last', flows: ['prune'],
+        board: { h: 'dry-run 비교', cmp: [['스캔 GB', 3600, 25, ''], ['요금 원', 29250, 203, '']] },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: Q.prune, tone: 'user', speed: 300 }); if (!api.alive()) return;
+          api.burst([400, 15, 16], 'ok');
+        } },
+      { g: '주의', nm: '키·과분할', title: '키가 WHERE에 없거나 너무 잘게 쪼개면 효과가 사라진다',
+        body: ['파티션 키는 쿼리가 늘 거는 필터 컬럼, 보통 날짜로 잡습니다. WHERE에 파티션 키가 없으면 프루닝이 걸리지 않아 <b>다시 풀스캔</b>입니다.', '반대로 초·분 단위로 쪼개면 파티션이 수만 개가 되고 작은 파일이 폭증해 메타데이터와 스캔 오버헤드로 오히려 느려집니다. BigQuery는 테이블당 파티션 10,000개 상한도 있습니다.'],
+        call: ['주의', '파티션 테이블도 키 없는 WHERE 앞에서는 풀스캔입니다. 리뷰에서 가장 자주 잡아야 할 실수입니다.'],
+        code: ['② partitioning.sql', 20, 27, [22, 25, 26, 27]],
+        v: FULL, show: [...BASE, 'tiles'], tags: ['nokey', 'limit'], spot: 'tbl', flows: ['ask'],
+        board: { h: '파티션 키 규칙', l: '• 쿼리가 늘 거는 필터 (보통 날짜)\n• WHERE 에 키가 없으면 <span class="bad">풀스캔</span>\n• 초·분 단위 분할은 <span class="bad">역효과</span>' },
+        run: async (api) => {
+          api.set({ sweep: 0 }, 10);
+          await api.wait(500);
+          await api.shoot({ path: Q.full, tone: 'user', speed: 300 }); if (!api.alive()) return;
+          api.set({ sweep: 36 }, 2000);
+        } },
+      { g: '해법', nm: '클러스터링', title: '파티션 안을 region으로 모아 둔다',
+        body: ['파티셔닝이 날짜라는 큰 단위로 잘랐다면, 클러스터링은 파티션 안을 자주 거는 필터 컬럼으로 정렬해 모읍니다.', 'CLUSTER BY region을 더해 다시 만들면 같은 region 행들이 물리적으로 붙습니다. 그림 위쪽은 최근 7일 파티션을 확대한 것으로, 아직은 <b>전부 읽습니다</b>.'],
+        code: ['③ partitioning.sql', 4, 8, [6, 7, 8]],
+        v: { ...PART, mode: 2 }, show: [...BASE, 'tiles', 'cube', 'zoom'], tags: ['cluster', 'pruned'], spot: 'cube', flows: ['prune'],
+        board: { h: '파티션 + 클러스터', l: 'CREATE TABLE dw.orders_fact_pc\nPARTITION BY DATE(ordered_at)\n<span class="hi">CLUSTER BY region</span>\nAS SELECT * FROM dw.orders_fact;' } },
+      { g: '원리', nm: '블록 건너뛰기', title: '블록의 min/max만 보고 통째로 건너뛴다',
+        body: ['블록마다 region의 최솟값·최댓값이 기록돼 있습니다. 찾는 SEOUL이 그 범위 밖이면 엔진은 블록을 열어 보지도 않습니다. 이것이 블록 프루닝입니다.', '날짜가 파티션을 고르고 region이 그 안의 블록을 고릅니다. 스캔량은 25 GB에서 <b>6 GB</b>로 한 번 더 내려갑니다.'],
+        code: ['③ partitioning.sql', 11, 22, [13, 14, 18, 19, 21, 22]],
+        v: CLUS, hudOff: ['won'], show: [...BASE, 'tiles', 'cube', 'zoom'], tags: ['seoul', 'minmax'], spot: 'cube', flows: ['prune'],
+        board: { h: '두 겹 프루닝', l: '① 날짜    → 파티션 고르기\n② region  → 블록 고르기\n25 GB → <span class="ok">6 GB</span>' } },
+      { g: '주의', nm: '클러스터 키', title: '클러스터 키는 자주 거는 필터로 고른다',
+        body: ['값 종류가 너무 적은 컬럼(성별 2종)은 모아도 건너뛸 블록이 거의 없습니다. region처럼 자주 필터에 쓰는 범주형이 무난한 선택입니다.', '주문 ID처럼 거의 유니크한 컬럼은 엔진마다 다릅니다. BigQuery 문서는 그런 <b>고카디널리티 컬럼</b>으로 거르는 쿼리에 클러스터링이 잘 듣는다고 안내합니다.'],
+        code: ['③ partitioning.sql', 24, 27, [25, 26, 27]],
+        v: CLUS, hudOff: ['won'], show: [...BASE, 'tiles', 'cube', 'zoom'], tags: ['card', 'seoul'], spot: 'cube', flows: ['prune'],
+        board: { h: '클러스터 키 고르기', l: '성별 (2종)    <span class="bad">이득 거의 없음</span>\nregion        <span class="ok">자주 거는 필터</span>\n주문 ID       그 값으로 거르면 효과' } },
+      { g: '해법', nm: '열 지향', title: '열 지향 저장은 참조한 컬럼만 읽는다',
+        body: ['orders_fact의 컬럼은 22개지만 이 쿼리가 쓰는 건 region과 amount 2개입니다. 행 지향(CSV)은 행 전체를 끌어와 22개를 다 읽습니다.', '열 지향은 같은 컬럼끼리 모아 저장하므로 참조한 2개 컬럼만 읽습니다(컬럼 프루닝). 이것만으로 <b>대략 1/10</b>입니다. BigQuery 테이블은 내부적으로 Capacitor라는 열 지향 포맷에 저장됩니다.'],
+        code: ['④ partitioning.sql', 4, 13, [5, 6, 11, 12, 13]],
+        v: FMT, hudOff: ['won'], show: [...BASE, 'tiles', 'cube', 'zoom'], tags: ['colR', 'colA', 'fmt'], spot: 'cube', flows: ['prune'],
+        board: { h: '같은 데이터, 다른 읽는 양', l: '행 지향(CSV)     22개 컬럼 다\n열 지향          region · amount\n→ 컬럼 프루닝 <span class="ok">≈ 1/10</span>' } },
+      { g: '주의', nm: '압축과 요금', title: '압축은 I/O를 줄이지만 BigQuery 요금은 그대로다',
+        body: ['같은 컬럼끼리 모이면 딕셔너리 인코딩과 RLE가 잘 먹어 물리 바이트와 I/O가 줄어듭니다. 다만 BigQuery on-demand는 <b>논리(비압축) 바이트</b>로 요금을 계산하므로 압축으로 청구액이 줄지는 않습니다.', '레이크에서 들여올 때는 LOAD DATA … format=\'PARQUET\'처럼 처음부터 열 지향으로 적재합니다. 분석은 많은 행 × 소수 컬럼이라 열 지향, OLTP는 한 행을 통째로 읽고 써서 행 지향이 맞습니다.'],
+        code: ['④ partitioning.sql', 15, 26, [16, 17, 18, 22, 25, 26]],
+        v: FMT, hudOff: ['won'], show: [...BASE, 'tiles', 'cube', 'zoom'], tags: ['enc', 'logical'], spot: 'cube', flows: ['prune'],
+        board: { h: '워크로드가 갈림길', l: '분석   많은 행 × 소수 컬럼 → 열\nOLTP   한 행 통째 읽고 쓰기 → 행' } },
+      { g: '정리', nm: '최적화 순서', title: '비싼 쿼리를 찾고, 설계하고, 반복을 없앤다',
+        body: ['먼저 INFORMATION_SCHEMA.JOBS로 최근 7일 total_bytes_billed 랭킹을 뽑아 비싼 쿼리부터 봅니다. 그 패턴으로 파티션 키와 클러스터 키를 정합니다.', '같은 계산은 결과 캐시(같은 쿼리 약 24시간), 구체화 뷰, 집계 테이블로 재사용합니다. 비용 대시보드와 쿼리 리뷰를 습관으로 만들면 <b>스캔을 반복하지 않는</b> 설계가 유지됩니다.'],
+        call: ['정리', '스토리지는 싸고 컴퓨트(스캔)는 비쌉니다. 설계는 결국 스캔을 반복하지 않게 만드는 일입니다.'],
+        code: ['⑤ cost_review.py', 15, 33, [17, 18, 19, 20, 28, 31]],
+        v: FMT, hudOff: ['won'], show: [...BASE, 'tiles', 'cube', 'zoom', 'reuse'], tags: ['jobs', 'cache', 'agg'], spot: 'reuse', flows: ['prune', 'reuse'],
+        board: { h: '스캔량을 줄이는 4계층', l: '파티셔닝     스캔 파티션 수\n클러스터링   파티션 안 블록\n열 지향      읽는 컬럼 수\n결과 재사용  반복 계산' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

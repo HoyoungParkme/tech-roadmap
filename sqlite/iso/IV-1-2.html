@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>busy_timeout·락·체크포인트 · SQLite</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* SQLite IV-1-2. busy_timeout·락·체크포인트 — 연결 A·B·C 가 락 계단을 오르내리는 장면 */
+(() => {
+  const { el, box, link, paint, faceText, reshape, mover } = ISO;
+
+  // 기존 챕터의 코드 (sqlite/part4/IV-1-2.html 에서 그대로, 사실이 틀린 주석 몇 줄만 고침)
+  const CODE = {
+    "lock-levels.sql": ["-- Step 1. SQLite 락 단계 확인","","-- WAL 모드 (읽기/쓰기 동시성 크게 개선)","PRAGMA journal_mode = WAL;","-- rollback journal: 읽기와 쓰기가 서로 막음","-- WAL: 읽기는 쓰기를 막지 않음. 단, 쓰기는 여전히 1개","","-- 읽기 트랜잭션 = SHARED 락","BEGIN;                       -- deferred: 첫 SELECT에서 SHARED","SELECT * FROM accounts WHERE id = 1;","-- 이 시점: SHARED 보유. 다른 연결도 SHARED 가능.","COMMIT;","","-- 쓰기 트랜잭션 = RESERVED → EXCLUSIVE 승격","BEGIN IMMEDIATE;             -- 즉시 RESERVED 락 획득","UPDATE accounts SET balance = balance - 100 WHERE id = 1;","-- RESERVED: 나만 쓰기 예약. 다른 쓰기 시도는 SQLITE_BUSY.","COMMIT;                      -- rollback: PENDING → EXCLUSIVE → 기록 / WAL: -wal 에 기록","","-- 락 종류 요약 (rollback journal 기준)","-- SHARED    : 읽기. 여러 연결 동시","-- RESERVED  : 쓰기 예약. 최대 1개","-- PENDING   : 커밋 진행. 신규 SHARED 차단","-- EXCLUSIVE : 파일 기록. 전면 차단","","-- 핵심: 트랜잭션 종류 선택이 락 타이밍을 결정","-- BEGIN          = DEFERRED (첫 쿼리에서 락)","-- BEGIN IMMEDIATE = 시작 즉시 RESERVED (쓰기 의도 명시)","-- 쓰기 트랜잭션은 IMMEDIATE 권장 → 데드락 위험 감소"],
+    "busy_error.py": ["# Step 2. SQLITE_BUSY 재현 — 동시 쓰기 충돌","import sqlite3","import threading","","# busy_timeout=0 (C API 기본, 파이썬 connect 는 5초) → 대기 없이 즉시 실패","def writer(name, hold_sec):","    conn = sqlite3.connect(\"bank.db\", isolation_level=None)","    conn.execute(\"PRAGMA busy_timeout = 0\")   # 즉시 실패 모드","    try:","        conn.execute(\"BEGIN IMMEDIATE\")        # RESERVED 락 시도","        conn.execute(\"UPDATE accounts SET balance = balance - 1 WHERE id = 1\")","        import time; time.sleep(hold_sec)      # 락을 잠시 붙잡음","        conn.execute(\"COMMIT\")","        print(name, \"커밋 성공\")","    except sqlite3.OperationalError as e:","        # database is locked == SQLITE_BUSY","        print(name, \"실패:\", e)                # 다른 연결이 락 보유","    finally:","        conn.close()","","# A가 먼저 락을 잡고 0.5초 붙잡는 동안 B가 즉시 실패","t1 = threading.Thread(target=writer, args=(\"A\", 0.5))","t2 = threading.Thread(target=writer, args=(\"B\", 0.0))","t1.start()","t2.start()","t1.join(); t2.join()","","# 출력 예:","#   B 실패: database is locked   ← SQLITE_BUSY","#   A 커밋 성공","#","# 왜? single-writer라서 A의 RESERVED가 살아있는 동안","# B의 BEGIN IMMEDIATE가 락을 못 얻고 곧바로 튕김."],
+    "busy_timeout.py": ["# Step 3. busy_timeout — 대기·재시도로 경합 흡수","import sqlite3","","def get_conn(path):","    conn = sqlite3.connect(path, isolation_level=None)","    conn.execute(\"PRAGMA journal_mode = WAL\")","    # 락이 잡혀 있으면 최대 5초까지 내부 재시도 후 실패","    conn.execute(\"PRAGMA busy_timeout = 5000\")","    return conn","","# 방법 A) PRAGMA busy_timeout (밀리초)","conn = get_conn(\"bank.db\")","","# 방법 B) 파이썬 드라이버의 timeout(초) 인자 = 내부적으로 동일","# conn = sqlite3.connect(\"bank.db\", timeout=5.0)","","def transfer(conn, src, dst, amount):","    # 쓰기 트랜잭션은 IMMEDIATE로 시작해 락 타이밍을 앞당김","    conn.execute(\"BEGIN IMMEDIATE\")","    try:","        conn.execute(\"UPDATE accounts SET balance = balance - ? WHERE id = ?\", (amount, src))","        conn.execute(\"UPDATE accounts SET balance = balance + ? WHERE id = ?\", (amount, dst))","        conn.execute(\"COMMIT\")   # 여기서 락 즉시 해제 → 대기 중 연결이 이어받음","    except Exception:","        conn.execute(\"ROLLBACK\")","        raise","","# busy_timeout이 있으면 짧은 경합은 사용자에게 에러 대신","# 수백 ms의 지연으로만 보인다.","transfer(conn, 1, 2, 100)","","# 주의: busy_timeout은 \"즉시 실패\"만 막는다.","# 락을 5초 넘게 쥐는 긴 트랜잭션이 있으면 결국 SQLITE_BUSY.","# → 트랜잭션을 짧게 유지하는 것이 근본 대책."],
+    "checkpoint.sql": ["-- Step 4. WAL 체크포인트 제어","","-- 자동 체크포인트 임계값 (프레임 수, 기본 1000)","PRAGMA wal_autocheckpoint = 1000;","-- WAL이 약 1000페이지 쌓이면 커밋 뒤 PASSIVE 체크포인트 자동 실행","","-- 수동 체크포인트 4가지 모드","PRAGMA wal_checkpoint(PASSIVE);   -- 읽기 방해 X, 되는 만큼","PRAGMA wal_checkpoint(FULL);      -- 모든 프레임 반영까지 시도","PRAGMA wal_checkpoint(RESTART);   -- FULL + WAL 시작점 리셋","PRAGMA wal_checkpoint(TRUNCATE);  -- FULL + WAL 파일 0으로 절단","","-- 반환값: (busy, log_frames, checkpointed_frames)","--   log > checkpointed 면 읽기 때문에 일부만 반영 (FULL 이상은 busy=1)","","-- WAL 현재 크기 확인","PRAGMA wal_checkpoint;            -- 인자 없으면 PASSIVE","","-- 자동 반영을 끄고 직접 제어 (배치 작업 등)","PRAGMA wal_autocheckpoint = 0;    -- 자동 끔","-- ... 대량 INSERT ...","PRAGMA wal_checkpoint(TRUNCATE);  -- 배치 끝나고 한 번에 반영 + 절단","","-- 왜 신경 써야 하나","-- 1) 긴 읽기 트랜잭션이 살아있으면 체크포인트가 프레임을","--    반영 못 하고 WAL 파일이 계속 커진다 (-wal 수 GB).","-- 2) 커진 WAL은 재시작 복구 시간과 디스크를 잡아먹는다.","-- 3) 주기적으로 TRUNCATE로 크기를 되돌리면 안정적.","","-- 진단: -wal 파일 크기를 모니터링","PRAGMA wal_checkpoint;           -- (busy, log, checkpointed) 로 확인"],
+    "concurrency_best_practice.py": ["# Step 5. 동시성 실전 설정 — 함정 회피 템플릿","import sqlite3","from contextlib import contextmanager","","def open_db(path):","    conn = sqlite3.connect(path, isolation_level=None)","    conn.execute(\"PRAGMA journal_mode = WAL\")     # 읽기/쓰기 동시성","    conn.execute(\"PRAGMA busy_timeout = 5000\")    # 함정1: 0 금지","    conn.execute(\"PRAGMA synchronous = NORMAL\")   # WAL에서 안전+빠름","    conn.execute(\"PRAGMA wal_autocheckpoint = 1000\")","    return conn","","@contextmanager","def write_tx(conn):","    # 함정4: 쓰기는 IMMEDIATE로 시작해 승격 순서 통일 → 데드락 예방","    conn.execute(\"BEGIN IMMEDIATE\")","    try:","        yield conn","        conn.execute(\"COMMIT\")   # 함정2/5: 짧게 끝내 락을 빨리 놓기","    except Exception:","        conn.execute(\"ROLLBACK\")","        raise","","conn = open_db(\"bank.db\")","","# 쓰기: 트랜잭션 안에서 최소한의 작업만","with write_tx(conn) as c:","    c.execute(\"UPDATE accounts SET balance = balance - 100 WHERE id = 1\")","    c.execute(\"UPDATE accounts SET balance = balance + 100 WHERE id = 2\")","","# 읽기: 오래 붙잡지 말 것 (함정3: WAL 증가 방지)","rows = conn.execute(\"SELECT id, balance FROM accounts\").fetchall()","","# 주기적 유지보수: WAL 파일 크기 되돌리기","conn.execute(\"PRAGMA wal_checkpoint(TRUNCATE)\")","","# 체크리스트","# 1) busy_timeout 넉넉히   2) 쓰기 IMMEDIATE","# 3) 트랜잭션 짧게         4) 읽기 오래 열지 말기","# 5) 주기적 TRUNCATE 체크포인트"],
+  };
+
+  // 락 계단: 뒤(−y)로 갈수록 높다. 1 SHARED · 2 RESERVED · 3 PENDING · 4 EXCLUSIVE
+  const SX = 60, SW = 110, Y0 = 60, SD = 52, RISE = 20, GY = 92;
+  const LANE = { a: 82, b: 115, c: 148 };
+  const LEVELS = ['SHARED', 'RESERVED', 'PENDING', 'EXCLUSIVE'];
+  const stepY = (k) => Y0 - (k - 0.5) * SD;
+  const TY = (k) => stepY(k) - 8;                 // 계단 위 연결의 y (앞쪽 글자를 가리지 않게 조금 뒤로)
+  const DB = { x: 250, y: -175, w: 90, d: 90, h: 70 };
+  const FX = (i) => 236 + i * 21;
+  const FC = (i) => FX(i) + 8;
+  const R = {
+    commit: [[LANE.a + 10, TY(4), 4 * RISE + 12], [DB.x, TY(4), 50]],
+    append: (i) => [[LANE.a + 10, TY(2), 2 * RISE + 12], [FC(i), TY(2), 30], [FC(i), 8, 18]],
+    ckpt: (i) => [[FC(i), 15, 16], [FC(i), 15, 60], [295, -130, 92], [295, -130, 72]],
+  };
+
+  const IDLE = { bt: 0, lk: '없음', br: '—', a: 0, b: 0, c: 0, tw: 0, wal: 0, ck: 0 };
+  const BASE = ['stairs', 'db', 'tokens'];
+  const WALS = [...BASE, 'tape'];
+
+  // 수치 a·b·c (락 단계, 소수면 계단 사이를 뛰는 중) → 세계 좌표
+  function where(L, lane) {
+    const k = Math.floor(L), f = L - k;
+    const at = (n) => (n <= 0 ? [lane, GY, 0] : [lane, TY(n), n * RISE]);
+    const p = at(k), q = at(Math.min(4, k + 1));
+    return [p[0], p[1] + (q[1] - p[1]) * f, p[2] + (q[2] - p[2]) * f + Math.sin(Math.PI * f) * 14];
+  }
+
+  ISO.Lesson({
+    meta: {
+      topic: 'SQLite', topicId: 'sqlite', part: 'Part IV WAL과 동시성', id: 'IV-1-2', kick: 'Part IV · WAL과 동시성 · 챕터 2 / 4',
+      title: 'busy_timeout·락·체크포인트', sub: '쓰기 자리는 하나다. 연결들이 그 자리를 두고 어떻게 줄을 설까.',
+      chips: ['실무'], back: '../index.html', old: '../part4/IV-1-2.html', next: './IV-2-1.html',
+    },
+    hud: [
+      { k: 'bt', label: 'busy_timeout', fmt: 'ms', tone: (v) => (v > 0 ? 'good' : '') },
+      { k: 'lk', label: '쓰기 락(RESERVED)', tone: (v) => (v === '없음' ? '' : 'bad') },
+      { k: 'br', label: 'B의 쓰기', tone: (v) => (v === '실패' ? 'bad' : v === '성공' ? 'good' : '') },
+    ],
+    init: IDLE,
+    viewBox: [-235, -190, 760, 450],
+    boardPos: 'bl',
+    legend: [['#c2d5f7', '연결 A·B·C'], ['#fde0a8', '쓰기 · 프레임'], ['#c5e9b7', '옮긴 프레임'], ['#f8bdbd', 'SQLITE_BUSY']],
+    code: CODE,
+    learn: [['SHARED·RESERVED·PENDING·EXCLUSIVE 락 단계', 2], ['SQLITE_BUSY가 나는 이유', 4], ['busy_timeout으로 경합을 지연으로 바꾸기', 6], ['체크포인트와 동시성 체크리스트', 11]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      link(node('tLink', el('g', { class: 'n' }, L.link)), [[170, TY(2)], [FC(9), TY(2)], [FC(9), 0]], 'soft');
+      spot('stairs', [115, stepY(2.5)], 112); spot('ground', [115, GY], 60); spot('db', [295, -130], 70);
+      spot('tape', [340, 15], 116); spot('timer', [17, 105], 30);
+
+      // 계단 4칸 (뒤에서 앞으로 그린다)
+      const st = node('stairs', el('g', { class: 'n' }, L.node));
+      box(st, { x: SX - 20, y: GY - 20, w: SW + 40, d: 42, h: 3, tone: 'mute' });
+      const stepBox = [];
+      for (let k = 4; k >= 1; k--) {
+        stepBox[k] = box(st, { x: SX, y: Y0 - k * SD, w: SW, d: SD, h: k * RISE, tone: 'mute' });
+        faceText(st, { at: [SX + 6, Y0 - (k - 1) * SD - 5, k * RISE], face: 'top', text: LEVELS[k - 1], size: 10 });
+      }
+
+      // 본 DB와 -wal 테이프
+      const db = node('db', el('g', { class: 'n' }, L.node));
+      box(db, { ...DB, tone: 'db' });
+      faceText(db, { at: [DB.x + 8, DB.y + DB.d, 26], face: 'left', text: 'bank.db', size: 13 });
+      const tape = node('tape', el('g', { class: 'n' }, L.node));
+      box(tape, { x: 230, y: 0, w: 220, d: 30, h: 4, tone: 'mute' });
+      const frames = [];
+      for (let i = 0; i < 10; i++) frames.push(box(tape, { x: FX(i), y: 3, w: 16, d: 24, h: 12, z: 4, tone: 'user', noShadow: true }));
+
+      // busy_timeout 타이머 막대
+      const tm = node('timer', el('g', { class: 'n' }, L.node));
+      const fill = box(tm, { x: 8, y: 96, w: 18, d: 18, h: 1, tone: 'user' });
+      box(tm, { x: 8, y: 96, w: 18, d: 18, h: 90, dash: true });
+
+      // 연결 A·B·C (계단을 오르내린다)
+      const toks = node('tokens', el('g', { class: 'n' }, L.node));
+      const T = {};
+      for (const id of ['c', 'b', 'a']) {
+        const m = mover(toks);
+        T[id] = m;
+        m._box = box(m, { x: -10, y: -10, w: 20, d: 20, h: 22, tone: 'app' });
+        faceText(m, { at: [-5, 10, 7], face: 'left', text: id.toUpperCase(), size: 13 });
+      }
+
+      // 꼬리표
+      tag('stairs', { at: [SX + SW, stepY(4), 4 * RISE], text: '락 계단', dx: 40, dy: -40 });
+      tag('one', { at: [SX + SW, stepY(2), 2 * RISE], text: 'RESERVED는 DB에 하나', dx: 70, dy: -20, tone: 'brand' });
+      tag('shared', { at: [SX, stepY(1), RISE], text: 'SHARED는 여럿이 함께', dx: -100, dy: -16, tone: 'brand' });
+      tag('pending', { at: [SX, stepY(3), 3 * RISE], text: '새 SHARED 차단', dx: -90, dy: -20, tone: 'bad' });
+      tag('excl', { at: [SX, stepY(4), 4 * RISE], text: '읽기까지 전부 차단', dx: -90, dy: -26, tone: 'bad' });
+      tag('upgrade', { at: [LANE.c, stepY(1.5), 30], text: '승격 실패 → BUSY', dx: -120, dy: 10, tone: 'bad' });
+      tag('locked', { at: [LANE.b, GY, 20], text: 'database is locked', dx: -120, dy: 30, tone: 'bad mono' });
+      tag('ms', { at: [17, 96, 90], text: '최대 5000ms 재시도', dx: -40, dy: -34, tone: 'mono' });
+      tag('handoff', { at: [LANE.b, stepY(2), 2 * RISE + 20], text: '락을 이어받음', dx: 110, dy: -70, hand: true, tone: 'brand' });
+      tag('over', { at: [17, 96, 90], text: '5초 초과 → BUSY', dx: -40, dy: -34, tone: 'bad' });
+      tag('long', { at: [LANE.a, stepY(2), 2 * RISE + 20], text: '긴 트랜잭션', dx: 130, dy: -90, hand: true, tone: 'bad' });
+      tag('db', { at: [DB.x, DB.y + DB.d, DB.h], text: 'bank.db', dx: 60, dy: -60, tone: 'mono' });
+      tag('wal', { at: [450, 0, 4], text: 'bank.db-wal', dx: 50, dy: -24, tone: 'mono' });
+      tag('auto', { at: [DB.x, DB.y + DB.d, DB.h], text: '1000페이지면 자동 PASSIVE', dx: 40, dy: -60, tone: 'brand' });
+      tag('trunc', { at: [230, 30, 4], text: 'TRUNCATE → 0바이트', dx: -50, dy: 44, tone: 'mono' });
+      tag('grow', { at: [230, 30, 4], text: '긴 읽기면 -wal 수 GB', dx: -50, dy: 44, tone: 'bad' });
+
+      Object.assign(FLOW, {
+        append: { path: R.append(7), rate: 0.9, speed: 240, tone: 'user', front: true },
+      });
+
+      let key = '';
+      return {
+        draw(v) {
+          for (const id in T) { const [x, y, z] = where(v[id], LANE[id]); T[id].to(x, y, z); }
+          const k = Math.round(v.tw * 100) + '|' + Math.round(v.wal) + '|' + Math.round(v.ck);
+          if (k !== key) {
+            key = k;
+            reshape(fill, { h: Math.max(1, 90 * v.tw) });
+            paint(fill, v.tw >= 0.99 ? 'bad' : 'user');
+            const n = Math.round(v.wal), c = Math.round(v.ck);
+            frames.forEach((f, i) => { f.classList.toggle('off', i >= n); paint(f, i < c ? 'ok' : 'user'); });
+          }
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '쓰기는 하나', title: 'WAL을 켜도 쓰기 자리는 하나',
+        body: ['rollback journal에서는 읽기와 쓰기가 서로를 막았습니다. journal_mode = WAL로 바꾸면 읽기는 쓰기를 기다리지 않습니다.', '그래도 남는 제약이 있습니다. 쓰기 트랜잭션은 DB 전체에서 <b>한 번에 하나</b>뿐입니다. 연결 A·B·C가 그 한 자리를 두고 어떻게 줄을 서는지 락 계단으로 봅니다.'],
+        code: ['lock-levels.sql', 3, 6, [4, 5, 6]],
+        v: IDLE, show: BASE, tags: ['stairs', 'db'], spot: 'stairs', flows: [],
+        board: { h: '두 모드', l: 'rollback  읽기 ⇄ 쓰기 <span class="bad">서로 막음</span>\nWAL       읽기는 <span class="ok">안 막힘</span>\n          쓰기는 <span class="hi">여전히 1개</span>' } },
+      { g: '원리', nm: 'SHARED·RESERVED', title: '읽기는 SHARED, 쓰기는 RESERVED',
+        body: ['BEGIN은 기본이 DEFERRED라서 첫 SELECT에서 <b>SHARED</b> 락을 잡습니다. SHARED는 여러 연결이 함께 가질 수 있어 C와 B가 같은 칸에 섭니다.', 'BEGIN IMMEDIATE는 시작하자마자 <b>RESERVED</b>를 잡습니다. RESERVED는 DB마다 하나뿐입니다. A가 이 칸을 차지해도 다른 연결의 읽기는 계속 허용됩니다.'],
+        code: ['lock-levels.sql', 8, 17, [9, 11, 15, 17]],
+        v: { ...IDLE, a: 2, b: 1, c: 1, lk: 'A' }, show: BASE, tags: ['shared', 'one'], spot: 'stairs', flows: [],
+        board: { h: '트랜잭션 → 락', l: 'BEGIN; SELECT …   → <span class="ok">SHARED</span>\nBEGIN IMMEDIATE;  → <span class="hi">RESERVED</span>\n                    (DB에 1개)' } },
+      { g: '주의', nm: '커밋 순간', title: '커밋하면 EXCLUSIVE까지 오른다',
+        body: ['rollback journal에서 COMMIT은 <b>PENDING</b>을 거쳐 EXCLUSIVE로 오릅니다. PENDING은 새 SHARED를 막고, 이미 읽던 연결이 빠지기를 기다렸다가 EXCLUSIVE에서 파일에 씁니다. 이 순간에는 읽기도 전부 막힙니다.', 'WAL에서는 커밋이 -wal에 프레임을 붙이는 일이라 이 두 칸을 오르지 않습니다. 어느 모드든 기록이 끝나면 락은 모두 풀립니다.'],
+        code: ['lock-levels.sql', 18, 24, [18, 20, 23, 24]],
+        v: { ...IDLE, a: 2, b: 1, c: 1, lk: 'A' }, show: BASE, tags: ['pending', 'excl'], spot: 'stairs', flows: [],
+        board: { h: '락 네 칸 (rollback journal)', l: 'SHARED     읽기, 여럿 함께\nRESERVED   쓰기 예약, 1개\nPENDING    <span class="bad">새 SHARED 차단</span>\nEXCLUSIVE  <span class="bad">파일 기록, 전면 차단</span>' },
+        run: async (api) => {
+          await api.wait(1500); if (!api.alive()) return;
+          api.set({ a: 3 }, 700);
+          await api.wait(1100); if (!api.alive()) return;
+          api.set({ b: 0, c: 0 }, 900);
+          await api.wait(1100); if (!api.alive()) return;
+          api.set({ a: 4 }, 700);
+          await api.wait(800); if (!api.alive()) return;
+          await api.shoot({ path: R.commit, tone: 'user', speed: 260, front: true }); if (!api.alive()) return;
+          api.burst([295, -130, 72], 'ok');
+          await api.wait(500); if (!api.alive()) return;
+          api.set({ a: 0, lk: '없음' }, 1400);
+        } },
+      { g: '해법', nm: 'IMMEDIATE', title: '쓰기는 BEGIN IMMEDIATE로 연다',
+        body: ['BEGIN만 쓰면 DEFERRED라서 SHARED로 시작해 첫 쓰기에서야 RESERVED로 올라갑니다. 그 사이 다른 연결이 쓰기 자리를 차지하면 C의 승격은 재시도로 풀리지 않고 <b>SQLITE_BUSY</b>로 끝납니다.', 'BEGIN IMMEDIATE로 시작하면 처음부터 RESERVED를 기다립니다. 승격 순서가 한 줄로 맞춰져 교착 위험이 줄어듭니다.'],
+        call: ['핵심', '쓰기 트랜잭션은 처음부터 IMMEDIATE로 엽니다.'],
+        code: ['lock-levels.sql', 26, 29, [27, 28, 29]],
+        v: { ...IDLE, a: 2, c: 1, lk: 'A' }, show: BASE, tags: ['one'], spot: 'stairs', flows: [],
+        board: { h: '두 가지 시작', l: 'BEGIN            = DEFERRED\n  SHARED → 쓰기 때 승격 <span class="bad">BUSY</span>\nBEGIN IMMEDIATE  = 바로 <span class="hi">RESERVED</span>' },
+        run: async (api) => {
+          await api.wait(1600); if (!api.alive()) return;
+          api.set({ c: 1.55 }, 500);
+          await api.wait(520); if (!api.alive()) return;
+          api.burst([LANE.c, stepY(1.5), 40]); api.show('upgrade');
+          api.set({ c: 1 }, 500);
+        } },
+      { g: '문제', nm: 'SQLITE_BUSY', title: '기다리지 않으면 바로 튕긴다',
+        body: ['busy_timeout이 0이면 락이 잡혀 있을 때 기다리지 않고 그 자리에서 실패합니다. SQLite C API의 기본값이 0입니다. 파이썬 sqlite3.connect는 기본 timeout이 5초라서 예제는 일부러 0으로 둡니다.', '스레드 A가 BEGIN IMMEDIATE로 RESERVED를 잡고 0.5초 붙잡는 동안 B가 같은 쓰기를 시도합니다. B는 곧바로 <b>database is locked</b>를 받습니다. 파이썬에서 SQLITE_BUSY는 이 메시지로 나옵니다.'],
+        call: ['핵심', 'SQLITE_BUSY는 버그가 아니라 쓰기 자리가 이미 찼다는 정상 신호입니다.'],
+        code: ['busy_error.py', 5, 33, [8, 10, 12, 16, 29, 30]],
+        v: IDLE, show: BASE, tags: ['one'], spot: 'ground', flows: [],
+        board: { h: '출력', l: 'B 실패: <span class="bad">database is locked</span>\nA 커밋 성공' },
+        run: async (api) => {
+          await api.wait(700); if (!api.alive()) return;
+          api.set({ a: 2, lk: 'A' }, 700);
+          await api.wait(900); if (!api.alive()) return;
+          api.set({ b: 1.5 }, 450);
+          await api.wait(470); if (!api.alive()) return;
+          api.burst([LANE.b, stepY(1.5), 40]); api.show('locked');
+          api.set({ b: 0, br: '실패' }, 500);
+          await api.wait(1400); if (!api.alive()) return;
+          api.set({ a: 0, lk: '없음' }, 1200);
+        } },
+      { g: '해법', nm: 'busy_timeout', title: 'busy_timeout = 5000',
+        body: ['PRAGMA busy_timeout = 5000을 걸면 락이 잡혀 있을 때 바로 실패하지 않습니다. 최대 <b>5초</b> 동안 잠깐씩 쉬며 다시 시도합니다. 단위는 밀리초입니다.', '파이썬의 sqlite3.connect(timeout=5.0)도 같은 값을 정합니다. 단위가 초라는 것만 다릅니다. 연결마다 같은 설정이 걸리도록 get_conn 같은 헬퍼 한 곳에 모읍니다.'],
+        code: ['busy_timeout.py', 4, 15, [6, 8, 12, 15]],
+        v: { ...IDLE, bt: 5000 }, show: [...BASE, 'timer'], tags: ['ms'], spot: 'timer', flows: [],
+        board: { h: '같은 뜻, 두 가지 쓰기', l: 'PRAGMA busy_timeout = 5000  (ms)\nsqlite3.connect(…, timeout=5.0)  (초)' } },
+      { g: '결과', nm: '이어받기', title: '커밋이 락을 넘겨준다',
+        body: ['A가 쓰는 동안 B는 BEGIN IMMEDIATE에서 실패하지 않고 기다립니다. A가 COMMIT하는 순간 락이 풀리고, B가 곧바로 이어받아 성공합니다.', '짧은 경합은 사용자에게 에러가 아니라 <b>잠깐의 지연</b>으로만 보입니다.'],
+        code: ['busy_timeout.py', 17, 30, [19, 23, 28, 29]],
+        v: { ...IDLE, bt: 5000 }, show: [...BASE, 'timer'], tags: ['ms'], spot: 'timer', flows: [],
+        board: { h: 'transfer() 두 번이 겹치면', l: 'A  BEGIN IMMEDIATE → RESERVED\nB  BEGIN IMMEDIATE → <span class="hi">대기</span>\nA  COMMIT → 락 해제\nB  → RESERVED → <span class="ok">성공</span>' },
+        run: async (api) => {
+          await api.wait(600); if (!api.alive()) return;
+          api.set({ a: 2, lk: 'A' }, 700);
+          await api.wait(900); if (!api.alive()) return;
+          api.set({ b: 1, br: '대기' }, 600);
+          await api.wait(700); if (!api.alive()) return;
+          api.set({ tw: 0.35 }, 1600);
+          await api.wait(1700); if (!api.alive()) return;
+          api.set({ a: 0 }, 900);
+          await api.wait(500); if (!api.alive()) return;
+          api.set({ b: 2, lk: 'B', tw: 0 }, 700); api.show('handoff');
+          await api.wait(1300); if (!api.alive()) return;
+          api.set({ b: 0, lk: '없음', br: '성공' }, 1000);
+        } },
+      { g: '주의', nm: '한도', title: '5초를 넘기면 결국 BUSY',
+        body: ['busy_timeout은 즉시 실패만 막습니다. A가 락을 5초 넘게 쥐는 <b>긴 트랜잭션</b>이면 B는 다 기다린 뒤 SQLITE_BUSY를 받습니다.', '대기 시간을 더 늘리는 건 답이 아닙니다. 근본 대책은 트랜잭션을 짧게 유지해 락을 빨리 놓는 것입니다.'],
+        code: ['busy_timeout.py', 32, 34, [32, 33, 34]],
+        v: { ...IDLE, bt: 5000, a: 2, lk: 'A' }, show: [...BASE, 'timer'], tags: ['long'], spot: 'timer', flows: [],
+        board: { h: '한도', l: '락 보유 0.5초  → B <span class="ok">대기 후 성공</span>\n락 보유 5초+  → B <span class="bad">SQLITE_BUSY</span>\n해법: 트랜잭션을 짧게' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          api.set({ b: 1, br: '대기' }, 600);
+          await api.wait(700); if (!api.alive()) return;
+          api.set({ tw: 1 }, 4200);
+          await api.wait(4300); if (!api.alive()) return;
+          api.burst([LANE.b, stepY(1), 40]); api.show('over');
+          api.set({ b: 0, br: '실패' }, 700);
+        } },
+      { g: '원리', nm: '체크포인트', title: '체크포인트 네 가지와 반환값',
+        body: ['WAL에서 커밋은 -wal에 쌓이고, 체크포인트가 그 프레임을 bank.db로 옮깁니다. -wal이 약 <b>1000페이지</b>를 넘으면 커밋 뒤에 PASSIVE 체크포인트가 자동으로 돕니다.', '수동으로는 PASSIVE, FULL, RESTART, TRUNCATE 네 가지를 씁니다. 결과는 (busy, log, checkpointed)로 돌아오고, log가 checkpointed보다 크면 읽기 때문에 일부만 옮긴 것입니다. 인자 없이 부르면 PASSIVE입니다.'],
+        code: ['checkpoint.sql', 3, 17, [4, 5, 8, 9, 10, 11, 13, 14, 17]],
+        v: { ...IDLE, wal: 7 }, show: [...WALS, 'tLink'], tags: ['auto', 'wal'], spot: 'tape', flows: [],
+        board: { h: 'wal_checkpoint(…)', l: 'PASSIVE   읽기 방해 없이 되는 만큼\nFULL      모든 프레임까지 시도\nRESTART   FULL + 처음부터 다시 쓰게\nTRUNCATE  FULL + <span class="hi">크기 0</span>' },
+        run: async (api) => {
+          await api.wait(800);
+          for (let k = 0; k < 7; k++) {
+            if (!api.alive()) return;
+            api.shoot({ path: R.ckpt(k), tone: 'ok', speed: 320, front: true });
+            await api.wait(330); if (!api.alive()) return;
+            api.set({ ck: k + 1 }, 200);
+          }
+        } },
+      { g: '해법', nm: '배치·긴 읽기', title: '배치는 직접 정리, 긴 읽기는 짧게',
+        body: ['대량 INSERT 중에는 자동 체크포인트가 오히려 방해가 됩니다. wal_autocheckpoint = 0으로 끄고 배치가 끝나면 <b>TRUNCATE</b>로 한 번에 옮기고 -wal을 0바이트로 자릅니다.', '긴 읽기 트랜잭션이 살아 있으면 체크포인트가 프레임을 못 옮겨 -wal이 수 GB까지 자랍니다. 커진 -wal은 재시작 복구 시간과 디스크를 잡아먹으니 -wal 크기를 지켜봅니다.'],
+        code: ['checkpoint.sql', 19, 31, [20, 22, 25, 26, 27, 31]],
+        v: { ...IDLE, wal: 2 }, show: [...WALS, 'tLink'], tags: ['wal', 'grow'], spot: 'tape', flows: ['append'],
+        board: { h: '배치 패턴', l: 'PRAGMA wal_autocheckpoint = 0;\n… 대량 INSERT …\nPRAGMA wal_checkpoint(<span class="hi">TRUNCATE</span>);' },
+        run: async (api) => {
+          await api.wait(400); if (!api.alive()) return;
+          api.set({ a: 2, lk: 'A' }, 600);
+          api.set({ wal: 10 }, 4200);
+          await api.wait(4600); if (!api.alive()) return;
+          api.flow('append', false); api.set({ a: 0, lk: '없음' }, 800);
+          await api.wait(600); if (!api.alive()) return;
+          api.hide('grow'); api.show('trunc');
+          api.burst([340, 15, 10], 'ok'); api.set({ wal: 0 }, 900);
+        } },
+      { g: '해법', nm: 'write_tx', title: '설정은 한 곳, 쓰기는 write_tx 하나로',
+        body: ['open_db가 모든 연결에 WAL, busy_timeout = 5000, synchronous = NORMAL, wal_autocheckpoint = 1000을 함께 겁니다. busy_timeout을 0으로 두지 않는 것이 출발점입니다.', '쓰기는 write_tx 컨텍스트 매니저로만 엽니다. BEGIN IMMEDIATE로 시작하고, 블록을 나오는 즉시 COMMIT하거나 예외면 ROLLBACK해서 <b>락을 오래 쥐지 않습니다</b>.'],
+        code: ['concurrency_best_practice.py', 5, 29, [8, 16, 19, 21, 27, 28, 29]],
+        v: { ...IDLE, bt: 5000 }, show: [...BASE, 'timer'], tags: ['one'], spot: 'stairs', flows: [],
+        board: { h: '한 트랜잭션 = 짧게', l: 'with write_tx(conn) as c:\n    UPDATE … id = 1\n    UPDATE … id = 2\n→ 나오면 <span class="ok">바로 COMMIT</span>' },
+        run: async (api) => {
+          for (let r = 0; r < 2; r++) {
+            await api.wait(500); if (!api.alive()) return;
+            api.set({ a: 2, lk: 'A', c: 1 }, 500);
+            await api.wait(800); if (!api.alive()) return;
+            api.set({ a: 0, b: 2, lk: 'B' }, 500);
+            await api.wait(800); if (!api.alive()) return;
+            api.set({ b: 0, c: 0, lk: '없음', br: '성공' }, 500);
+          }
+        } },
+      { g: '정리', nm: '체크리스트', title: '넉넉히, IMMEDIATE, 짧게, 주기적으로',
+        body: ['동시성 문제는 대부분 다섯 줄로 정리됩니다. busy_timeout은 넉넉히, 쓰기는 IMMEDIATE로, 트랜잭션은 짧게, 읽기도 오래 열지 않고, 주기적으로 TRUNCATE 체크포인트를 돌립니다.', '이 순서대로 지키면 single-writer 구조에서도 <b>SQLITE_BUSY</b>와 -wal 비대가 거의 보이지 않습니다.'],
+        call: ['정리', '쓰기 자리는 하나입니다. 짧게 쓰고 빨리 비켜 주는 것이 SQLite 동시성의 전부입니다.'],
+        code: ['concurrency_best_practice.py', 31, 40, [32, 35, 38, 39, 40]],
+        v: { ...IDLE, bt: 5000, wal: 3 }, show: [...WALS, 'timer'], tags: ['db', 'wal'], spot: null, flows: [],
+        board: { h: '체크리스트', l: '1) busy_timeout <span class="hi">넉넉히</span>\n2) 쓰기는 BEGIN IMMEDIATE\n3) 트랜잭션 짧게\n4) 읽기도 오래 열지 않기\n5) 주기적 TRUNCATE' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

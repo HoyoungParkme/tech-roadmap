@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WAL mode vs Rollback Journal · SQLite</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* SQLite IV-1-1. WAL mode vs Rollback Journal — 본 DB 옆 보조 파일이 -journal 에서 -wal·-shm 으로 바뀌는 장면 */
+(() => {
+  const { el, box, server, link, paint, faceText, TONES } = ISO;
+
+  // 기존 챕터의 코드 (sqlite/part4/IV-1-1.html 에서 그대로, 사실이 틀린 주석 몇 줄만 고침)
+  const CODE = {
+    "rollback-journal.sql": ["-- Step 1. Rollback Journal (SQLite 기본 방식)","","-- 현재 저널 모드 확인","PRAGMA journal_mode;","-- 결과: delete  (rollback journal 계열 기본값)","","-- 동작 원리","-- BEGIN;                 트랜잭션 시작","--   변경할 페이지의 원본을 mydb.db-journal 에 백업","--   mydb.db 본체를 직접 덮어쓴다 (in-place update)","-- COMMIT;                저널 삭제 → 변경 확정","--   중간에 프로세스가 죽으면?","--   다음 접속 시 -journal 을 읽어 원본 복원 (자동 롤백)","","-- 실습: 쓰기 트랜잭션","BEGIN IMMEDIATE;","UPDATE accounts SET balance = balance - 100 WHERE id = 1;","UPDATE accounts SET balance = balance + 100 WHERE id = 2;","-- 이 순간 mydb.db-journal 파일이 생김 (원본 백업)","-- 이 순간에도 다른 커넥션의 SELECT 는 커밋 전 원본을 읽음","COMMIT;","-- => 커밋 순간 EXCLUSIVE 로 본 DB 를 덮어쓰는 동안 reader 대기, 끝나면 -journal 삭제","","-- 잠금(lock) 단계: writer 는 EXCLUSIVE 락을 잡는다","-- SHARED   : 읽기 (여러 reader 공유 가능)","-- RESERVED : 곧 쓸 예정 (아직 읽기 허용)","-- EXCLUSIVE: 커밋하며 본 DB 에 쓰는 중 (모든 접근 차단)  <= 여기서 reader 막힘","","-- 한계: 커밋 순간엔 reader 전부 대기, SHARED 를 쥔 reader 가 있으면 커밋도 대기","-- 웹 서버처럼 동시 읽기가 많으면 병목 발생","-- => 다음 Step: WAL 로 읽기·쓰기 동시 처리"],
+    "enable-wal.sql": ["-- Step 2. WAL mode 전환과 동작","","-- WAL 모드로 전환 (DB당 한 번, 영구 저장됨)","PRAGMA journal_mode = WAL;","-- 결과: wal","-- 주의: 이 설정은 DB 파일에 기록되어 다음 접속에도 유지","","-- 동작 원리","-- writer: mydb.db 를 안 건드리고 mydb.db-wal 끝에 변경 append","-- reader: mydb.db 본체 + 자기 시점까지의 -wal 을 합쳐서 읽음","--   => 각 reader 는 트랜잭션 시작 시점의 스냅샷을 봄 (일관성)","--   => writer 가 계속 append 해도 reader 는 방해받지 않음","","-- 동시성 실측 비교","-- reader A: SELECT ... (진행 중)","-- reader B: SELECT ... (동시 진행)","-- writer  : INSERT ... (동시에 -wal 에 append)","--   => rollback journal 이면 A, B 가 대기했을 상황","--   => WAL 이면 셋 다 동시에 완료","","-- 실습","PRAGMA journal_mode = WAL;","BEGIN;","INSERT INTO events(name, ts) VALUES ('login', 1700000000);","-- 이 순간 다른 커넥션의 SELECT 는 막히지 않음","COMMIT;","-- => 변경은 아직 -wal 에만 있음. 본 DB 반영은 체크포인트에서","","-- WAL 이 유리한 상황","-- 1) 읽기가 많은 웹/모바일 앱 (동시 SELECT 폭주)","-- 2) 쓰기 지연이 중요한 로그/이벤트 수집","-- 3) 짧은 쓰기가 자주 일어나는 워크로드","","-- 제약: writer 는 여전히 한 번에 1명 (동시 쓰기는 직렬화)","-- => 다음 Step: -wal 이 무한정 커지지 않게 하는 체크포인트"],
+    "checkpoint.sql": ["-- Step 3. Checkpoint 관리","","-- 자동 체크포인트 임계값 (기본 1000 페이지)","PRAGMA wal_autocheckpoint;","-- 결과: 1000  (커밋 시 -wal 이 1000페이지 넘으면 자동 실행)","","-- 임계값 조정 (0 = 자동 끔)","PRAGMA wal_autocheckpoint = 2000;","","-- 수동 체크포인트 4가지 모드","PRAGMA wal_checkpoint(PASSIVE);","--   막지 않고 가능한 만큼만 병합 (기본, reader 방해 안 함)","PRAGMA wal_checkpoint(FULL);","--   모든 writer 대기시켜 최대한 병합","PRAGMA wal_checkpoint(RESTART);","--   FULL + 다음 writer 가 -wal 처음부터 쓰게 재시작","PRAGMA wal_checkpoint(TRUNCATE);","--   RESTART + -wal 파일 크기를 0 으로 잘라냄 (가장 깨끗)","","-- 반환값 해석: (busy, log, checkpointed)","-- busy=0         막히지 않음 (FULL 이상이 끝까지 못 가면 1)","-- log=120        -wal 에 있던 총 프레임 수","-- checkpointed=120  실제로 본 DB 로 옮긴 프레임 수","-- log != checkpointed 이면 옛 reader 때문에 일부 못 옮김","","-- 실무 운영 패턴","-- 1) 대부분 자동 체크포인트로 충분 (신경 안 써도 됨)","-- 2) 배치 작업 후 -wal 을 확실히 줄이려면 TRUNCATE","PRAGMA wal_checkpoint(TRUNCATE);","-- 3) 앱 종료 직전 정리","PRAGMA wal_checkpoint(TRUNCATE);","","-- -wal 이 계속 커지는 흔한 원인","-- => 트랜잭션을 안 닫고 오래 붙어있는 reader/커넥션","--    (해당 스냅샷 이후 프레임을 못 옮김)","-- 해결: 커넥션을 짧게, 트랜잭션을 즉시 커밋/롤백","","-- => 다음 Step: WAL 이 만드는 -wal, -shm 파일 구조"],
+    "wal-files.sh": ["#!/usr/bin/env bash","# Step 4. WAL 파일 3개와 안전한 백업","","# WAL 모드 켠 뒤 디렉터리를 보면 파일 3개","ls -la mydb.db*","# => mydb.db       본 데이터 (항상 일관된 스냅샷)","# => mydb.db-wal   아직 본 DB 로 안 옮긴 변경 프레임","# => mydb.db-shm   -wal 인덱스 (공유 메모리, 프로세스 간 조율)","","# 절대 하면 안 되는 것","# => rm mydb.db-wal    최근 커밋이 통째로 사라짐","# => mydb.db 만 복사    -wal 의 최신 변경이 빠진 옛 데이터","","# 안전한 백업 1) 정상 종료 후 세 파일 함께","#   앱을 닫으면 보통 체크포인트되며 -wal, -shm 이 사라짐","sqlite3 mydb.db \"PRAGMA wal_checkpoint(TRUNCATE);\"","cp mydb.db backup/mydb.db   # 이제 단일 파일로 안전","","# 안전한 백업 2) 온라인 상태 그대로 (권장)","sqlite3 mydb.db \"VACUUM INTO 'backup/mydb-$(date +%F).db';\"","# => 잠금 없이 일관된 단일 파일 사본 생성","","# 모드 되돌리기: WAL -> rollback journal","sqlite3 mydb.db \"PRAGMA journal_mode = DELETE;\"","# => 전환 시 자동 체크포인트 후 -wal, -shm 제거","","# 네트워크 파일시스템 경고","# -shm 은 mmap 공유 메모리를 쓴다.","# NFS / SMB 같은 네트워크 마운트에서는 이 잠금이 깨질 수 있어","# WAL 이 동작하지 않거나 DB 가 손상될 수 있다.","# => 네트워크 FS 에서는 WAL 대신 rollback journal 사용","","# 상태 점검","sqlite3 mydb.db \"PRAGMA journal_mode; PRAGMA wal_checkpoint(PASSIVE);\""],
+    "wal-pitfalls.sql": ["-- Step 5. WAL 실무 함정과 안전 수칙","","-- (1) 네트워크 파일시스템에서는 WAL 금지","-- NFS, SMB, 일부 도커 볼륨은 -shm 공유 잠금이 불안정","-- => 로컬 디스크에서만 WAL 사용, 원격은 rollback journal","PRAGMA journal_mode = DELETE;  -- 네트워크 마운트일 때","","-- (2) -wal 파일을 수동으로 지우지 말 것","-- rm mydb.db-wal 은 아직 병합 안 된 커밋을 삭제하는 것","-- 안전하게 비우려면 체크포인트로:","PRAGMA wal_checkpoint(TRUNCATE);","","-- (3) 장수 reader 가 -wal 을 키운다","-- 커넥션을 열어두고 트랜잭션을 안 닫으면","-- 그 스냅샷 이후 프레임을 못 옮겨 -wal 이 계속 증가","-- 진단: 반환값 log 는 큰데 checkpointed 가 작음","PRAGMA wal_checkpoint(PASSIVE);","-- 해결: 읽기 트랜잭션도 즉시 커밋/롤백, 커넥션 짧게","","-- (4) 동시 쓰기는 여전히 직렬화","-- reader 는 동시 가능하지만 writer 는 한 번에 1명","-- 두 번째 writer 는 SQLITE_BUSY","-- 해결: busy_timeout 으로 잠깐 대기 후 재시도","PRAGMA busy_timeout = 5000;  -- 최대 5초 대기","","-- (5) 내구성 옵션 (성능 vs 안전)","PRAGMA synchronous = NORMAL;","-- WAL + NORMAL 이 실무 표준 조합","-- 전원 손실 시 마지막 몇 트랜잭션만 위험, DB 손상 없음","PRAGMA synchronous = FULL;","-- 금융 등 절대 손실 불가면 FULL (느림)","","-- 권장 초기화 세트 (로컬 앱)","PRAGMA journal_mode = WAL;","PRAGMA synchronous = NORMAL;","PRAGMA busy_timeout = 5000;","PRAGMA foreign_keys = ON;","","-- => 다음 챕터: 잠금 단계와 SQLITE_BUSY 처리 (IV-1-2)"],
+  };
+
+  // 세계 좌표의 주요 위치와 경로
+  const DB = { x: 200, y: -60, w: 100, d: 100, h: 70 };
+  const RY = [-50, -10, 30];                       // reader A·B·C 의 y
+  const FX = (i) => 334 + i * 22;                  // -wal 프레임 i 의 x (왼쪽 끝)
+  const FC = (i) => FX(i) + 9;                     // 프레임 i 의 가운데
+  const W = [-10, 140];                            // writer 출구
+  const R = {
+    read: (y) => [[-30, y], [DB.x, y]],
+    wait: (y) => [[-30, y], [150, y]],
+    toJournal: [W, [365, 140], [365, 10]],
+    toDb: [W, [250, 140], [250, 40]],
+    append: (i) => [W, [FC(i), 140], [FC(i), -8]],
+    w2: [[-25, 77], [150, 77]],
+    ckpt: (i) => [[FC(i), -25, 18], [FC(i), -25, 70], [250, -10, 92], [250, -10, 76]],
+    copy: [[270, -60], [270, -165], [400, -165]],
+  };
+
+  const IDLE = { mode: 'delete', read: '가능', files: 1, jr: 0, lock: 0, np: 0, wal: 0, ck: 0 };
+  const BASE = ['readers', 'writer', 'db'];
+  const WALS = [...BASE, 'tape', 'shm'];
+  const READS = ['read0', 'read1', 'read2'];
+  const WAITS = ['wait0', 'wait1', 'wait2'];
+
+  // 자물쇠: 몸통 상자 + 고리
+  function padlock(par, o) {
+    const g = el('g', { class: 'n' }, par);
+    const b = box(g, { x: o.x - 12, y: o.y - 12, w: 24, d: 24, h: 18, z: o.z, tone: 'ok', noShadow: true });
+    const pts = [];
+    for (let k = 0; k <= 12; k++) { const t = (Math.PI * k) / 12; pts.push(ISO.P(o.x + 8 * Math.cos(t), o.y + 12, o.z + 18 + 12 * Math.sin(t))); }
+    el('polyline', { points: pts.map((p) => p.join(',')).join(' '), fill: 'none', stroke: '#262a31', 'stroke-width': 3.2, 'stroke-linecap': 'round' }, g);
+    g._body = b;
+    return g;
+  }
+
+  ISO.Lesson({
+    meta: {
+      topic: 'SQLite', topicId: 'sqlite', part: 'Part IV WAL과 동시성', id: 'IV-1-1', kick: 'Part IV · WAL과 동시성 · 챕터 1 / 4',
+      title: 'WAL mode vs Rollback Journal', sub: '쓰는 동안에도 읽을 수 있을까. 본 DB 옆 파일 하나가 답을 바꾼다.',
+      chips: ['실무'], back: '../index.html', old: '../part4/IV-1-1.html', next: './IV-1-2.html',
+    },
+    hud: [
+      { k: 'mode', label: 'journal_mode' },
+      { k: 'read', label: '쓰는 동안 읽기', tone: (v) => (v === '대기' ? 'bad' : v === '동시' ? 'good' : '') },
+      { k: 'files', label: '파일 수', fmt: 'int' },
+    ],
+    init: IDLE,
+    viewBox: [-260, -130, 900, 470],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '요청 · 바뀐 페이지'], ['#c5e9b7', '응답 · 옮긴 프레임'], ['#d9ccf4', 'DB 페이지'], ['#f8bdbd', '막힘']],
+    code: CODE,
+    learn: [['rollback journal에서 읽기와 쓰기가 부딪히는 순간', 2], ['WAL이 읽기와 쓰기를 함께 돌리는 원리', 5], ['체크포인트와 -wal이 커지는 이유', 9], ['-wal·-shm을 다루는 안전 수칙', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 연결선
+      RY.forEach((y) => link(L.link, R.read(y)));
+      link(L.link, [W, [250, 140], [250, 40]]);
+      link(node('jLink', el('g', { class: 'n' }, L.link)), [[250, 140], [365, 140], [365, 10]]);
+      link(node('wLink', el('g', { class: 'n' }, L.link)), [[250, 140], [FC(9), 140], [FC(9), -8]], 'soft');
+      link(node('w2Link', el('g', { class: 'n' }, L.link)), R.w2, 'dash');
+      link(node('cLink', el('g', { class: 'n' }, L.link)), R.copy, 'dash');
+
+      spot('db', [250, -10], 78); spot('journal', [365, -20], 52); spot('tape', [445, -25], 118);
+      spot('readers', [-45, -10], 64); spot('shm', [348, 78], 46); spot('backup', [425, -165], 46);
+
+      // reader 셋, writer 둘
+      const rd = node('readers', el('g', { class: 'n' }, L.node));
+      RY.forEach((y) => box(rd, { x: -60, y: y - 14, w: 30, d: 28, h: 34, tone: 'app' }));
+      node('writer', server(L.node, { x: -70, y: 110, w: 60, d: 60, h: 58, tone: 'app' }));
+      node('writer2', box(L.node, { x: -70, y: 60, w: 45, d: 34, h: 34, tone: 'mute', cls: 'ghost' }));
+      node('holdC', box(L.node, { x: -60, y: RY[2] - 14, w: 30, d: 28, h: 34, tone: 'bad', cls: 'ghost' }));
+
+      // 본 DB: 윗면에 페이지 9장
+      const db = node('db', el('g', { class: 'n' }, L.node));
+      box(db, { ...DB, tone: 'db' });
+      faceText(db, { at: [DB.x + 8, DB.y + DB.d, 26], face: 'left', text: 'mydb.db', size: 13 });
+      const pages = [];
+      for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) pages.push(box(db, { x: DB.x + 9 + i * 29, y: DB.y + 9 + j * 29, w: 24, d: 24, h: 5, z: DB.h, tone: 'db', noShadow: true }));
+
+      // -journal: 바꿀 페이지의 원본 사본
+      const jr = node('journal', el('g', { class: 'n' }, L.node));
+      box(jr, { x: 330, y: -50, w: 70, d: 60, h: 30, tone: 'mute' });
+      const copies = [0, 1].map((k) => box(jr, { x: 340 + k * 28, y: -36, w: 20, d: 24, h: 12, z: 30, tone: 'db', noShadow: true }));
+
+      // -wal 테이프: 프레임이 오른쪽 끝에 붙는다
+      const tape = node('tape', el('g', { class: 'n' }, L.node));
+      box(tape, { x: 330, y: -42, w: 226, d: 34, h: 4, tone: 'mute' });
+      const frames = [];
+      for (let i = 0; i < 10; i++) frames.push(box(tape, { x: FX(i), y: -38, w: 18, d: 26, h: 14, z: 4, tone: 'user', noShadow: true }));
+      node('pin', box(L.node, { x: FX(4) - 4, y: -48, w: 3, d: 3, h: 46, tone: 'bad', noShadow: true }));
+
+      // -shm 과 네트워크 FS 경고 틀
+      node('shm', box(L.node, { x: 330, y: 60, w: 36, d: 36, h: 22, tone: 'mute' }));
+      node('nfs', box(L.node, { x: 316, y: 46, w: 64, d: 64, h: 44, dash: true, cls: 'ghost' }));
+      // 백업 사본
+      const bk = node('backup', el('g', { class: 'n' }, L.node));
+      box(bk, { x: 400, y: -190, w: 50, d: 50, h: 34, tone: 'db' });
+      // 락
+      const lock = node('lock', padlock(L.node, { x: 250, y: -10, z: 104 }));
+
+      // 꼬리표
+      tag('readers', { at: [-45, -64, 34], text: 'reader A·B·C', dx: 84, dy: -14 });
+      tag('writer', { at: [-40, 140, 58], text: 'writer', dx: -10, dy: -46 });
+      tag('mode', { at: [300, -60, 70], text: 'journal_mode = delete', dx: 40, dy: -56, tone: 'mono' });
+      tag('journal', { at: [400, 10, 30], text: 'mydb.db-journal', dx: 74, dy: 18, tone: 'mono' });
+      tag('copy', { at: [378, -24, 42], text: '바꿀 페이지 원본', dx: 86, dy: -58, hand: true, tone: 'brand' });
+      tag('lock', { at: [262, -10, 122], text: 'RESERVED', dx: 76, dy: -26, tone: 'mono' });
+      tag('readOk', { at: [100, -10, 0], text: '원본을 그대로 읽음', dx: 10, dy: -58, tone: 'brand' });
+      tag('wait', { at: [150, 30, 0], text: 'reader 대기', dx: -6, dy: 52, tone: 'bad' });
+      tag('locked', { at: [-40, 110, 58], text: 'database is locked', dx: 30, dy: -64, tone: 'bad mono' });
+      tag('crash', { at: [365, -20, 30], text: '크래시 → 원본 복원', dx: 90, dy: -40, hand: true, tone: 'brand' });
+      tag('wal', { at: [556, -42, 4], text: 'mydb.db-wal', dx: 56, dy: -30, tone: 'mono' });
+      tag('shm', { at: [366, 96, 22], text: 'mydb.db-shm', dx: 70, dy: 30, tone: 'mono' });
+      tag('append', { at: [FC(3), -25, 18], text: '끝에 덧붙인다', dx: 40, dy: -70, hand: true, tone: 'brand' });
+      tag('snap', { at: [100, -10, 0], text: '자기 시점 스냅샷', dx: 10, dy: -58, tone: 'brand' });
+      tag('w2', { at: [150, 77, 0], text: 'writer 2 · SQLITE_BUSY', dx: -20, dy: 46, tone: 'bad' });
+      tag('onlyWal', { at: [FC(2), -38, 18], text: '커밋은 -wal까지', dx: 30, dy: -62, tone: 'brand' });
+      tag('auto', { at: [300, -60, 70], text: '1000페이지 넘으면 자동', dx: 40, dy: -56, tone: 'brand' });
+      tag('trunc', { at: [465, -8, 4], text: 'TRUNCATE → 0바이트', dx: 30, dy: 62, tone: 'mono' });
+      tag('pin', { at: [FX(4) - 3, -47, 46], text: 'reader C의 스냅샷', dx: -40, dy: -46, tone: 'bad' });
+      tag('hold', { at: [-60, 44, 34], text: '트랜잭션을 안 닫음', dx: -40, dy: 40, tone: 'bad' });
+      tag('stuck', { at: [FC(8), -8, 18], text: '못 옮긴 프레임', dx: 40, dy: 52, tone: 'bad' });
+      tag('rm', { at: [FC(4), -8, 18], text: 'rm -wal = 커밋 삭제', dx: 40, dy: 56, tone: 'bad' });
+      tag('backup', { at: [450, -165, 34], text: 'VACUUM INTO 사본', dx: 10, dy: -50 });
+      tag('nfs', { at: [380, 110, 44], text: 'NFS·SMB: -shm 잠금 깨짐', dx: 60, dy: 54, tone: 'bad' });
+
+      // 흐름
+      RY.forEach((y, i) => {
+        FLOW['read' + i] = { path: R.read(y), rate: 0.9, speed: 190, tone: 'user', back: true, backTone: 'ok' };
+        FLOW['wait' + i] = { path: R.wait(y), rate: 0.9, speed: 190, tone: 'bad' };
+      });
+      Object.assign(FLOW, {
+        toJournal: { path: R.toJournal, rate: 0.8, speed: 220, tone: 'db' },
+        append: { path: R.append(7), rate: 0.9, speed: 260, tone: 'user' },
+        w2: { path: R.w2, rate: 0.7, speed: 200, tone: 'bad' },
+        copy: { path: R.copy, rate: 1.2, speed: 220, tone: 'db' },
+      });
+
+      // 매 프레임: 수치 → 장면
+      const st = {};
+      const once = (k, val, fn) => { if (st[k] !== val) { st[k] = val; fn(val); } };
+      return {
+        draw(v) {
+          once('np', Math.round(v.np), (n) => pages.forEach((p, k) => paint(p, k < n ? 'user' : 'db')));
+          once('jr', Math.round(v.jr), (n) => copies.forEach((c, k) => c.classList.toggle('off', k >= n)));
+          once('lock', Math.round(v.lock), (n) => paint(lock._body, ['ok', 'ok', 'user', 'bad'][n] || 'ok'));
+          once('wal', Math.round(v.wal) * 100 + Math.round(v.ck), () => {
+            const n = Math.round(v.wal), c = Math.round(v.ck);
+            frames.forEach((f, i) => { f.classList.toggle('off', i >= n); paint(f, i < c ? 'ok' : 'user'); });
+          });
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '기본 모드', title: '아무것도 안 하면 rollback journal',
+        body: ['SQLite는 저널 방식을 따로 정하지 않으면 <b>delete</b> 모드로 돕니다. PRAGMA journal_mode가 돌려주는 이 값이 rollback journal 계열입니다.', '지금은 쓰기가 없습니다. reader 셋이 mydb.db를 읽고 있고, 파일도 mydb.db 하나뿐입니다.'],
+        code: ['rollback-journal.sql', 3, 5, [4, 5]],
+        v: IDLE, show: BASE, tags: ['readers', 'writer', 'mode'], spot: 'db', flows: READS,
+        board: { h: '지금 모드', l: 'PRAGMA journal_mode;\n→ <span class="hi">delete</span>\n= rollback journal 계열' } },
+      { g: '원리', nm: '원본 백업', title: '쓰기 전에 원본을 -journal에 떠 둔다',
+        body: ['writer가 BEGIN IMMEDIATE로 쓰기를 시작하고 두 계좌를 바꿉니다. 바꿀 페이지의 <b>원본</b>이 먼저 mydb.db-journal에 복사됩니다.', '바뀐 내용은 아직 writer의 메모리 캐시에만 있습니다. 그래서 커밋 전까지 reader는 막히지 않고 mydb.db의 원본을 그대로 읽습니다.'],
+        code: ['rollback-journal.sql', 7, 20, [9, 16, 17, 18, 19, 20]],
+        v: { ...IDLE, files: 2, jr: 2, lock: 2 }, show: [...BASE, 'journal', 'jLink', 'lock'], tags: ['journal', 'copy', 'lock', 'readOk'], spot: 'journal', flows: [...READS, 'toJournal'],
+        board: { h: 'BEGIN IMMEDIATE', l: 'UPDATE accounts … id = 1\nUPDATE accounts … id = 2\n→ 원본 페이지 → <span class="hi">-journal</span>\n→ reader는 <span class="ok">계속 읽음</span>' } },
+      { g: '문제', nm: '커밋 순간', title: '커밋하는 동안은 읽기가 멈춘다',
+        body: ['COMMIT을 하면 락이 <b>EXCLUSIVE</b>까지 올라가고, writer가 mydb.db를 제자리에서 덮어씁니다. 파일이 중간 상태라 그동안 reader는 들어오지 못합니다.', '반대 방향도 막힙니다. 읽기 트랜잭션을 연 reader가 SHARED 락을 쥐고 있으면 writer는 EXCLUSIVE를 얻지 못하고 커밋이 database is locked로 끝납니다.'],
+        call: ['핵심', 'rollback journal에서는 커밋하는 순간 읽기와 쓰기가 서로를 기다립니다.'],
+        code: ['rollback-journal.sql', 21, 29, [21, 22, 24, 27, 29]],
+        v: { ...IDLE, files: 2, jr: 2, lock: 2 }, show: [...BASE, 'journal', 'jLink', 'lock'], tags: ['journal', 'lock'], spot: 'db', flows: [],
+        say: { lock: 'RESERVED → EXCLUSIVE' },
+        board: { h: '락 단계', l: 'SHARED     읽기, 여럿 함께\nRESERVED   곧 쓸 예정, 읽기 허용\n<span class="bad">EXCLUSIVE</span>  커밋하며 기록, 전면 차단' },
+        run: async (api) => {
+          READS.forEach((f) => api.flow(f));
+          await api.wait(1300); if (!api.alive()) return;
+          api.set({ lock: 3, read: '대기' }, 300); api.burst([250, -10, 122]);
+          READS.forEach((f) => api.flow(f, false)); WAITS.forEach((f) => api.flow(f));
+          api.show('wait');
+          await api.shoot({ path: R.toDb, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          api.set({ np: 2 }, 600);
+          await api.wait(1200); if (!api.alive()) return;
+          api.show('locked');
+        } },
+      { g: '원리', nm: '커밋·복구', title: '-journal을 지우면 확정, 남아 있으면 복원',
+        body: ['덮어쓰기가 끝나면 -journal을 지우는 것으로 커밋이 확정되고 락이 풀립니다. reader는 다시 들어와 새 값을 읽습니다.', '도중에 프로세스가 죽으면 -journal이 남습니다. 다음 접속이 이 백업으로 <b>원본을 되돌리므로</b> DB가 반쯤 쓰인 채로 남지 않습니다.'],
+        code: ['rollback-journal.sql', 8, 13, [11, 12, 13]],
+        v: { ...IDLE, np: 2 }, show: BASE, tags: ['readers', 'mode'], spot: 'db', flows: READS,
+        board: { h: '끝나는 두 가지 길', l: 'COMMIT → -journal <span class="ok">삭제</span> = 확정\n크래시 → -journal 남음\n       → 다음 접속이 <span class="hi">원본 복원</span>' },
+        run: async (api) => {
+          api.node('journal', true); api.node('jLink', true);
+          await api.wait(900); if (!api.alive()) return;
+          api.show('crash');
+          await api.wait(2600); if (!api.alive()) return;
+          api.hide('crash'); api.node('journal', false); api.node('jLink', false);
+        } },
+      { g: '해법', nm: 'WAL 전환', title: 'journal_mode = WAL 한 줄',
+        body: ['PRAGMA journal_mode = WAL로 방식을 바꿉니다. 이 설정은 DB 파일에 기록되므로 <b>DB당 한 번</b>이면 다음 접속에도 그대로입니다.', 'WAL 모드에서는 mydb.db 옆에 변경 로그인 -wal과 공유 인덱스인 -shm이 함께 생깁니다.'],
+        code: ['enable-wal.sql', 3, 6, [4, 5, 6]],
+        v: { ...IDLE, mode: 'wal', files: 3, np: 2 }, show: WALS, tags: ['mode', 'wal', 'shm'], spot: 'tape', flows: READS,
+        say: { mode: 'journal_mode = wal' },
+        board: { h: '전환', l: 'PRAGMA journal_mode = WAL;\n→ <span class="hi">wal</span> (파일에 저장)\nmydb.db + -wal + -shm' } },
+      { g: '원리', nm: '덧붙이기', title: 'writer는 -wal 끝에 덧붙인다',
+        body: ['writer는 mydb.db를 건드리지 않고 바뀐 페이지를 -wal 끝에 <b>프레임</b>으로 붙입니다. 본 DB가 그대로이니 reader가 보던 내용도 깨지지 않습니다.', 'reader는 mydb.db와 자기 트랜잭션이 시작된 시점까지의 -wal을 합쳐 읽습니다. 그래서 reader 둘과 writer 하나가 겹쳐도 셋 다 기다리지 않고 끝납니다.'],
+        call: ['핵심', 'WAL에서는 읽기와 쓰기가 서로를 막지 않습니다.'],
+        code: ['enable-wal.sql', 8, 19, [9, 10, 11, 12, 18, 19]],
+        v: { ...IDLE, mode: 'wal', read: '동시', files: 3, np: 2 }, show: [...WALS, 'wLink'], tags: ['append', 'snap', 'wal'], spot: 'tape', flows: READS,
+        board: { h: '같은 순간', l: 'reader A  SELECT  <span class="ok">진행</span>\nreader B  SELECT  <span class="ok">진행</span>\nwriter    INSERT  <span class="ok">-wal에 append</span>\nrollback이면 A·B는 <span class="bad">대기</span>' },
+        run: async (api) => {
+          for (let k = 0; k < 5; k++) {
+            await api.shoot({ path: R.append(k), tone: 'user', speed: 300 }); if (!api.alive()) return;
+            api.set({ wal: k + 1 }, 200);
+          }
+        } },
+      { g: '주의', nm: 'writer 1명', title: '커밋해도 본 DB는 그대로, writer는 한 명',
+        body: ['COMMIT이 끝나도 변경은 아직 -wal에만 있습니다. mydb.db로 옮기는 일은 체크포인트가 따로 맡습니다.', 'WAL이 풀어 주는 건 읽기와 쓰기의 충돌입니다. 쓰기는 여전히 한 번에 하나라서 두 번째 writer는 기다리거나 <b>SQLITE_BUSY</b>를 받습니다.'],
+        code: ['enable-wal.sql', 21, 35, [23, 24, 26, 27, 34]],
+        v: { ...IDLE, mode: 'wal', read: '동시', files: 3, np: 2, wal: 7 }, show: [...WALS, 'wLink', 'writer2', 'w2Link'], tags: ['onlyWal', 'w2', 'wal'], spot: null, flows: [...READS, 'append', 'w2'],
+        board: { h: '실습', l: 'BEGIN;\nINSERT INTO events … ;\nCOMMIT;\n→ 변경은 <span class="hi">-wal에만</span>\n→ 두 번째 writer는 <span class="bad">BUSY</span>' } },
+      { g: '원리', nm: '체크포인트', title: '체크포인트가 -wal을 본 DB로 옮긴다',
+        body: ['-wal은 덧붙이기만 하므로 그냥 두면 계속 커집니다. 체크포인트가 쌓인 프레임을 mydb.db에 반영하고 -wal을 다시 쓸 수 있게 만듭니다.', '따로 설정하지 않아도 -wal이 <b>1000페이지</b>를 넘으면 커밋할 때 자동으로 돕니다. wal_autocheckpoint로 값을 바꾸고, 0으로 두면 자동이 꺼집니다.'],
+        code: ['checkpoint.sql', 3, 8, [4, 5, 8]],
+        v: { ...IDLE, mode: 'wal', read: '동시', files: 3, np: 2, wal: 7 }, show: WALS, tags: ['auto', 'wal'], spot: 'db', flows: READS,
+        board: { h: '자동 체크포인트', l: 'PRAGMA wal_autocheckpoint;\n→ <span class="hi">1000</span> (페이지)\n= 2000 → 덜 자주, -wal 더 큼\n= 0    → 자동 끔' },
+        run: async (api) => {
+          await api.wait(700);
+          for (let k = 0; k < 7; k++) {
+            if (!api.alive()) return;
+            api.shoot({ path: R.ckpt(k), tone: 'ok', speed: 320, front: true });
+            await api.wait(330); if (!api.alive()) return;
+            api.set({ ck: k + 1, np: Math.min(9, 3 + k) }, 200);
+          }
+        } },
+      { g: '해법', nm: '네 가지 모드', title: 'PASSIVE부터 TRUNCATE까지',
+        body: ['수동 체크포인트는 네 가지입니다. PASSIVE는 누구도 막지 않고 되는 만큼만, FULL은 writer를 세우고 끝까지, RESTART는 다음 writer가 -wal을 처음부터 쓰게, TRUNCATE는 거기에 -wal 파일을 <b>0바이트</b>로 자릅니다.', '결과는 (busy, log, checkpointed) 세 값으로 돌아옵니다. log와 checkpointed가 다르면 옮기지 못한 프레임이 남은 것입니다.'],
+        code: ['checkpoint.sql', 10, 24, [11, 13, 15, 17, 20, 24]],
+        v: { ...IDLE, mode: 'wal', read: '동시', files: 3, np: 9, wal: 7, ck: 7 }, show: WALS, tags: ['trunc', 'wal'], spot: 'tape', flows: READS,
+        board: { h: 'wal_checkpoint(…)', l: 'PASSIVE   되는 만큼, 안 막음\nFULL      writer 세우고 끝까지\nRESTART   FULL + 처음부터 쓰게\nTRUNCATE  RESTART + <span class="hi">크기 0</span>' },
+        run: async (api) => {
+          await api.wait(1500); if (!api.alive()) return;
+          api.burst([465, -25, 10], 'ok'); api.set({ wal: 0, ck: 0 }, 900);
+        } },
+      { g: '주의', nm: '장수 reader', title: '오래 열린 reader가 -wal을 붙잡는다',
+        body: ['reader C가 트랜잭션을 닫지 않고 붙어 있습니다. 체크포인트는 C가 보고 있는 스냅샷 <b>이후</b>의 프레임을 옮기지 못합니다.', '그 사이에도 쓰기는 계속 붙으니 -wal이 줄지 않고 자랍니다. 반환값의 log는 큰데 checkpointed는 작게 나옵니다. 커넥션과 트랜잭션을 짧게 끝내는 것이 해법입니다.'],
+        code: ['checkpoint.sql', 33, 36, [34, 35, 36]],
+        v: { ...IDLE, mode: 'wal', read: '동시', files: 3, np: 4, wal: 8, ck: 0 }, show: [...WALS, 'pin', 'wLink', 'holdC'], tags: ['pin', 'stuck', 'hold'], spot: 'tape', flows: ['read0', 'read1', 'append'],
+        board: { h: '진단', l: 'PRAGMA wal_checkpoint(PASSIVE);\n→ log <span class="bad">큼</span>, checkpointed <span class="bad">작음</span>\n해결: 읽기 트랜잭션도\n      즉시 커밋·롤백' },
+        run: async (api) => {
+          await api.wait(800);
+          for (let k = 0; k < 4; k++) {
+            if (!api.alive()) return;
+            api.shoot({ path: R.ckpt(k), tone: 'ok', speed: 320, front: true });
+            await api.wait(330); if (!api.alive()) return;
+            api.set({ ck: k + 1 }, 200);
+          }
+          api.burst([FX(4) - 3, -47, 46], 'warn');
+          await api.wait(1500); if (!api.alive()) return;
+          api.set({ wal: 10 }, 1600);
+        } },
+      { g: '주의', nm: '파일 세트', title: '세 파일은 한 세트',
+        body: ['mydb.db, -wal, -shm은 한 세트입니다. -wal은 임시 파일이 아니라 아직 본 DB에 안 들어간 커밋입니다. <b>rm mydb.db-wal</b>은 그 커밋을 지우는 일이고, mydb.db만 복사하면 옛 데이터가 됩니다.', '백업은 TRUNCATE 체크포인트로 -wal을 비운 뒤 복사하거나, 서비스를 멈추지 않고 VACUUM INTO로 한 파일짜리 사본을 만듭니다. journal_mode = DELETE로 되돌리면 체크포인트 뒤 -wal과 -shm이 사라집니다.'],
+        code: ['wal-files.sh', 4, 25, [7, 8, 11, 12, 16, 17, 20, 24]],
+        v: { ...IDLE, mode: 'wal', read: '동시', files: 3, np: 4, wal: 6, ck: 0 }, show: [...WALS, 'backup', 'cLink'], tags: ['rm', 'wal', 'backup'], spot: 'backup', flows: [...READS, 'copy'],
+        board: { h: '하면 안 되는 것 · 되는 것', l: '<span class="bad">rm mydb.db-wal</span>   커밋 소실\n<span class="bad">cp mydb.db 만</span>    옛 데이터\n<span class="ok">TRUNCATE 후 cp</span>  한 파일\n<span class="ok">VACUUM INTO</span>      온라인 사본' } },
+      { g: '정리', nm: '안전 수칙', title: '로컬 디스크라면 WAL이 기본',
+        body: ['-shm은 mmap 공유 메모리라 NFS·SMB 같은 네트워크 파일시스템에서는 잠금이 깨질 수 있습니다. 원격 마운트라면 rollback journal을 씁니다.', '로컬 앱이라면 연결을 열 때 네 줄을 넣습니다. WAL과 <b>synchronous = NORMAL</b> 조합은 전원이 나가도 DB가 깨지지 않고, 마지막 몇 트랜잭션만 잃을 수 있습니다.'],
+        call: ['정리', '-wal은 지우지 않고, 트랜잭션은 짧게 닫고, 쓰기는 한 명씩입니다. 이 셋만 지키면 WAL은 로컬 앱의 기본값입니다.'],
+        code: ['wal-pitfalls.sql', 26, 37, [27, 28, 29, 34, 35, 36, 37]],
+        v: { ...IDLE, mode: 'wal', read: '동시', files: 3, np: 4, wal: 3, ck: 0 }, show: [...WALS, 'nfs', 'wLink'], tags: ['nfs', 'wal', 'mode'], spot: 'shm', flows: [...READS, 'append'],
+        say: { mode: 'journal_mode = wal' },
+        board: { h: '권장 초기화 (로컬 앱)', l: 'journal_mode = <span class="hi">WAL</span>\nsynchronous  = NORMAL\nbusy_timeout = 5000\nforeign_keys = ON' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

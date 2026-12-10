@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lambda vs Kappa 아키텍처 · Data Engineering</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Data Engineering IV-2-2. Lambda vs Kappa 아키텍처 — 두 강(batch + speed) vs 한 강(stream + replay) */
+(() => {
+  const { P, el, box, faceText, server, cyl, link, mover } = ISO;
+
+  // 기존 챕터의 코드 (data-engineering/part4/IV-2-2.html 에서 그대로. 고친 줄: lambda_dau.py 6, kappa_dau.py 13)
+  const CODE = {
+    "lambda_dau.py": ["# Lambda 아키텍처 — 두 path 동일 로직 두 번 작성","# (1) Batch path: PySpark — 매 1시간 전체 재집계","from pyspark.sql import SparkSession, functions as F","","spark = SparkSession.builder.appName(\"dau-batch\").getOrCreate()","events = spark.read.option(\"basePath\", \"s3://events\").parquet(\"s3://events/dt=2026-05-07\")","dau_batch = (events","    .filter(\"event_type = 'login'\")","    .groupBy(\"dt\")","    .agg(F.countDistinct(\"user_id\").alias(\"dau\")))","dau_batch.write.mode(\"overwrite\").parquet(\"s3://serving/dau_batch\")","# 강점: 정확 / 약점: 1시간 지연","","# (2) Speed path: Flink Python — 실시간 근사 카운트","from pyflink.datastream import StreamExecutionEnvironment","env = StreamExecutionEnvironment.get_execution_environment()","stream = env.add_source(kafka_consumer(\"events\"))","dau_speed = (stream","    .filter(lambda e: e[\"type\"] == \"login\")","    .key_by(lambda e: e[\"dt\"])","    .process(HyperLogLogCountFn()))   # 근사 distinct","dau_speed.add_sink(redis_sink(\"dau_today\"))","","# (3) Serving merge — 두 결과 합쳐 응답","#   응답 = dau_batch[어제까지] + dau_speed[오늘 진행]","# ⚠ 같은 로직(distinct user count)을 Spark+Flink 두 번"],
+    "kappa_dau.py": ["# Kappa 아키텍처 — 단일 stream job, 재처리는 replay","# Kafka 보존 30일+ → 과거 이벤트도 stream 으로 다시 흐름","from pyflink.datastream import StreamExecutionEnvironment","from pyflink.common import WatermarkStrategy","","env = StreamExecutionEnvironment.get_execution_environment()","env.enable_checkpointing(60_000)            # 1분 체크포인트","","# Kafka source — offset 옵션이 핵심","kafka = KafkaSource.builder() \\","    .set_bootstrap_servers(\"kafka:9092\") \\","    .set_topics(\"events\") \\","    .set_starting_offsets(KafkaOffsetsInitializer.earliest()) \\","    .build()                                # ← earliest = replay","","stream = env.from_source(kafka, WatermarkStrategy.no_watermarks(), \"src\")","dau = (stream","    .filter(lambda e: e[\"type\"] == \"login\")","    .key_by(lambda e: e[\"dt\"])","    .process(ExactDistinctCountFn()))       # RocksDB 상태","dau.sink_to(iceberg_sink(\"warehouse.dau\"))  # 한 곳에 적재","env.execute(\"dau-kappa\")","","# 재처리 시나리오 (Lambda 처럼 Spark 따로 안 짬)","# 1) v2 잡을 새로 띄우고 offset=earliest 부터 처리","# 2) 따라잡으면 serving table 을 v1 → v2 로 swap","# 3) v1 잡 종료. 끝."],
+    "contrast.yml": ["# Lambda vs Kappa — 4 차원 비교","","code_duplication:","  lambda: \"Spark + Flink 2벌 (같은 로직 두 번)\"","  kappa:  \"Flink 1벌 (단일 코드베이스)\"","","result_consistency:","  lambda: \"Batch ≠ Speed 머지 시점 차로 일시 불일치\"","  kappa:  \"단일 stream → 항상 일관\"","","infrastructure:","  lambda: \"Spark cluster + Flink cluster + Serving merge\"","  kappa:  \"Flink + Kafka(장기 보존, 디스크 ↑)\"","","reprocessing:","  lambda: \"Batch job 재실행 (정확하지만 느림)\"","  kappa:  \"Kafka offset=0 replay → 따라잡기\"","","# ─────────────────────────────────────────────","# 한 줄 요약","# Lambda: \"정확함을 위해 복잡함을 산다\"","# Kappa : \"단순함을 위해 Kafka 보존료를 낸다\""],
+    "decision.yml": ["# 의사결정 — 어느 걸 고를까","","choose_lambda_when:","  - \"재무/규제 보고서, 1원도 틀리면 안 된다\"","  - \"야간 재계산으로 매일 수백 TB 다시 돌린다\"","  - \"Spark/Hadoop 자산이 이미 깊게 깔렸다\"","  - \"ML 재학습 (Petabyte 배치 + 실시간 피처)\"","","choose_kappa_when:","  - \"최신성이 정확도만큼 중요하다\"","  - \"팀 사이즈가 작아 코드 한 벌이 절실하다\"","  - \"Kafka 운영 + 30일+ 보존이 가능하다\"","  - \"Event Sourcing 사상으로 시스템을 짠다\"","","# 2026 실무 트렌드 — Streaming Lakehouse","best_of_both:","  pattern: \"Flink + Iceberg + Kafka 장기 보존\"","  flow:","    - \"stream 으로 처리하고 Iceberg 테이블에 적재\"","    - \"배치 쿼리도 동일 Iceberg 테이블에서\"","    - \"사실상 한 강이지만 두 view 를 본다\"","","# 결정 트리 한 줄","#   정확도 ≫ 단순성  ─▶ Lambda","#   단순성 ≫ 운영비  ─▶ Kappa","#   둘 다 원하면     ─▶ Streaming Lakehouse"],
+  };
+
+  // 세계 좌표: Kafka events 테이프(왼쪽 위) → 가운데 줄 y=0 은 stream(Flink), 뒤 줄 y=-130 은 batch(Spark) 또는 v2 잡 → 오른쪽 아래 DAU 화면
+  const TAPE_X0 = -226, CELL = 16, NC = 10;
+  const BY = -170;
+  const R = {
+    rawIn: [[-145, -14], [-145, BY], [-60, BY]],
+    batch: [[-10, BY], [170, BY]],
+    bserve: [[220, BY], [275, BY], [275, -25]],
+    speed: [[-60, 0], [250, 0]],
+    out: [[300, 0], [350, 0]],
+    kappa: [[-60, 0], [350, 0]],
+    replay: [[TAPE_X0, -14], [TAPE_X0, BY], [120, BY]],
+    v2out: [[180, BY], [380, BY], [380, -30]],
+    bq: [[150, -25], [150, BY]],
+  };
+  const Z = { code: null, eng: null, acc: null, rp: 0 };
+  const S = (o) => ({ ...Z, ...o });
+  const LAM = { code: 2, eng: 2 };
+  const KAP = { code: 1, eng: 1 };
+  const LAMBDA = ['tape', 'raw', 'spark', 'bview', 'flink', 'redis', 'serv', 'dash', 'lRaw', 'lBatch', 'lSpeed', 'lOut'];
+  const KAPPA = ['tape', 'flink', 'ice', 'dash', 'lKappa', 'gBatch'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Data Engineering', topicId: 'data-engineering', part: 'Part IV 통합 & Streaming', id: 'IV-2-2', kick: 'Part IV · 통합 & Streaming · 챕터 4 / 4',
+      title: 'Lambda vs Kappa 아키텍처', sub: '같은 DAU를 두 강으로 셀까, 한 강으로 셀까.',
+      chips: ['실무'], back: '../index.html', old: '../part4/IV-2-2.html', next: './V-1-1.html',
+    },
+    hud: [
+      { k: 'code', label: '같은 로직 코드', fmt: (v) => Math.round(v) + '<small>벌</small>', tone: (v) => (v > 1.5 ? 'bad' : 'good') },
+      { k: 'eng', label: '처리 클러스터', fmt: (v) => Math.round(v) + '<small>종</small>', tone: (v) => (v > 1.5 ? 'bad' : 'good') },
+      { k: 'acc', label: '오늘 DAU 값', fmt: (v) => v },
+    ],
+    init: S({}),
+    viewBox: [-330, -225, 880, 465],
+    boardPos: 'bl',
+    legend: [['#d9ccf4', 'Kafka · Iceberg'], ['#c2d5f7', 'S3 · Spark'], ['#c5e9b7', 'Flink'], ['#a3e1d5', 'Redis'], ['#fde0a8', 'DAU 응답'], ['#e6e6e1', 'serving merge']],
+    code: CODE,
+    learn: [['Lambda의 batch·speed·serving 세 층', 3], ['Kappa의 단일 stream과 replay 재처리', 7], ['코드·일관성·인프라·재처리 네 축 비교', 9], ['상황별 선택과 Streaming Lakehouse', 11]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const G = (id, cls) => node(id, el('g', { class: 'n ' + (cls || '') }, L.link));
+      link(G('lRaw'), R.rawIn); link(G('lBatch'), [...R.batch, ...R.bserve]); link(G('lSpeed'), R.speed); link(G('lOut'), R.out);
+      link(G('lKappa'), R.kappa); link(G('lReplay'), R.replay); link(G('pv2'), R.v2out); link(G('lBq'), R.bq, 'dash');
+
+      spot('batch', [80, BY], 150); spot('speed', [100, 0], 130); spot('serv', [300, 0], 80); spot('tape', [-150, 0], 100);
+      spot('flink', [30, 0], 60); spot('ice', [150, 0], 56); spot('v2', [60, BY], 110); spot('all', [90, -60], 230);
+
+      // Kafka events 테이프 (왼쪽이 오래된 것)
+      const tape = node('tape', el('g', { class: 'n' }, L.node));
+      box(tape, { x: TAPE_X0 - 6, y: -16, w: NC * CELL + 12, d: 32, h: 4, tone: 'mute' });
+      for (let k = 0; k < NC; k++) box(tape, { x: TAPE_X0 + k * CELL, y: -11, w: 13, d: 22, h: 12, z: 4, tone: 'db', noShadow: true });
+      faceText(tape, { at: [TAPE_X0, 16, 1], face: 'left', text: 'Kafka events', size: 8 });
+      // replay 읽는 위치 (v2 잡)
+      const ptr = mover(L.node);
+      node('ptr', ptr.outer); ptr.outer.classList.add('n');
+      box(ptr, { x: TAPE_X0 + 4, y: -18, w: 3, d: 3, h: 40, noShadow: true, tone: 'mute' });
+      box(ptr, { x: TAPE_X0 + 7, y: -18, w: 14, d: 3, h: 10, z: 30, noShadow: true, tone: 'ok' });
+
+      // Batch layer (뒤 줄)
+      const raw = node('raw', box(L.node, { x: -60, y: BY - 25, w: 50, d: 50, h: 26, tone: 'app' }));
+      faceText(raw, { at: [-56, BY + 25, 8], face: 'left', text: 'S3 raw', size: 9 });
+      const spark = node('spark', el('g', { class: 'n' }, L.node));
+      box(spark, { x: 26, y: BY - 32, w: 108, d: 64, h: 5, tone: 'mute' });
+      for (let i = 0; i < 3; i++) server(spark, { x: 34 + i * 33, y: BY - 22, w: 26, d: 44, h: 40, tone: 'app' });
+      const bview = node('bview', box(L.node, { x: 170, y: BY - 25, w: 50, d: 50, h: 26, tone: 'app' }));
+      faceText(bview, { at: [173, BY + 25, 8], face: 'left', text: 'dau_batch', size: 8.5 });
+      const gb = node('gBatch', el('g', { class: 'n ghost' }, L.node));
+      box(gb, { x: -60, y: BY - 25, w: 50, d: 50, h: 26, dash: true });
+      box(gb, { x: 26, y: BY - 32, w: 108, d: 64, h: 40, dash: true });
+      box(gb, { x: 170, y: BY - 25, w: 50, d: 50, h: 26, dash: true });
+      // v2 잡 + v2 테이블 (뒤 줄을 다시 쓴다), 배치 쿼리
+      const v2 = node('v2', server(L.node, { x: 0, y: BY - 30, w: 60, d: 60, h: 50, tone: 'ok' }));
+      faceText(v2, { at: [4, BY + 30, 8], face: 'left', text: 'Flink v2', size: 10 });
+      const ice2 = node('ice2', box(L.node, { x: 120, y: BY - 25, w: 60, d: 50, h: 34, tone: 'db' }));
+      faceText(ice2, { at: [124, BY + 25, 10], face: 'left', text: 'dau v2', size: 10 });
+      const bq = node('bq', box(L.node, { x: 120, y: BY - 30, w: 60, d: 30, h: 30, tone: 'app' }));
+      faceText(bq, { at: [124, BY, 10], face: 'left', text: '배치 SQL', size: 10 });
+
+      // Stream 줄 (가운데)
+      const flink = node('flink', server(L.node, { x: 0, y: -30, w: 60, d: 60, h: 50, tone: 'ok' }));
+      faceText(flink, { at: [4, 30, 8], face: 'left', text: 'Flink', size: 10 });
+      node('redis', cyl(L.node, { x: 150, y: 0, r: 26, h: 40, tone: 'cache' }));
+      const ice = node('ice', box(L.node, { x: 120, y: -25, w: 60, d: 50, h: 34, tone: 'db' }));
+      faceText(ice, { at: [124, 25, 10], face: 'left', text: 'Iceberg', size: 10 });
+      const serv = node('serv', box(L.node, { x: 250, y: -25, w: 50, d: 50, h: 30, tone: 'mute' }));
+      faceText(serv, { at: [254, 25, 9], face: 'left', text: 'merge', size: 10 });
+      const dash = node('dash', box(L.node, { x: 350, y: -25, w: 50, d: 50, h: 36, tone: 'user' }));
+      faceText(dash, { at: [356, 25, 12], face: 'left', text: 'DAU', size: 13 });
+
+      // 꼬리표
+      tag('batchT', { at: [80, BY - 32, 45], text: 'Batch layer · 정확 · 느림', dx: 40, dy: -40, tone: 'mono' });
+      tag('speedT', { at: [60, 0, 50], text: 'Speed layer · 빠름 · 근사', dx: 60, dy: -50, tone: 'mono' });
+      tag('servT', { at: [275, 25, 30], text: 'Serving layer', dx: -60, dy: 60 });
+      tag('rawT', { at: [-35, BY - 25, 26], text: 's3://events/dt=2026-05-07', dx: -90, dy: -20, tone: 'mono' });
+      tag('cdT', { at: [80, BY - 32, 45], text: 'countDistinct(user_id)', dx: 70, dy: -40, tone: 'mono' });
+      tag('lagT', { at: [195, BY + 25, 13], text: '최대 1시간 늦음', dx: 140, dy: -40, hand: true, tone: 'bad' });
+      tag('hllT', { at: [30, 0, 50], text: 'HyperLogLog', dx: -60, dy: -46, tone: 'mono' });
+      tag('redisT', { at: [150, 0, 40], text: 'Redis dau_today', dx: 40, dy: -50, tone: 'mono' });
+      tag('approxT', { at: [150, 26, 10], text: '빠르지만 근사', dx: -40, dy: 60, hand: true, tone: 'bad' });
+      tag('mergeT', { at: [275, -25, 30], text: '어제까지 batch + 오늘 speed', dx: 70, dy: -40, tone: 'mono' });
+      tag('twoT', { at: [80, BY / 2, 0], text: '같은 로직 × 2', dx: 150, dy: -150, hand: true, tone: 'bad' });
+      tag('keepT', { at: [TAPE_X0 + 80, -16, 16], text: '30일+ 보존', dx: 20, dy: -40, tone: 'brand' });
+      tag('goneT', { at: [80, BY - 32, 40], text: 'batch path 없음', dx: 60, dy: -30, tone: 'mute' });
+      tag('earlyT', { at: [TAPE_X0 + 6, 16, 4], text: 'earliest', dx: -20, dy: 40, tone: 'brand mono' });
+      tag('lateT', { at: [TAPE_X0 + NC * CELL, -16, 16], text: 'latest', dx: 30, dy: -40, tone: 'mono' });
+      tag('ckptT', { at: [30, 30, 10], text: '체크포인트 1분', dx: -60, dy: 50, tone: 'mono' });
+      tag('rocksT', { at: [30, 0, 50], text: 'RocksDB: user 집합', dx: -40, dy: -50, tone: 'mono' });
+      tag('iceT', { at: [150, -25, 34], text: 'warehouse.dau', dx: 50, dy: -50, tone: 'mono' });
+      tag('noMergeT', { at: [275, 0, 0], text: 'merge 단계 없음', dx: 40, dy: 50, hand: true, tone: 'brand' });
+      tag('v2T', { at: [30, BY - 30, 50], text: 'v2 · offset=earliest', dx: -30, dy: -36, tone: 'brand mono' });
+      tag('catchT', { at: [TAPE_X0 + NC * CELL, -16, 16], text: '따라잡음', dx: 30, dy: -40, hand: true, tone: 'brand' });
+      tag('swapT', { at: [380, -80, 0], text: 'swap v1 → v2', dx: 80, dy: -30, tone: 'brand' });
+      tag('lamCodeT', { at: [80, BY - 32, 40], text: 'Lambda: Spark + Flink 2벌', dx: 60, dy: -30, tone: 'bad' });
+      tag('kapCodeT', { at: [30, 30, 10], text: 'Kappa: Flink 1벌', dx: -60, dy: 50, tone: 'brand' });
+      tag('oneTruthT', { at: [150, 25, 20], text: '단일 진실', dx: 60, dy: 60, hand: true, tone: 'brand' });
+      tag('diskT', { at: [TAPE_X0 + 80, -16, 16], text: 'Kafka 디스크 ↑', dx: 20, dy: -40, tone: 'bad' });
+      tag('clusT', { at: [80, BY - 32, 40], text: 'Spark + Flink 클러스터 2종', dx: 60, dy: -30, tone: 'bad' });
+      tag('lamPick', { at: [80, BY - 32, 40], text: '정확도 우선 → Lambda', dx: 60, dy: -30, tone: 'mono' });
+      tag('kapPick', { at: [30, 30, 10], text: '단순성 · 최신성 → Kappa', dx: 110, dy: 70, tone: 'brand mono' });
+      tag('bqT', { at: [150, BY - 30, 30], text: '배치 쿼리도 같은 테이블', dx: 60, dy: -30, tone: 'brand' });
+      tag('twoViewT', { at: [380, 0, 44], text: '한 강, 두 view', dx: 30, dy: -60, hand: true, tone: 'brand' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        raw: { path: R.rawIn, rate: 0.6, speed: 160, tone: 'db' },
+        batch: { path: R.batch, rate: 0.25, speed: 70, tone: 'app', size: 14 },
+        bserve: { path: R.bserve, rate: 0.25, speed: 90, tone: 'app', size: 12 },
+        speed: { path: R.speed, rate: 1.6, speed: 260, tone: 'ok', size: 7 },
+        out: { path: R.out, rate: 0.9, speed: 160, tone: 'user' },
+        kappa: { path: R.kappa, rate: 1.4, speed: 260, tone: 'ok', size: 8 },
+        replay: { path: R.replay, rate: 2.2, speed: 300, tone: 'ok', size: 8 },
+        v2out: { path: R.v2out, rate: 0.9, speed: 200, tone: 'user' },
+        bq: { path: R.bq.slice().reverse(), rate: 0.6, speed: 120, tone: 'app', back: true, backTone: 'db' },
+      });
+
+      return {
+        draw(v) { ptr.to(v.rp * (NC - 1) * CELL, 0, 0); },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: 'Lambda', title: 'Lambda: 같은 이벤트를 두 갈래로 흘린다',
+        body: ['Nathan Marz가 제안한 Lambda 아키텍처는 같은 raw 이벤트를 두 path로 흘립니다. <b>Batch layer</b>는 느리지만 정확한 결과를, Speed layer는 빠른 실시간 결과를 만들고, Serving layer가 둘을 합쳐 응답합니다.', '예제는 하루 순 방문자 수(DAU)를 셉니다. 같은 이벤트가 위쪽 Spark 줄과 아래쪽 Flink 줄로 나뉘어 흐릅니다.'],
+        code: ['lambda_dau.py', 1, 2, [1, 2]],
+        v: S({ ...LAM }), show: LAMBDA, tags: ['batchT', 'speedT', 'servT'], spot: 'all', flows: ['raw', 'batch', 'bserve', 'speed', 'out'],
+        board: null },
+      { g: '원리', nm: 'Batch', title: 'Batch: Spark가 하루치를 통째로 다시 센다',
+        body: ['Batch path는 PySpark입니다. s3://events/dt=2026-05-07 하루치 parquet를 통째로 읽고, login만 걸러 <b>countDistinct(user_id)</b>로 순 방문자를 정확히 셉니다. dt 파티션 폴더를 바로 읽으면 dt 컬럼이 빠지므로 basePath를 함께 줍니다.', '결과는 s3://serving/dau_batch에 덮어씁니다. 매시간 전체를 다시 집계하니 정확하지만, 결과가 최대 1시간 늦습니다.'],
+        code: ['lambda_dau.py', 3, 12, [6, 8, 10, 11, 12]],
+        v: S({ ...LAM }), show: LAMBDA, tags: ['rawT', 'cdT', 'lagT'], spot: 'batch', flows: ['raw', 'batch', 'bserve'],
+        board: { h: 'Batch layer', l: 'read   dt=2026-05-07 하루치\nfilter event_type = login\nagg    countDistinct(user_id)\n→ <span class="ok">정확</span> · <span class="bad">최대 1시간 지연</span>' } },
+      { g: '원리', nm: 'Speed', title: 'Speed: Flink가 실시간으로 근사치를 센다',
+        body: ['Speed path는 같은 이벤트를 Kafka에서 실시간으로 받습니다. Flink가 login만 걸러 <b>HyperLogLog</b>로 순 방문자를 근사로 세고, Redis의 dau_today에 바로 밀어 넣습니다.', '빠르지만 근사치입니다. 그리고 순 방문자 세기라는 같은 로직을 Spark와 Flink에 한 번씩, 두 번 짰습니다.'],
+        code: ['lambda_dau.py', 14, 22, [17, 19, 21, 22]],
+        v: S({ ...LAM, acc: '근사 (HLL)' }), show: LAMBDA, tags: ['hllT', 'redisT', 'approxT'], spot: 'speed', flows: ['speed'],
+        board: { h: 'Speed layer', l: 'source  Kafka "events"\nfilter  type = login\nprocess HyperLogLog → <span class="bad">근사</span>\nsink    Redis dau_today' } },
+      { g: '주의', nm: 'Serving merge', title: 'Serving이 둘을 합치고, 코드는 두 벌이 된다',
+        body: ['응답은 어제까지는 batch 결과로, 오늘 진행분은 speed 결과로 만듭니다. 정확도와 신선도를 둘 다 챙기는 구조입니다.', '대가는 코드입니다. 같은 distinct user count를 <b>Spark와 Flink에 두 번</b> 짰기 때문에, 로직을 고칠 때마다 두 곳을 함께 고쳐야 합니다.'],
+        call: ['주의', 'Lambda는 정확함과 신선함을 얻는 대신, 같은 로직을 두 엔진에 따로 유지합니다.'],
+        code: ['lambda_dau.py', 24, 26, [25, 26]],
+        v: S({ ...LAM, acc: '근사 (HLL)' }), show: LAMBDA, tags: ['mergeT', 'twoT'], spot: 'serv', flows: ['raw', 'batch', 'bserve', 'speed', 'out'],
+        board: { h: '응답 만들기', l: 'dau_batch[어제까지]\n  + dau_speed[오늘 진행]\n코드  Spark + Flink = <span class="bad">2벌</span>' } },
+      { g: '해법', nm: 'Kappa', title: 'Kappa: 강을 하나만 남긴다',
+        body: ['Jay Kreps가 제안한 Kappa는 batch path를 없앱니다. Kafka에 이벤트를 <b>30일 이상</b> 길게 보관하고, 처리는 Flink 하나로만 합니다.', '과거 이벤트도 Kafka에 남아 있으니, 다시 계산해야 할 때는 stream으로 다시 흘리면 됩니다. 코드 한 벌, 인프라 한 세트로 끝납니다.'],
+        code: ['kappa_dau.py', 1, 2, [1, 2]],
+        v: S({ ...KAP }), show: KAPPA, tags: ['keepT', 'goneT'], spot: 'tape', flows: ['kappa'],
+        board: null },
+      { g: '해법', nm: 'earliest', title: '시작 offset 하나가 "처음부터 다시"를 정한다',
+        body: ['Flink 잡은 1분마다 체크포인트를 남겨, 장애가 나도 마지막 체크포인트부터 다시 시작합니다.', 'KafkaSource의 시작 offset이 핵심입니다. <b>KafkaOffsetsInitializer.earliest()</b>면 남아 있는 가장 오래된 이벤트부터, latest()면 지금부터 읽습니다. 이 한 줄이 replay 스위치입니다.'],
+        code: ['kappa_dau.py', 3, 16, [7, 13, 14, 16]],
+        v: S({ ...KAP }), show: [...KAPPA, 'ptr'], tags: ['earlyT', 'lateT', 'ckptT'], spot: 'tape', flows: ['kappa'],
+        board: { h: 'KafkaSource', l: 'set_starting_offsets(\n  KafkaOffsetsInitializer\n    .<span class="hi">earliest()</span>)   ← replay\nenable_checkpointing(60_000)' } },
+      { g: '해법', nm: '정확 · 한 곳', title: 'RocksDB 상태로 정확히 세고, Iceberg 한 곳에 쓴다',
+        body: ['Flink는 RocksDB 상태에 실제 user 집합을 들고 있어서 근사가 아니라 <b>정확한</b> distinct를 냅니다.', '결과는 Iceberg 테이블 warehouse.dau 하나에만 씁니다. 두 결과를 합치던 serving merge 단계가 사라졌습니다.'],
+        code: ['kappa_dau.py', 16, 22, [17, 20, 21]],
+        v: S({ ...KAP, acc: '정확' }), show: KAPPA, tags: ['rocksT', 'iceT', 'noMergeT'], spot: 'ice', flows: ['kappa'],
+        board: { h: 'Kappa 잡 하나', l: 'source  Kafka events\nstate   RocksDB (user 집합) → <span class="ok">정확</span>\nsink    Iceberg warehouse.dau' } },
+      { g: '결과', nm: 'replay', title: '로직을 바꾸면 v2 잡을 처음부터 다시 돌린다',
+        body: ['로직을 고쳐 다시 계산해야 하면 v2 잡을 새로 띄워 offset=earliest부터 처리합니다. Lambda처럼 Spark 재처리 코드를 따로 짤 필요가 없습니다.', 'v2가 최신 이벤트까지 <b>따라잡으면</b> serving 테이블을 v1에서 v2로 바꾸고(swap) v1 잡을 내립니다.'],
+        code: ['kappa_dau.py', 24, 27, [25, 26, 27]],
+        v: S({ ...KAP, acc: '정확' }), show: ['tape', 'flink', 'ice', 'dash', 'lKappa', 'ptr', 'v2', 'ice2', 'lReplay'], tags: ['v2T'], spot: 'v2', flows: ['kappa', 'replay'],
+        board: { h: '재처리 3단계', l: '1) v2 잡 · offset=earliest\n2) 따라잡으면 table swap\n3) v1 잡 종료' },
+        run: async (api) => {
+          await api.wait(300);
+          api.set({ rp: 1 }, 5200);
+          await api.wait(5400); if (!api.alive()) return;
+          api.show('catchT'); api.flow('replay', { rate: 0.6 });
+          await api.wait(700); if (!api.alive()) return;
+          api.node('pv2', true); api.flow('kappa', false); api.flow('v2out'); api.show('swapT');
+          await api.wait(800); if (!api.alive()) return;
+          api.node('flink', false); api.node('ice', false); api.node('lKappa', false);
+        } },
+      { g: '결과', nm: '코드 · 일관성', title: '비교 1: 코드 두 벌 대 한 벌, 진실 둘 대 하나',
+        body: ['같은 비즈니스 로직을 Lambda는 Spark와 Flink 두 엔진에, Kappa는 Flink 한 엔진에만 씁니다.', 'Lambda는 batch와 speed의 머지 시점이 달라 잠깐 값이 어긋날 수 있습니다. Kappa는 stream 하나가 <b>단일 진실</b>이라 늘 일관됩니다.'],
+        code: ['contrast.yml', 1, 9, [4, 5, 8, 9]],
+        v: S({ ...KAP, acc: '정확' }), show: KAPPA, tags: ['lamCodeT', 'kapCodeT', 'oneTruthT'], spot: 'all', flows: ['kappa'],
+        board: { h: 'Lambda → Kappa', cmp: [['코드', 2, 1, '벌'], ['결과 출처', 2, 1, '곳']] } },
+      { g: '결과', nm: '인프라 · 재처리', title: '비교 2: 클러스터 둘이냐, Kafka 디스크냐',
+        body: ['Lambda는 Spark cluster와 Flink cluster, serving merge를 함께 굴립니다. Kappa는 Flink 하나지만 Kafka에 이벤트를 길게 보관하느라 디스크가 늘어납니다. <b>어느 쪽도 공짜가 아닙니다</b>.', '재처리는 Lambda가 batch 잡을 다시 돌리고(정확하지만 느림), Kappa는 offset 0부터 replay해 따라잡습니다. 줄이면 Lambda는 정확함을 위해 복잡함을 사고, Kappa는 단순함을 위해 Kafka 보존료를 냅니다.'],
+        code: ['contrast.yml', 11, 22, [12, 13, 16, 17, 21, 22]],
+        v: S({ ...KAP, acc: '정확' }), show: KAPPA, tags: ['clusT', 'diskT'], spot: 'tape', flows: ['kappa'],
+        board: { h: 'Lambda → Kappa', cmp: [['클러스터', 2, 1, '종'], ['코드', 2, 1, '벌']] } },
+      { g: '정리', nm: '고르는 법', title: '정확도가 압도적이면 Lambda, 단순함이면 Kappa',
+        body: ['재무·규제 보고서처럼 1원도 틀리면 안 되거나, 야간에 매일 수백 TB를 다시 돌리거나, Spark·Hadoop 자산이 깊게 깔렸거나, ML 재학습처럼 페타바이트 배치와 실시간 피처가 함께 필요하면 <b>Lambda</b>가 맞습니다.', '최신성이 정확도만큼 중요하고, 팀이 작아 코드 한 벌이 절실하고, Kafka를 30일 이상 보존하며 운영할 수 있고, Event Sourcing으로 시스템을 짠다면 <b>Kappa</b>가 맞습니다.'],
+        code: ['decision.yml', 1, 13, [4, 5, 6, 7, 10, 11, 12, 13]],
+        v: S({ ...KAP, acc: '정확' }), show: KAPPA, tags: ['lamPick', 'kapPick'], spot: 'all', flows: ['kappa'],
+        board: { h: '고르는 기준', l: 'Lambda  재무·규제, 대량 야간 재계산,\n        Spark 자산, ML 재학습\nKappa   최신성, 작은 팀,\n        Kafka 30일+, Event Sourcing' } },
+      { g: '정리', nm: 'Lakehouse', title: '둘 다 원하면 Streaming Lakehouse',
+        body: ['Flink로 stream을 처리해 Iceberg 테이블에 적재하고, Kafka에는 이벤트를 길게 보관합니다. 배치 쿼리도 같은 Iceberg 테이블을 읽으니 <b>한 강이지만 두 view</b>를 봅니다.', '결정은 세 줄입니다. 정확도가 압도적이면 Lambda, 단순성이 압도적이면 Kappa, 둘 다 원하면 Streaming Lakehouse입니다.'],
+        call: ['정리', 'Lambda는 두 강, Kappa는 한 강입니다. 한 강 끝에 Iceberg를 두면 배치 쿼리도 같은 테이블에서 봅니다.'],
+        code: ['decision.yml', 15, 26, [17, 19, 20, 21, 24, 25, 26]],
+        v: S({ ...KAP, acc: '정확' }), show: ['tape', 'flink', 'ice', 'dash', 'lKappa', 'bq', 'lBq'], tags: ['bqT', 'twoViewT', 'keepT'], spot: 'ice', flows: ['kappa', 'bq'],
+        board: { h: '결정 트리', l: '정확도 ≫ 단순성 → Lambda\n단순성 ≫ 운영비 → Kappa\n둘 다 원하면\n  → <span class="hi">Streaming Lakehouse</span>' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
