@@ -38,7 +38,7 @@ const URL = `http://localhost:8766/${name}.html`;
         if (br && ov(vis[x].all, br)) res.push('설명 카드에 가림: ' + vis[x].t);
         const tb = document.querySelector('.stage .tools'); if (tb && ov(vis[x].r, tb.getBoundingClientRect())) res.push('다시보기·멈춤 단추에 가림: ' + vis[x].t);
         const r = vis[x].all;
-        if (r.left < st.left || r.right > st.right || r.top < st.top || r.bottom > st.bottom) res.push('무대 밖: ' + vis[x].t);
+        if (r.left < st.left || r.right > st.right || r.top < st.top || r.bottom > st.bottom) { const o = [['왼', st.left - r.left], ['오른', r.right - st.right], ['위', st.top - r.top], ['아래', r.bottom - st.bottom]].filter(([, v]) => v > 0).map(([k, v]) => k + ' ' + Math.ceil(v) + 'px').join(', '); res.push('무대 밖(' + o + '): ' + vis[x].t); }
       }
       // 설명 카드가 보이는 노드를 가리는지 (노드 bbox 와 카드가 30% 넘게 겹치면)
       if (br) for (const g of document.querySelectorAll('#svg .n:not(.off)')) {

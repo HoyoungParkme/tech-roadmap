@@ -93,4 +93,6 @@
 
 - 꺾쇠: meta.title·sub, 단계 title·nm 은 글자로 들어간다(`defineProps<T>` 그대로 써도 됨). learn·board `l`·code 해설처럼 HTML로 들어가는 칸에서는 `&lt;` 로 쓴다.
 - mover() 바깥 g 는 기본으로 class 'n' 이라 node 로 등록하면 켜고 끄기가 된다. 직접 만든 묶음 g 를 끄고 켜려면 class 'n' 을 꼭 준다.
+- paint·dashed 는 묶음 g 도 받는다: 안에 든 상자·원통·판을 모두 칠한다(바깥 묶음 하나만 node 로 등록해도 된다).
+- check.cjs 의 "무대 밖" 은 어느 쪽으로 몇 px 넘었는지 함께 찍는다(예: 무대 밖(오른 12px)).
 - 설명 카드 `l` 한 줄 안에서 공백 두 칸은 열 구분으로 쓰인다.
