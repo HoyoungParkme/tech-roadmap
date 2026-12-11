@@ -119,6 +119,7 @@
       set: (id, o) => { if (o) { pick(o).set(id, o); (o.front ? Fb : Ff).set(id, null); } else { Fb.set(id, null); Ff.set(id, null); } },
       clearAll: () => { Fb.clearAll(); Ff.clearAll(); },
       purge: () => { Fb.purge(); Ff.purge(); },
+      purgeShots: () => { Fb.purgeShots(); Ff.purgeShots(); },
       shoot: (o) => pick(o).shoot(o),
       tick: (dt) => { Fb.tick(dt); Ff.tick(dt); },
     };
@@ -255,6 +256,7 @@
       const changed = i !== cur || opts.force;
       for (const [f, [fill, dash]] of touched) { if (fill == null) f.removeAttribute('fill'); else f.setAttribute('fill', fill); f.classList.toggle('dash', dash); }
       touched.clear();
+      if (i !== cur) F.purgeShots(); // 앞 단계 run 이 쏜 패킷이 새 단계 화면에 남지 않게
       cur = i; token++;
       const s = C.steps[i];
       setScene(s, !!opts.instant);

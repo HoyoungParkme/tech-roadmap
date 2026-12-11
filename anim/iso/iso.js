@@ -254,8 +254,9 @@
       },
       clearAll() { for (const id in flows) flows[id].rate = 0; },
       purge() { while (live.length) live.pop().g.remove(); },
+      purgeShots() { for (let i = live.length - 1; i >= 0; i--) if (live[i].f.once) { const p = live[i]; p.g.remove(); live.splice(i, 1); if (p.done) p.done(); } }, // 한 번 쏜 패킷만 치운다
       shoot(o) { // 한 번만 보내는 패킷
-        const f = { ...o, m: measure(o.path), rate: 0 };
+        const f = { ...o, m: measure(o.path), rate: 0, once: true };
         return new Promise((res) => { const p = spawn(f, { done: res }); if (!p) res(); });
       },
       tick(dt) {
