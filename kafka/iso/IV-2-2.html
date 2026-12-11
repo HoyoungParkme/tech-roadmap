@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spring/FastAPI 통합 패턴 · Apache Kafka</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Kafka IV-2-2. Spring/FastAPI 통합 패턴
+   장면: 왼쪽 Spring Boot 앱(파랑) — 가운데 order-events 토픽(짙은 판, 파티션 3줄) — 오른쪽 FastAPI 앱(청록).
+   뒤쪽에 실패를 받는 DLQ 토픽, 앞쪽에 FastAPI 가 답하는 notifications 토픽과 HTTP 로 주문하는 사람.
+   오른쪽 뒤에는 PostgreSQL(보라)과 표 세 장(orders · outbox · processed_events), 그 사이에 Outbox Relay(회색). */
+(() => {
+  const { el, box, server, cyl, link, pawn, faceText, paint } = ISO;
+  const lab = (par, at, text, cls) => { const t = ISO.label(par, { at, text, cls: 'halo mono ' + (cls || ''), dy: -6 }); t._say = (s) => (t.textContent = s); return t; };
+
+  // 기존 챕터의 코드 (kafka/part4/IV-2-2.html — 주석 몇 줄만 고침, 줄 수 그대로)
+  const CODE = {
+    "spring-listener.java": ["// Spring Boot — @KafkaListener 로 Consumer 만들기","package com.example.order;","","import org.apache.kafka.clients.consumer.ConsumerRecord;","import org.springframework.kafka.annotation.KafkaListener;","import org.springframework.kafka.support.Acknowledgment;","import org.springframework.stereotype.Component;","import lombok.RequiredArgsConstructor;","import lombok.extern.slf4j.Slf4j;","","/** 주문 이벤트 Consumer — order-events 토픽 구독 */","@Slf4j","@Component","@RequiredArgsConstructor","public class OrderEventListener {","","    private final OrderService orderService;","","    /**","     * - groupId: 같은 그룹은 파티션을 나눠가진다","     * - containerFactory: ack-mode=MANUAL_IMMEDIATE 로 수동 커밋","     */","    @KafkaListener(","        topics = \"order-events\",","        groupId = \"order-processor\",","        containerFactory = \"kafkaListenerContainerFactory\"","    )","    public void onOrderEvent(","        ConsumerRecord<String, OrderEvent> record,","        Acknowledgment ack","    ) {","        OrderEvent event = record.value();","        log.info(\"수신: key={} partition={} offset={}\",","            record.key(), record.partition(), record.offset());","        try {","            orderService.handleOrder(event); // 비즈니스 로직","            ack.acknowledge();               // 성공해야 commit","        } catch (Exception e) {","            log.error(\"처리 실패 — offset 미커밋, 재시도됨\", e);","            throw e;","        }","    }","}","","// 핵심","// 1) @KafkaListener 한 줄이면 Consumer 끝","// 2) groupId 같은 인스턴스끼리 파티션 분할","// 3) ack.acknowledge() 호출해야 offset commit","// 4) 예외 시 재시도 — DefaultErrorHandler 기본 10회 시도 후 로그 남기고 건너뜀"],
+    "spring-template.java": ["// Spring Boot — KafkaTemplate 으로 메시지 발행","package com.example.order;","","import org.springframework.kafka.core.KafkaTemplate;","import org.springframework.kafka.support.SendResult;","import org.springframework.stereotype.Service;","import java.util.concurrent.CompletableFuture;","import lombok.RequiredArgsConstructor;","import lombok.extern.slf4j.Slf4j;","","/** 주문 이벤트 Producer — order-events 발행 */","@Slf4j","@Service","@RequiredArgsConstructor","public class OrderProducer {","","    private final KafkaTemplate<String, OrderEvent> kafkaTemplate;","    private static final String TOPIC = \"order-events\";","","    /**","     * 비동기 발행 + 콜백.","     * - send() 즉시 리턴 (논블로킹)","     * - key 지정 → 같은 key 는 같은 파티션 (순서 보장)","     */","    public void publish(OrderEvent event) {","        String key = event.getOrderId();","        CompletableFuture<SendResult<String, OrderEvent>> future =","            kafkaTemplate.send(TOPIC, key, event);","","        future.whenComplete((result, ex) -> {","            if (ex == null) {","                var meta = result.getRecordMetadata();","                log.info(\"발행 성공: partition={} offset={}\",","                    meta.partition(), meta.offset());","            } else {","                log.error(\"발행 실패 key={} — DLQ 로\", key, ex);","            }","        });","    }","","    /**","     * Kafka 트랜잭션 — transactionIdPrefix 설정 필요 (idempotence·acks=all 은 자동 적용).","     * DB 와 묶으려면 Outbox 패턴 (Step 4).","     */","    public void publishInTx(OrderEvent event) {","        kafkaTemplate.executeInTransaction(ops -> {","            ops.send(TOPIC, event.getOrderId(), event);","            return true;","        });","    }","}","","// 핵심","// 1) send() 는 비동기 — 즉시 리턴","// 2) key 지정 → 같은 파티션 → 순서 보장","// 3) whenComplete 콜백에서 성공/실패","// 4) DB 와 묶으려면 Outbox 필요 → Step 4"],
+    "fastapi-aiokafka.py": ["\"\"\"FastAPI + aiokafka 비동기 Producer / Consumer.","","파일: app/main.py","목적: Spring 이 보낸 order-events 를 받고 notifications 로 응답.","주요 의존성: fastapi, aiokafka, pydantic","\"\"\"","from contextlib import asynccontextmanager","import asyncio, json, logging","","from aiokafka import AIOKafkaConsumer, AIOKafkaProducer","from fastapi import FastAPI","from pydantic import BaseModel","","logger = logging.getLogger(\"kafka-app\")","BOOTSTRAP = \"kafka:9092\"","","","class OrderEvent(BaseModel):","    \"\"\"Spring 이 보내는 주문 이벤트 스키마.\"\"\"","    order_id: str","    amount: int","","","state = {\"producer\": None, \"task\": None, \"stop\": False}","","","async def _consume_loop(consumer, producer):","    \"\"\"order-events 를 비동기 polling 하면서 처리.\"\"\"","    async for msg in consumer:","        if state[\"stop\"]:","            break","        event = OrderEvent.model_validate_json(msg.value)","        logger.info(\"수신: key=%s offset=%s\", msg.key, msg.offset)","        result = {\"order_id\": event.order_id, \"ok\": True}","        await producer.send_and_wait(","            \"notifications\",","            key=event.order_id.encode(),","            value=json.dumps(result).encode(),","        )","","","@asynccontextmanager","async def lifespan(app: FastAPI):","    \"\"\"앱 시작/종료 시 Producer/Consumer 관리.\"\"\"","    producer = AIOKafkaProducer(bootstrap_servers=BOOTSTRAP)","    consumer = AIOKafkaConsumer(","        \"order-events\",","        bootstrap_servers=BOOTSTRAP,","        group_id=\"fastapi-order-consumer\",","        enable_auto_commit=True,  # 예제용. 유실이 싫으면 False + 처리 후 commit()","        auto_offset_reset=\"earliest\",","    )","    await producer.start()","    await consumer.start()","    state[\"producer\"] = producer","    state[\"task\"] = asyncio.create_task(_consume_loop(consumer, producer))","    try:","        yield","    finally:","        state[\"stop\"] = True","        await consumer.stop()","        await producer.stop()","","","app = FastAPI(lifespan=lifespan)","","","@app.post(\"/orders\")","async def create_order(event: OrderEvent):","    \"\"\"HTTP 요청 → order-events 토픽 발행.\"\"\"","    producer: AIOKafkaProducer = state[\"producer\"]","    await producer.send_and_wait(","        \"order-events\",","        key=event.order_id.encode(),","        value=event.model_dump_json().encode(),","    )","    return {\"published\": True, \"order_id\": event.order_id}","","# 핵심","# 1) FastAPI 비동기 → 반드시 aiokafka","# 2) lifespan 으로 시작/종료 묶음","# 3) consumer 루프는 별도 asyncio.Task","# 4) send_and_wait() 로 발행 + 응답 대기"],
+    "outbox.py": ["\"\"\"Outbox 패턴 — DB 트랜잭션과 Kafka 발행을 하나로 묶는다.","","파일: app/outbox.py","목적: orders + outbox INSERT 를 한 트랜잭션에 넣고,","      Relay 가 outbox 를 폴링해서 Kafka 로 발행한다.","주요 의존성: sqlalchemy, aiokafka","\"\"\"","import asyncio, json","from datetime import datetime","","from aiokafka import AIOKafkaProducer","from sqlalchemy import Column, Integer, String, DateTime, select, update, text","from sqlalchemy.ext.asyncio import AsyncSession","from sqlalchemy.orm import declarative_base","","Base = declarative_base()","","","class OutboxRow(Base):","    \"\"\"발행 대기 메시지를 담는 outbox 테이블.\"\"\"","    __tablename__ = \"outbox\"","    id = Column(Integer, primary_key=True, autoincrement=True)","    aggregate_id = Column(String, nullable=False, index=True)","    topic = Column(String, nullable=False)","    payload = Column(String, nullable=False)","    published_at = Column(DateTime, nullable=True)","    created_at = Column(DateTime, default=datetime.utcnow)","","","# ── Writer: 비즈니스 INSERT + outbox INSERT 를 같이 묶는다 ──","async def create_order_with_outbox(","    session: AsyncSession, order_id: str, amount: int",") -> None:","    \"\"\"주문 생성과 Kafka 발행을 한 트랜잭션으로 보장.","","    Side Effects:","        - orders 테이블 1행 INSERT","        - outbox 테이블 1행 INSERT (Relay 가 발행 대기)","    \"\"\"","    await session.execute(","        text(\"INSERT INTO orders(order_id, amount) VALUES (:i, :a)\"),","        {\"i\": order_id, \"a\": amount},","    )","    session.add(OutboxRow(","        aggregate_id=order_id,","        topic=\"order-events\",","        payload=json.dumps({\"order_id\": order_id, \"amount\": amount}),","    ))","    # commit 은 호출자가 (한 트랜잭션으로 둘 다 커밋/롤백)","","","# ── Relay: outbox 폴링 → Kafka 발행 → 발행 완료 표시 ──","async def relay_loop(session_factory, producer: AIOKafkaProducer):","    \"\"\"published_at IS NULL 행만 발행. 실패 시 다음 루프 재시도.\"\"\"","    while True:","        async with session_factory() as session:","            rows = (await session.execute(","                select(OutboxRow)","                .where(OutboxRow.published_at.is_(None))","                .order_by(OutboxRow.id)","                .limit(100)","            )).scalars().all()","","            for row in rows:","                try:","                    await producer.send_and_wait(","                        row.topic,","                        key=row.aggregate_id.encode(),","                        value=row.payload.encode(),","                    )","                    await session.execute(","                        update(OutboxRow)","                        .where(OutboxRow.id == row.id)","                        .values(published_at=datetime.utcnow())","                    )","                except Exception:","                    break  # 다음 루프에 재시도","            await session.commit()","        await asyncio.sleep(0.5)","","# 핵심","# 1) DB 트랜잭션 = \"발행 보장\" — 분산 tx 없이 원자성","# 2) Relay 가 outbox 를 읽어 Kafka 로 발행","# 3) Relay 실패해도 outbox 에 남아있어 재시도 안전","# 4) at-least-once → Consumer 멱등 필요 (Step 5)"],
+    "idempotent-consumer.py": ["\"\"\"멱등 Consumer — at-least-once 환경에서 안전한 메시지 처리.","","파일: app/idempotent_consumer.py","목적: 같은 event_id 가 두 번 와도 결과가 같도록 보장.","주요 의존성: aiokafka, sqlalchemy","\"\"\"","import json","from datetime import datetime","","from aiokafka import AIOKafkaConsumer, TopicPartition","from sqlalchemy import Column, String, DateTime, text","from sqlalchemy.exc import IntegrityError","from sqlalchemy.ext.asyncio import AsyncSession","from sqlalchemy.orm import declarative_base","","Base = declarative_base()","","","class ProcessedEvent(Base):","    \"\"\"이미 처리한 event_id 기록.","","    - event_id 에 UNIQUE 제약 → 중복 INSERT 차단","    - IntegrityError = \"이미 처리됨\" 으로 판단","    \"\"\"","    __tablename__ = \"processed_events\"","    event_id = Column(String, primary_key=True)","    topic = Column(String, nullable=False)","    processed_at = Column(DateTime, default=datetime.utcnow)","","","async def process_once(","    session: AsyncSession, event_id: str, topic: str, payload: dict",") -> bool:","    \"\"\"멱등 처리 — 이미 처리된 event_id 면 False.","","    Returns:","        True = 신규 처리, False = 중복 → skip","    \"\"\"","    try:","        session.add(ProcessedEvent(event_id=event_id, topic=topic))","        await session.flush()  # 여기서 IntegrityError 발생 가능","    except IntegrityError:","        await session.rollback()","        return False  # 이미 처리됨","","    # 비즈니스 처리 (같은 트랜잭션)","    await session.execute(","        text(\"UPDATE accounts SET balance = balance - :a WHERE user_id = :u\"),","        {\"a\": payload[\"amount\"], \"u\": payload[\"user_id\"]},","    )","    return True","","","async def consume_loop(consumer: AIOKafkaConsumer, session_factory) -> None:","    \"\"\"폴링 루프 — DB 커밋 후에만 offset 커밋.","","    순서가 핵심:","        ① 메시지 수신","        ② DB 트랜잭션 안에서 멱등 처리","        ③ DB commit","        ④ 마지막에 Kafka offset commit","    \"\"\"","    async for msg in consumer:","        event_id = (msg.headers and dict(msg.headers).get(\"event_id\", b\"\").decode()) \\","            or json.loads(msg.value).get(\"event_id\")","        payload = json.loads(msg.value)","","        async with session_factory() as session:","            try:","                processed = await process_once(","                    session, event_id, msg.topic, payload","                )","                await session.commit()  # ③ DB 커밋 먼저","            except Exception:","                await session.rollback()","                consumer.seek(TopicPartition(msg.topic, msg.partition), msg.offset)","                continue  # 커밋 없이 같은 offset 부터 다시 읽는다","        await consumer.commit()  # ④ Kafka offset commit","","# 핵심","# 1) event_id + UNIQUE = 가장 단순한 멱등","# 2) DB commit → Kafka offset commit 순서 사수","# 3) at-least-once 를 effectively-once 로 변환","# 4) Outbox(4) + 멱등(5) = 분산 시스템 안전망"],
+  };
+
+  // 세계 좌표
+  const SP = { x: -60, y: -35, w: 70, d: 70, h: 70 };        // Spring Boot 앱
+  const TP = { x: 80, y: -48, w: 250, d: 96, h: 12 };        // order-events
+  const FA = { x: 400, y: -35, w: 70, d: 70, h: 70 };        // FastAPI 앱
+  const DLQ = { x: 20, y: -230, w: 130, d: 36, h: 10 };     // 실패를 받는 토픽
+  const NT = { x: 180, y: 100, w: 180, d: 36, h: 10 };       // notifications
+  const DB = { x: 400, y: -260, r: 34, h: 64 };              // PostgreSQL
+  const RL = { x: 240, y: -260, w: 44, d: 44, h: 40 };       // Outbox Relay
+  const TB = { x: 450, ys: [-192, -162], w: 80, d: 26, h: 6 }; // 표 (orders · outbox 또는 processed_events)
+  const DBY = -238;                                          // DB ↔ Relay 가 오가는 줄
+  const CL = [560, 50];                                      // HTTP 로 주문하는 사람
+  const LANES = [-32, 0, 32];
+  const ZC = TP.h + 7;
+  const R = {
+    send: [[SP.x + SP.w, -24, 30], [TP.x, -32, 6], [TP.x + 170, -32, ZC]],
+    recv: [[TP.x + 60, 24, ZC], [TP.x, 24, 6], [SP.x + SP.w, 24, 30]],
+    dlq: [[SP.x + 35, SP.y, 50], [SP.x + 35, DLQ.y + 18, 0], [DLQ.x + 40, DLQ.y + 18, DLQ.h + 4]],
+    faIn: [[TP.x + TP.w - 60, 0, ZC], [TP.x + TP.w, 0, 6], [FA.x, 0, 30]],
+    http: [[CL[0], CL[1], 14], [CL[0], 20, 14], [FA.x + FA.w, 20, 30]],
+    faOut: [[FA.x, -20, 30], [TP.x + TP.w, -20, 6], [TP.x + TP.w - 40, -20, ZC]],
+    toNt: [[FA.x + 35, FA.y + FA.d, 20], [FA.x + 35, 118, 0], [NT.x + NT.w, 118, NT.h]],
+    ntSp: [[NT.x, 118, NT.h], [SP.x + 35, 118, 0], [SP.x + 35, SP.y + SP.d, 20]],
+    toDb: [[420, FA.y, 40], [420, -226, 14]],
+    dbRl: [[DB.x - DB.r, DBY, 10], [RL.x + RL.w, DBY, 10]],
+    rlTp: [[RL.x + 22, RL.y + RL.d, 10], [RL.x + 22, TP.y, TP.h], [RL.x + 22, -32, ZC]],
+  };
+
+  // 계기판: who(지금 보는 쪽), off(offset 커밋), guard(지금 쓰는 안전장치)
+  const SPR = ['sp', 'topic', 'spLink'];
+  const FAS = [...SPR, 'fa', 'faLink'];
+  const OBX = [...FAS, 'db', 'dbLink', 'tOrders', 'tOutbox'];
+  const IDM = [...FAS, 'db', 'dbLink', 'tProc'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Apache Kafka', topicId: 'kafka', part: 'Part Ⅳ. 생태계와 통합', id: 'IV-2-2', kick: 'Part Ⅳ. 생태계와 통합 · 챕터 4 / 4',
+      title: 'Spring/FastAPI 통합 패턴', sub: '앱 코드에서 Kafka를 붙이는 법과, DB와 함께 쓸 때 메시지를 잃거나 두 번 처리하지 않는 법.',
+      chips: ['실무'], back: '../index.html', old: '../part4/IV-2-2.html', next: './V-1-1.html',
+    },
+    hud: [
+      { k: 'who', label: '지금 보는 쪽' },
+      { k: 'off', label: 'offset 커밋', tone: (v) => (/그대로|유실/.test(v) ? 'bad' : '') },
+      { k: 'guard', label: '쓰는 안전장치' },
+    ],
+    init: { who: 'Spring 리스너', off: '-', guard: '수동 ack' },
+    viewBox: [-200, -200, 1000, 540],
+    boardPos: 'tr',
+    legend: [['#fde0a8', '메시지'], ['#c2d5f7', 'Spring Boot'], ['#a3e1d5', 'FastAPI'], ['#2c313b', 'Kafka 토픽'], ['#d9ccf4', 'DB'], ['#f8bdbd', '실패·중복']],
+    code: CODE,
+    learn: [['@KafkaListener와 수동 ack', 3], ['KafkaTemplate 발행과 콜백', 6], ['FastAPI와 aiokafka', 8], ['Outbox와 멱등 Consumer', 12]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const lg = (id) => node(id, el('g', { class: 'n' }, L.link));
+      link(lg('spLink'), [[SP.x + SP.w, 0], [TP.x, 0]]);
+      link(lg('faLink'), [[TP.x + TP.w, 0], [FA.x, 0]]);
+      link(lg('dlqLink'), R.dlq.map((p) => [p[0], p[1]]), 'soft');
+      link(lg('ntLink'), [[FA.x + 35, FA.y + FA.d], [FA.x + 35, 118], [NT.x + NT.w, 118]], 'soft');
+      link(lg('ntLink2'), [[NT.x, 118], [SP.x + 35, 118], [SP.x + 35, SP.y + SP.d]], 'soft');
+      link(lg('httpLink'), R.http.map((p) => [p[0], p[1]]), 'soft');
+      link(lg('dbLink'), R.toDb.map((p) => [p[0], p[1]]), 'soft');
+      link(lg('relayLink'), [[DB.x - DB.r, DBY], [RL.x + RL.w, DBY]], 'soft');
+      link(lg('relayLink2'), [[RL.x + 22, RL.y + RL.d], [RL.x + 22, TP.y]], 'soft');
+
+      spot('sp', [SP.x + 35, 0], 66); spot('topic', [TP.x + 125, 0], 120); spot('fa', [FA.x + 35, 0], 66);
+      spot('dlq', [DLQ.x + 65, DLQ.y + 18], 70); spot('nt', [NT.x + 90, 118], 90); spot('db', [DB.x + 60, -170], 110); spot('relay', [RL.x + 22, RL.y + 22], 44);
+
+      // Spring · 토픽 · FastAPI
+      const sp = node('sp', server(L.node, { ...SP, tone: 'app' }));
+      faceText(sp, { at: [SP.x + 8, SP.y + SP.d, 22], face: 'left', text: 'Spring Boot', size: 9, fit: SP.w - 12 });
+      const topic = node('topic', el('g', { class: 'n' }, L.node));
+      box(topic, { ...TP, tone: 'dark' });
+      faceText(topic, { at: [TP.x + 10, TP.y + TP.d, 3], face: 'left', text: 'order-events', size: 10, cls: 'light' });
+      LANES.forEach((y) => { for (let c = 0; c < 11; c++) box(topic, { x: TP.x + 10 + c * 21, y: y - 7, w: 15, d: 14, h: 7, z: TP.h, tone: 'user', noShadow: true }); });
+      const fa = node('fa', server(L.node, { ...FA, tone: 'cache' }));
+      faceText(fa, { at: [FA.x + 8, FA.y + FA.d, 22], face: 'left', text: 'FastAPI', size: 10 });
+
+      // DLQ · notifications
+      const dlq = node('dlq', box(L.node, { ...DLQ, tone: 'dark' }));
+      faceText(dlq, { at: [DLQ.x + 8, DLQ.y + DLQ.d, 2], face: 'left', text: 'order-events-dlq', size: 9, cls: 'light' });
+      const nt = node('nt', box(L.node, { ...NT, tone: 'dark' }));
+      faceText(nt, { at: [NT.x + 8, NT.y + NT.d, 2], face: 'left', text: 'notifications', size: 9, cls: 'light' });
+      node('client', pawn(el('g', { class: 'n' }, L.node), { x: CL[0], y: CL[1] }));
+
+      // DB · 표 · Relay
+      const db = node('db', cyl(L.node, { x: DB.x, y: DB.y, r: DB.r, h: DB.h, tone: 'db', bands: [0.5] }));
+      lab(db, [DB.x, DB.y, DB.h + 8], 'PostgreSQL');
+      const tbl = {};
+      [['tOrders', 'orders'], ['tOutbox', 'outbox'], ['tProc', 'processed_events']].forEach(([id, name], k) => {
+        const yy = k === 2 ? TB.ys[1] : TB.ys[k];
+        const b = node(id, box(L.node, { x: TB.x, y: yy, w: TB.w, d: TB.d, h: TB.h, tone: 'mute' }));
+        lab(b, [TB.x + TB.w / 2, yy + TB.d / 2, TB.h], name);
+        tbl[id] = b;
+      });
+      const rl = node('relayS', server(L.node, { ...RL, tone: 'mute' }));
+      lab(rl, [RL.x + 22, RL.y + 22, RL.h + 6], 'Relay');
+
+      // 꼬리표
+      tag('listen', { at: [SP.x + 35, SP.y, SP.h], text: '@KafkaListener(topics = "order-events")', dx: 30, dy: -50, tone: 'mono' });
+      tag('group', { at: [SP.x, SP.y + SP.d, 30], text: 'groupId = order-processor', dx: 10, dy: 70, tone: 'mono' });
+      tag('ack', { at: [SP.x + SP.w, 24, 40], text: 'ack.acknowledge() → 커밋 43', dx: 60, dy: 70, tone: 'brand mono' });
+      tag('err', { at: [SP.x + 35, 0, SP.h], text: 'handleOrder() 예외', dx: 40, dy: -50, tone: 'bad' });
+      tag('retry', { at: [SP.x, SP.y + SP.d, 30], text: '기본 10번 시도 후 건너뜀', dx: -20, dy: 70, hand: true, tone: 'bad' });
+      tag('key', { at: [SP.x + SP.w, -24, 30], text: 'key = order-1002', dx: 20, dy: -60, tone: 'mono' });
+      tag('p0', { at: [TP.x + 170, -32, ZC], text: '같은 key → 같은 파티션', dx: 40, dy: -50, hand: true, tone: 'brand' });
+      tag('meta', { at: [TP.x + 170, -32, ZC], text: 'p0 · offset 88 (예시)', dx: 40, dy: -50, tone: 'mono' });
+      tag('dlqT', { at: [DLQ.x + 40, DLQ.y, DLQ.h], text: 'ex != null → DLQ', dx: -60, dy: -40, tone: 'bad' });
+      tag('tx', { at: [SP.x + 35, SP.y, SP.h], text: 'executeInTransaction', dx: 30, dy: -50, tone: 'mono' });
+      tag('nodb', { at: [SP.x, SP.y + SP.d, 30], text: 'DB 와는 따로 커밋', dx: -20, dy: 70, tone: 'bad' });
+      tag('aio', { at: [FA.x + 35, FA.y, FA.h], text: 'AIOKafkaConsumer · Producer', dx: 30, dy: -50, tone: 'mono' });
+      tag('task', { at: [FA.x + FA.w, FA.y + 35, 40], text: 'consume 루프 = asyncio.Task', dx: 60, dy: 50, hand: true, tone: 'brand' });
+      tag('http', { at: [CL[0], CL[1], 30], text: 'POST /orders', dx: 40, dy: 20, tone: 'mono' });
+      tag('ntT', { at: [NT.x + 90, 118, NT.h], text: 'notifications → Spring', dx: -40, dy: 50, tone: 'mono' });
+      tag('one', { at: [TB.x, TB.ys[1] + TB.d, TB.h], text: 'orders + outbox 한 트랜잭션', dx: -20, dy: 60, tone: 'brand' });
+      tag('relayT', { at: [RL.x + 22, RL.y, RL.h], text: 'published_at IS NULL', dx: -150, dy: 0, tone: 'mono' });
+      tag('twice', { at: [RL.x + 22, TP.y, TP.h], text: '죽으면 한 번 더 보냄', dx: -110, dy: -10, tone: 'bad' });
+      tag('uniq', { at: [TB.x, TB.ys[1] + TB.d, TB.h], text: 'event_id PRIMARY KEY', dx: -20, dy: 60, tone: 'mono' });
+      tag('dup', { at: [DB.x - DB.r, DB.y, 30], text: 'e-A1 두 번째 → skip', dx: -80, dy: -40, tone: 'bad' });
+      tag('order', { at: [TB.x, TB.ys[1] + TB.d, TB.h], text: 'DB commit → offset commit', dx: -20, dy: 60, tone: 'brand mono' });
+      tag('seek', { at: [TP.x + TP.w - 60, 0, ZC], text: '실패하면 seek 로 되감기', dx: -40, dy: 70, tone: 'mono' });
+
+      Object.assign(FLOW, {
+        send: { path: R.send, rate: 1.0, speed: 180, tone: 'user' },
+        recv: { path: R.recv, rate: 0.8, speed: 180, tone: 'user' },
+        faIn: { path: R.faIn, rate: 0.8, speed: 180, tone: 'user' },
+        toNt: { path: [...R.toNt, ...R.ntSp.slice(1)], rate: 0.6, speed: 200, tone: 'ok' },
+        rlTp: { path: R.rlTp, rate: 0.8, speed: 160, tone: 'user' },
+      });
+
+      return {
+        sp, fa, tbl,
+        enter(s) {
+          paint(sp, 'app'); paint(fa, 'cache');
+          Object.keys(tbl).forEach((k) => paint(tbl[k], (s.tb && s.tb[k]) || 'mute'));
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '@KafkaListener', title: '어노테이션 한 줄로 컨슈머가 된다',
+        body: ['OrderEventListener는 @Component 빈이고 OrderService를 주입받습니다. 메서드에 <b>@KafkaListener</b>를 붙이면 Spring이 리스너 컨테이너를 만들고 poll 루프를 대신 돌립니다.', 'topics는 order-events, groupId는 order-processor입니다. 같은 groupId로 인스턴스를 늘리면 파티션을 나눠 맡습니다. containerFactory 쪽에서 ack-mode를 MANUAL_IMMEDIATE로 두어 커밋을 직접 합니다.'],
+        code: ['spring-listener.java', 11, 27, [13, 23, 24, 25, 26]],
+        v: { who: 'Spring 리스너', off: '-', guard: '수동 ack' }, show: SPR, tags: ['listen', 'group'], spot: 'sp', flows: ['recv'],
+        board: { h: '@KafkaListener', l: 'topics    order-events\ngroupId   order-processor\nack-mode  MANUAL_IMMEDIATE\n→ poll 루프는 Spring 이' } },
+      { g: '결과', nm: 'ack 커밋', title: '처리에 성공해야 offset을 커밋한다',
+        body: ['메서드는 ConsumerRecord와 Acknowledgment를 함께 받습니다. record에서 key, partition, offset을 꺼내 로그를 남깁니다.', 'handleOrder()가 끝난 뒤에야 ack.acknowledge()를 부릅니다. 이 순서라서 처리하지 않은 메시지의 <b>offset만 넘어가는</b> 일이 없습니다. 커밋하는 값은 다음에 읽을 위치라 42를 처리하면 43이 됩니다(번호는 예시).'],
+        code: ['spring-listener.java', 28, 37, [29, 30, 32, 36, 37]],
+        v: { who: 'Spring 리스너', off: '42 처리 중', guard: '수동 ack' }, show: SPR, tags: ['ack'], spot: 'sp', flows: [],
+        board: { h: '한 건 처리', l: '1) poll → offset 42\n2) handleOrder()  성공\n3) ack.acknowledge()\n→ 커밋 offset <span class="ok">43</span>' },
+        run: async (api) => {
+          api.hide('ack');
+          await api.wait(400);
+          await api.shoot({ path: R.recv, tone: 'user', speed: 200, front: true }); if (!api.alive()) return;
+          api.burst([SP.x + 35, 0, SP.h], 'ok');
+          await api.wait(500); if (!api.alive()) return;
+          api.set({ off: '43 커밋' }, 300); api.show('ack');
+        } },
+      { g: '주의', nm: '예외와 재시도', title: '예외가 나면 커밋하지 않고 다시 받는다',
+        body: ['handleOrder()가 예외를 던지면 ack가 불리지 않아 커밋 위치가 그대로 남고, 컨테이너가 같은 메시지를 다시 줍니다.', '다만 끝없이 다시 주지는 않습니다. Spring Kafka의 DefaultErrorHandler는 기본값으로 <b>10번 시도</b>(간격 0)한 뒤 로그를 남기고 그 레코드를 건너뜁니다. 버리지 않으려면 DeadLetterPublishingRecoverer로 DLT 토픽에 보냅니다.'],
+        call: ['주의', '재시도 횟수와 간격은 BackOff로 바꿉니다. 원인이 데이터라면 몇 번을 다시 해도 같으니, 결국 DLT로 빼야 합니다.'],
+        code: ['spring-listener.java', 38, 49, [38, 39, 40, 49]],
+        v: { who: 'Spring 리스너', off: '43 그대로', guard: 'DefaultErrorHandler' }, show: SPR, tags: ['err', 'retry'], spot: 'sp', flows: [],
+        board: { h: '예외가 나면', l: 'ack 안 부름 → 위치 그대로\n같은 메시지를 다시 받음\n기본 10번 시도 뒤\n→ 로그 남기고 <span class="bad">건너뜀</span>' },
+        run: async (api) => {
+          const { sp } = api.scene;
+          api.hide('err'); api.hide('retry');
+          await api.wait(300);
+          for (let k = 0; k < 2; k++) {
+            await api.shoot({ path: R.recv, tone: 'user', speed: 220, front: true }); if (!api.alive()) return;
+            api.burst([SP.x + 35, 0, SP.h]); ISO.paint(sp, 'bad'); api.show('err');
+            await api.wait(600); if (!api.alive()) return;
+            ISO.paint(sp, 'app');
+          }
+          api.show('retry');
+        } },
+      { g: '해법', nm: 'KafkaTemplate', title: 'key를 주고 send() 하면 파티션이 정해진다',
+        body: ['보낼 때는 KafkaTemplate<String, OrderEvent>를 주입받아 send(TOPIC, key, event)를 부릅니다. send()는 기다리지 않고 바로 CompletableFuture를 돌려줍니다. 메타데이터가 없거나 버퍼가 차면 max.block.ms까지 막힐 수는 있습니다.', 'orderId를 key로 주면 기본 파티셔너가 key 해시로 파티션을 고릅니다. 그래서 <b>같은 주문</b>의 이벤트는 늘 같은 파티션에 순서대로 쌓입니다.'],
+        code: ['spring-template.java', 15, 28, [17, 18, 26, 28]],
+        v: { who: 'Spring Producer', off: '-', guard: 'key = orderId' }, show: SPR, tags: ['key', 'p0'], spot: 'topic', flows: ['send'],
+        board: { h: 'key → 파티션 (예시)', l: 'order-1002 → <span class="hi">p0</span>\norder-1002 → <span class="hi">p0</span>\norder-1003 → p2\n→ 같은 key 는 같은 순서' } },
+      { g: '결과', nm: 'whenComplete', title: '콜백에서 성공과 실패를 가른다',
+        body: ['whenComplete의 result에서 RecordMetadata를 꺼내면 실제로 들어간 파티션과 offset을 압니다(partition 0, offset 88은 예시).', 'ex가 있으면 발행이 실패한 것입니다. 원본 코드는 로그만 남기므로 <b>DLQ로 보내는 코드</b>는 직접 넣어야 합니다. 같은 브로커 문제로 DLQ 발행도 실패할 수 있으니 로그와 알림을 함께 둡니다.'],
+        code: ['spring-template.java', 30, 38, [30, 31, 32, 35, 36]],
+        v: { who: 'Spring Producer', off: '-', guard: '콜백' }, show: [...SPR, 'dlq', 'dlqLink'], tags: ['meta', 'dlqT'], spot: 'dlq', flows: [],
+        board: { h: '콜백 결과', l: 'order-1002  <span class="ok">성공</span> p0 · 88\norder-1003  <span class="bad">실패</span> ex != null\n→ 로그 + DLQ 로' },
+        run: async (api) => {
+          api.hide('meta'); api.hide('dlqT');
+          await api.wait(300);
+          await api.shoot({ path: R.send, tone: 'user', speed: 200, front: true }); if (!api.alive()) return;
+          api.burst([TP.x + 170, -32, ZC], 'ok'); api.show('meta');
+          await api.wait(800); if (!api.alive()) return;
+          await api.shoot({ path: R.dlq, tone: 'bad', speed: 200, front: true }); if (!api.alive()) return;
+          api.burst([DLQ.x + 40, DLQ.y + 18, DLQ.h + 4]); api.show('dlqT');
+        } },
+      { g: '주의', nm: 'Kafka 트랜잭션', title: 'executeInTransaction은 Kafka 안에서만 원자적이다',
+        body: ['executeInTransaction 안의 send들은 함께 커밋되거나 함께 버려집니다. 쓰려면 ProducerFactory에 transactionIdPrefix를 줘야 하고, 그러면 idempotence와 acks=all은 자동으로 켜집니다.', '하지만 이 트랜잭션은 <b>DB를 모릅니다</b>. 주문을 DB에 저장하고 Kafka로 알리는 일을 하나로 묶으려면 뒤에 나올 Outbox가 필요합니다.'],
+        call: ['핵심', 'Kafka 트랜잭션과 DB 트랜잭션은 따로 커밋됩니다. 둘 사이에서 앱이 죽으면 한쪽만 남습니다.'],
+        code: ['spring-template.java', 41, 57, [42, 43, 46, 47, 57]],
+        v: { who: 'Spring Producer', off: '-', guard: 'Kafka 트랜잭션' }, show: SPR, tags: ['tx', 'nodb'], spot: 'sp', flows: ['send'],
+        board: { h: '함께 묶이는 범위', l: 'send A + send B    <span class="ok">함께</span>\nDB INSERT + send   <span class="bad">따로</span>\n→ DB 까지는 Outbox' } },
+      { g: '해법', nm: 'FastAPI lifespan', title: 'FastAPI는 aiokafka를 lifespan에 묶는다',
+        body: ['FastAPI는 비동기 프레임워크라 클라이언트도 aiokafka의 AIOKafkaProducer와 AIOKafkaConsumer를 씁니다. 동기 클라이언트를 async 함수 안에서 부르면 <b>이벤트 루프</b>가 멈춥니다.', 'lifespan에서 둘을 start()하고, consume 루프는 asyncio.Task로 따로 띄운 뒤 yield 합니다. 앱이 내려갈 때는 finally에서 stop()으로 정리합니다. group_id는 fastapi-order-consumer, auto_offset_reset은 earliest입니다.'],
+        code: ['fastapi-aiokafka.py', 42, 65, [45, 46, 49, 53, 54, 56, 61, 62]],
+        v: { who: 'FastAPI', off: '자동 커밋', guard: 'lifespan' }, show: FAS, tags: ['aio', 'task'], spot: 'fa', flows: ['faIn'],
+        board: { h: 'lifespan', l: 'start   producer · consumer\ntask    _consume_loop()\nyield   앱이 요청을 받음\nfinally consumer · producer stop' } },
+      { g: '결과', nm: '양방향 흐름', title: '받아서 notifications로, HTTP는 order-events로',
+        body: ['consume 루프는 async for로 한 건씩 꺼내 pydantic OrderEvent로 검증하고, 결과를 notifications 토픽에 send_and_wait로 보냅니다. Spring은 그 토픽을 구독해 결과를 받습니다.', 'POST /orders는 lifespan이 만든 producer를 꺼내 order-events로 바로 발행합니다. 이 예제는 enable_auto_commit=True라 처리 전에 offset이 커밋될 수 있으니, <b>유실이 싫으면</b> False로 두고 처리 뒤 commit()을 부릅니다.'],
+        code: ['fastapi-aiokafka.py', 27, 39, [29, 32, 35, 36]],
+        v: { who: 'FastAPI', off: '자동 커밋', guard: 'pydantic 검증' }, show: [...FAS, 'nt', 'ntLink', 'ntLink2', 'client', 'httpLink'], tags: ['http', 'ntT'], spot: 'fa', flows: ['faIn'],
+        board: { h: '두 경로', l: 'order-events → 검증\n  → notifications → Spring\nPOST /orders\n  → order-events' },
+        run: async (api) => {
+          api.hide('ntT');
+          await api.wait(300);
+          await api.shoot({ path: R.http, tone: 'user', speed: 220, front: true }); if (!api.alive()) return;
+          await api.shoot({ path: R.faOut, tone: 'user', speed: 220, front: true }); if (!api.alive()) return;
+          api.burst([TP.x + TP.w - 40, -20, ZC], 'ok');
+          await api.wait(300); if (!api.alive()) return;
+          await api.shoot({ path: R.toNt, tone: 'ok', speed: 220, front: true }); if (!api.alive()) return;
+          await api.shoot({ path: R.ntSp, tone: 'ok', speed: 220, front: true }); if (!api.alive()) return;
+          api.burst([SP.x + 35, SP.y + SP.d, 20], 'ok'); api.show('ntT');
+        } },
+      { g: '문제', nm: 'Outbox', title: 'DB 저장과 발행을 한 트랜잭션에 넣는다',
+        body: ['주문을 DB에 넣고 Kafka로도 알려야 합니다. 둘 사이에 분산 트랜잭션은 없어서, 하나만 성공하고 죽으면 DB와 토픽이 어긋납니다.', 'Outbox 패턴은 orders INSERT와 <b>outbox INSERT</b>를 같은 DB 트랜잭션에 넣습니다. 롤백되면 outbox 행도 사라지니, DB 커밋이 곧 발행 약속이 됩니다. published_at이 NULL인 행이 발행 대기입니다.'],
+        code: ['outbox.py', 19, 49, [21, 26, 40, 41, 44, 49]],
+        v: { who: 'FastAPI + DB', off: '-', guard: 'Outbox' }, show: OBX, tags: ['one'], spot: 'db', flows: [],
+        board: { h: '한 트랜잭션', l: 'INSERT orders   o-2002\nINSERT outbox   published_at NULL\nCOMMIT → 둘 다 <span class="ok">함께</span>' },
+        run: async (api) => {
+          const { tbl } = api.scene;
+          api.hide('one');
+          await api.wait(300);
+          await api.shoot({ path: R.toDb, tone: 'user', speed: 240, front: true }); if (!api.alive()) return;
+          ISO.paint(tbl.tOrders, 'user');
+          await api.shoot({ path: R.toDb, tone: 'user', speed: 240, front: true }); if (!api.alive()) return;
+          ISO.paint(tbl.tOutbox, 'user');
+          await api.wait(400); if (!api.alive()) return;
+          api.burst([DB.x, DB.y, DB.h], 'ok'); ISO.paint(tbl.tOrders, 'ok'); api.show('one');
+        } },
+      { g: '결과', nm: 'Relay', title: 'Relay가 outbox를 읽어 대신 발행한다',
+        body: ['Relay는 0.5초마다 published_at IS NULL인 행을 id 순서로 100건씩 읽습니다. aggregate_id를 key로 send_and_wait 하고, 성공하면 published_at을 채웁니다. 실패하면 break로 빠져 다음 루프에서 다시 합니다.', '발행은 됐는데 published_at을 커밋하기 전에 죽으면 같은 행을 <b>한 번 더</b> 보냅니다. 그래서 Outbox는 at-least-once이고, 받는 쪽이 멱등해야 합니다. 폴링 대신 Debezium으로 outbox 테이블의 변경을 읽는 방법도 많이 씁니다.'],
+        code: ['outbox.py', 52, 85, [57, 59, 60, 66, 71, 74, 77, 85]],
+        v: { who: 'Outbox Relay', off: '-', guard: 'at-least-once' }, tb: { tOrders: 'ok', tOutbox: 'user' }, show: [...OBX, 'relayS', 'relayLink', 'relayLink2'], tags: ['relayT', 'twice'], spot: 'relay', flows: [],
+        board: { h: 'Relay 한 바퀴', l: 'SELECT … published_at IS NULL\nsend_and_wait(key=aggregate_id)\nUPDATE published_at = now()\n→ 그 사이 죽으면 <span class="bad">다시 보냄</span>' },
+        run: async (api) => {
+          const { tbl } = api.scene;
+          api.hide('twice');
+          await api.wait(300);
+          await api.shoot({ path: R.dbRl, tone: 'user', speed: 220, front: true }); if (!api.alive()) return;
+          await api.shoot({ path: R.rlTp, tone: 'user', speed: 200, front: true }); if (!api.alive()) return;
+          api.burst([RL.x + 22, -32, ZC], 'ok');
+          await api.wait(400); if (!api.alive()) return;
+          ISO.paint(tbl.tOutbox, 'ok');
+          await api.wait(600); if (!api.alive()) return;
+          api.show('twice');
+        } },
+      { g: '해법', nm: '멱등 Consumer', title: '같은 event_id는 UNIQUE가 막는다',
+        body: ['processed_events 표는 event_id가 기본키입니다. 처리하기 전에 이 표에 INSERT 하고, flush()에서 IntegrityError가 나면 이미 처리한 메시지로 보고 건너뜁니다.', '신규라면 같은 트랜잭션 안에서 잔액을 차감합니다. 기록과 처리가 한 덩어리라 같은 이벤트가 두 번 와도 잔액은 <b>한 번만</b> 빠집니다.'],
+        code: ['idempotent-consumer.py', 19, 51, [22, 26, 40, 41, 42, 44, 47]],
+        v: { who: '멱등 Consumer', off: '-', guard: 'UNIQUE(event_id)' }, show: IDM, tags: ['uniq', 'dup'], spot: 'db', flows: [],
+        board: { h: 'processed_events', l: 'e-A1  INSERT → <span class="ok">처리</span>\ne-A1  INSERT → <span class="bad">UNIQUE 충돌</span>\n      → skip · 잔액 그대로' },
+        run: async (api) => {
+          const { tbl } = api.scene;
+          api.hide('dup');
+          await api.wait(300);
+          await api.shoot({ path: R.faIn, tone: 'user', speed: 220, front: true }); if (!api.alive()) return;
+          await api.shoot({ path: R.toDb, tone: 'user', speed: 240, front: true }); if (!api.alive()) return;
+          api.burst([DB.x, DB.y, DB.h], 'ok'); ISO.paint(tbl.tProc, 'ok');
+          await api.wait(600); if (!api.alive()) return;
+          await api.shoot({ path: R.faIn, tone: 'user', speed: 220, front: true }); if (!api.alive()) return;
+          await api.shoot({ path: R.toDb, tone: 'bad', speed: 240, front: true }); if (!api.alive()) return;
+          api.burst([DB.x, DB.y, DB.h]); api.show('dup');
+        } },
+      { g: '정리', nm: '커밋 순서', title: 'DB를 먼저 커밋하고 offset은 마지막에',
+        body: ['순서는 수신 → DB 트랜잭션 안에서 멱등 처리 → DB commit → Kafka offset commit입니다. 반대로 offset을 먼저 커밋하고 죽으면 그 메시지는 <b>잃어버립니다</b>.', '예외가 나면 롤백하고 seek로 그 offset에 되감은 뒤 커밋 없이 다시 읽습니다. 이 방식은 consumer를 enable_auto_commit=False로 만들어야 성립합니다. event_id는 헤더에 있으면 헤더(bytes라 decode)에서, 없으면 payload에서 꺼냅니다.'],
+        call: ['정리', 'Outbox로 보내는 쪽을, 멱등 처리로 받는 쪽을 지키면 at-least-once가 사실상 한 번 처리(effectively-once)가 됩니다.'],
+        code: ['idempotent-consumer.py', 54, 84, [64, 73, 75, 76, 77, 78, 82]],
+        v: { who: '멱등 Consumer', off: '대기', guard: 'auto commit 끔' }, tb: { tProc: 'ok' }, show: IDM, tags: ['order', 'seek'], spot: 'fa', flows: [],
+        board: { h: '커밋 순서', rows: [['순서', '하는 일'], ['①', '메시지 수신'], ['②', '멱등 처리 (DB tx)'], ['③', 'DB commit'], ['④', 'offset commit']], head: true },
+        run: async (api) => {
+          api.hide('order');
+          await api.wait(300);
+          await api.shoot({ path: R.faIn, tone: 'user', speed: 220, front: true }); if (!api.alive()) return;
+          await api.shoot({ path: R.toDb, tone: 'user', speed: 240, front: true }); if (!api.alive()) return;
+          api.burst([DB.x, DB.y, DB.h], 'ok'); api.set({ off: 'DB 커밋 뒤' }, 200);
+          await api.wait(700); if (!api.alive()) return;
+          api.burst([TP.x + TP.w - 60, 0, ZC], 'ok'); api.set({ off: '커밋 완료' }, 200); api.show('order');
+        } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
