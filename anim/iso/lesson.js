@@ -119,6 +119,7 @@
       set: (id, o) => { if (o) { pick(o).set(id, o); (o.front ? Fb : Ff).set(id, null); } else { Fb.set(id, null); Ff.set(id, null); } },
       clearAll: () => { Fb.clearAll(); Ff.clearAll(); },
       purge: () => { Fb.purge(); Ff.purge(); },
+      purgeShots: () => { Fb.purgeShots(); Ff.purgeShots(); },
       shoot: (o) => pick(o).shoot(o),
       tick: (dt) => { Fb.tick(dt); Ff.tick(dt); },
     };
@@ -134,7 +135,7 @@
         const off = hudOff.includes(k) || v[k] == null || Number.isNaN(v[k]);
         const t = off ? '—' : typeof v[k] === 'string' && typeof h.fmt !== 'function' ? esc(v[k]) : String((typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v)); // 글자 값은 그대로
         const vEl = hudEl[k].querySelector('.v');
-        if (vEl.innerHTML !== t) { vEl.innerHTML = t; vEl.classList.toggle('txt', /[가-힣]/.test(t.replace(/<[^>]+>/g, ''))); }
+        if (vEl.innerHTML !== t) { vEl.innerHTML = t; vEl.classList.toggle('txt', /[가-힣]/.test(t.replace(/<[^>]+>/g, ''))); vEl.style.fontSize = ''; if (vEl.scrollWidth > vEl.clientWidth + 1) vEl.style.fontSize = Math.max(12, parseFloat(getComputedStyle(vEl).fontSize) * vEl.clientWidth / vEl.scrollWidth).toFixed(1) + 'px'; } // 긴 값은 칸에 맞게 글자를 줄인다(최소 12px)
         const tn = !off && h.tone ? h.tone(v[k], v) : ''; // 끈 칸은 색도 끈다
         hudEl[k].classList.toggle('bad', tn === 'bad'); hudEl[k].classList.toggle('good', tn === 'good');
       }
@@ -243,9 +244,19 @@
       if (instant) V.jump(s.v || {}); else V.go(s.v || {}, 1300, now());
       if (instant) requestAnimationFrame(() => svg.classList.remove('instant'));
     }
+    // C.resetRun: true 면 run 안의 api.paint·api.dashed 로 바꾼 색·점선을 단계를 넘길 때 처음 모양으로 되돌린다
+    const touched = new Map();
+    function keep(g) {
+      if (!C.resetRun || !g) return;
+      const shapes = g._faces ? [g] : [...g.querySelectorAll('g')].filter((x) => x._faces);
+      for (const sh of shapes) for (const f of Object.values(sh._faces)) if (f && !touched.has(f)) touched.set(f, [f.getAttribute('fill'), f.classList.contains('dash')]);
+    }
     function go(i, opts = {}) {
       if (i < 0 || i >= C.steps.length) return;
       const changed = i !== cur || opts.force;
+      for (const [f, [fill, dash]] of touched) { if (fill == null) f.removeAttribute('fill'); else f.setAttribute('fill', fill); f.classList.toggle('dash', dash); }
+      touched.clear();
+      if (i !== cur) F.purgeShots(); // 앞 단계 run 이 쏜 패킷이 새 단계 화면에 남지 않게
       cur = i; token++;
       const s = C.steps[i];
       setScene(s, !!opts.instant);
@@ -271,8 +282,8 @@
         alive: () => my === token,
         step: C.steps[cur], index: cur, // 지금 단계 객체와 번호
         scene, // build() 가 돌려준 객체 (장면 손잡이)
-        paint: (id, tone) => { if (my === token) ISO.paint(N[id], tone); }, // 노드 다시 칠하기
-        dashed: (id, on, tone) => { if (my === token) ISO.dashed(N[id], on, tone); }, // 노드 점선↔실선
+        paint: (id, tone) => { if (my === token) { keep(N[id]); ISO.paint(N[id], tone); } }, // 노드 다시 칠하기
+        dashed: (id, on, tone) => { if (my === token) { keep(N[id]); ISO.dashed(N[id], on, tone); } }, // 노드 점선↔실선
         wait: (ms) => new Promise((r) => setTimeout(r, ms)),
         shoot: (o) => (my === token ? F.shoot(o) : Promise.resolve()),
         show: (id) => { if (my === token) { T[id].style.transitionDelay = '0ms'; T[id].classList.remove('off'); T[id]._fit(); } },

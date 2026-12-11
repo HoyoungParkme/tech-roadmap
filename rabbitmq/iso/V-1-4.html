@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sizing + Flow Control · RabbitMQ</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* RabbitMQ V-1-4. Sizing + Flow Control — 메모리 워터마크 · 디스크 여유선 · credit flow · 큐 종류 · 사이징 계산 */
+(() => {
+  const { el, box, pawn, link, faceText, label, paint, reshape } = ISO;
+
+  // 기존 챕터의 코드 (rabbitmq/part5/V-1-4.html 에서). 고친 줄: rabbitmq.conf (disk) 31, lazy_queue.py 31·32·43
+  const CODE = {
+    'rabbitmq.conf (watermark)': ["# rabbitmq.conf — 메모리 워터마크(백프레셔) 설정","#","# 핵심:","#   - 노드 메모리가 임계값을 넘으면 모든 publisher 연결을 block","#   - 소비가 따라잡아 메모리가 내려가면 자동으로 unblock","#   - 메시지를 버리지 않는다 (발행 속도만 늦춘다)","","# ── 상대값: RAM 대비 비율 (3.x 기본 0.4, 4.0+ 기본 0.6) ──","vm_memory_high_watermark.relative = 0.4","","# ── 절대값: 컨테이너/K8s 에서는 절대값을 권장 ──","#   cgroup 제한을 RabbitMQ 가 정확히 못 볼 때가 있어","#   OOM-Kill 을 피하려면 명시적 상한이 안전하다","# vm_memory_high_watermark.absolute = 2GB","","# ── paging 임계: 워터마크의 몇 %에서 디스크로 내보낼지 ──","#   기본 0.5 → watermark 의 50% 에서 page-out (3.x CQv1 전용)","vm_memory_high_watermark_paging_ratio = 0.5","","# ── 확인 명령 ──","#   rabbitmqctl status | grep -A5 memory","#   rabbitmq-diagnostics memory_breakdown","#   rabbitmq-diagnostics alarms   # 워터마크 알람 발생 여부","","# ── 운영 팁 ──","#   • blocked 연결은 Management UI Connections 탭에서 state=blocked","#   • 애플리케이션은 connection.blocked / unblocked 콜백을 구독","#   • 근본 해결은 \"소비자 증설\" 또는 \"발행 속도 제한\""],
+    'rabbitmq.conf (disk)': ["# rabbitmq.conf — 디스크 free limit(발행 차단) 설정","#","# 핵심:","#   - 데이터 디렉터리 디스크의 \"남은 여유 공간\"이 임계 미만이면","#     디스크 알람 → publisher block (메모리 워터마크와 동일 동작)","#   - durable queue / persistent message 는 결국 디스크에 쓰이므로","#     디스크가 꽉 차면 브로커 손상 → 이를 예방하는 안전장치","","# ── 절대값: 명시적 상한 (권장 시작점) ──","disk_free_limit.absolute = 2GB","","# ── 상대값: 노드 RAM 대비 배수 ──","#   1.0 = RAM 과 같은 크기의 여유를 항상 확보","#   2.0 = RAM 의 2배 (여유롭게)","# disk_free_limit.relative = 1.0","","# ── 확인 명령 ──","#   rabbitmq-diagnostics disk_free","#   rabbitmq-diagnostics alarms","#   df -h /var/lib/rabbitmq   # 실제 디스크 여유","","# ── 왜 기본 50MB 는 위험한가 ──","#   • persistent 메시지가 초당 수천 건이면 50MB 는 몇 초 만에 소진","#   • 알람이 늦게 떠서 이미 디스크가 꽉 찬 뒤 block → 복구 어려움","#   • 로그/definitions/mnesia 도 같은 디스크를 쓰면 더 빨리 참","","# ── 알람 대응 순서 ──","#   1) df -h 로 무엇이 차지하는지 확인 (로그? 큐 데이터?)","#   2) 소비자 증설로 큐를 비운다","#   3) 디스크 증설 (가장 확실)","#   4) 큐 상한(x-max-length)·TTL 로 쌓이는 양을 줄인다 (Step 4)"],
+    'flow_control.sh': ["#!/usr/bin/env bash","# flow_control.sh — credit-based flow control 관찰/진단","#","# 핵심:","#   - RabbitMQ 는 connection -> channel -> queue 사이를 credit 으로 연결","#   - 하위(느린 큐/소비자)가 credit 을 소진하면 상위가 자동으로 멈춤","#   - 채널/연결 state 가 \"flow\" 이면 스로틀 발동 중","","set -euo pipefail","","# ── 1) flow 상태인 연결 확인 ──","echo \"== connections in flow state ==\"","rabbitmqctl list_connections name state | grep flow || echo \"none\"","","# ── 2) flow 상태인 채널 확인 ──","echo \"== channels in flow state ==\"","rabbitmqctl list_channels name state messages_unacknowledged | grep flow || echo \"none\"","","# ── 3) 큐별 적체/소비 속도 확인 ──","echo \"== queue depth & rates ==\"","rabbitmqctl list_queues name messages messages_ready \\","  consumers message_bytes","","# ── 4) prefetch 진단 ──","#   prefetch 가 너무 크면 소비자 하나가 메시지를 독점 → 불균형","#   너무 작으면 왕복 지연으로 처리량 저하","echo \"== consumer prefetch ==\"","rabbitmqctl list_consumers queue_name prefetch_count ack_required","","# ── 해결 가이드 ──","#   • flow 가 지속 → 소비자 스케일 아웃 (consumers 늘리기)","#   • prefetch_count 조정: 처리시간이 짧으면 크게(100+), 길면 작게(1~10)","#   • 큐 병목이면 sharding / consistent-hash exchange 로 분산","#   • 발행 폭주가 원인이면 애플리케이션 rate limit 도입"],
+    'lazy_queue.py': ["\"\"\"","lazy_queue.py — lazy queue / Quorum queue 선언 예시","","핵심:","  - lazy queue: 메시지를 디스크 우선 저장 → RAM 절약 (대량 백로그)","  - Quorum queue: 디스크 우선 + Raft 복제 → 신규 설계 권장","  - 선택 기준: 큐 크기, 소비 속도, 내구성 요구","\"\"\"","import pika","","connection = pika.BlockingConnection(","    pika.ConnectionParameters(host=\"localhost\", port=5672)",")","channel = connection.channel()","","# ── 1) lazy queue (classic + x-queue-mode=lazy) ──","#   대량 적재 예상 큐에 지정 → 메모리 대신 디스크에 상주","channel.queue_declare(","    queue=\"orders.backlog\",","    durable=True,","    arguments={\"x-queue-mode\": \"lazy\"},",")","","# ── 2) Quorum queue (신규 설계 권장) ──","#   디스크 우선 + 복제(HA). x-queue-type 으로 지정","channel.queue_declare(","    queue=\"orders.quorum\",","    durable=True,   # Quorum 은 항상 durable","    arguments={","        \"x-queue-type\": \"quorum\",","        \"x-max-length\": 1000000,          # 큐 상한 (초과분은 앞에서부터 버림, DLX 있으면 dead-letter)","        \"x-delivery-limit\": 5,            # 재전달 5회 초과 시 버림 (DLX 있으면 dead-letter)","    },",")","","# ── 선택 가이드 ──────────────────────────────","#   기본(classic):  작은 큐 + 빠른 소비 + 최저 지연","#   lazy:           대량 백로그 + RAM 방어 (구버전 호환)","#   Quorum:         내구성/HA 필요 + 신규 설계 (권장 기본값)","#","# ── 주의 ──","#   • 3.12+ 에서 classic 큐는 사실상 lazy 처럼 동작","#   • x-queue-mode 는 3.12+ 에서 무시됨 (4.x 엔 lazy 모드 자체가 없음)","#   • lazy 는 소비 지연이 조금 늘고 디스크 I/O 가 커진다"],
+    'sizing_calc.py': ["\"\"\"","sizing_calc.py — RabbitMQ 용량 산정 계산기 (실무 견적용)","","핵심 공식:","  소비자 1개 처리율 = 동시 처리 건수 / 평균 처리시간(초)","  필요 소비자 수    = ceil(목표 처리량 / 소비자 1개 처리율)","  피크 메모리 요구  = 피크 큐 깊이 * 평균 메시지 크기","\"\"\"","import math","","","def per_consumer_rate(prefetch: int, process_ms: float) -> float:","    \"\"\"소비자 1개의 초당 처리량(msg/s)","","    Args:","        prefetch: basic_qos prefetch_count","        process_ms: 메시지 1건 평균 처리시간 (밀리초)","","    Returns:","        초당 처리 가능 메시지 수","    \"\"\"","    if process_ms <= 0:","        raise ValueError(\"process_ms must be > 0\")","    # prefetch 건을 동시에 처리한다고 가정 (단일 스레드면 1건)","    return prefetch / (process_ms / 1000.0)","","","def required_consumers(target_rate: int, prefetch: int,","                       process_ms: float, safety: float = 1.25) -> int:","    \"\"\"목표 처리량을 감당할 소비자 수 (여유율 포함)","","    Args:","        target_rate: 목표/피크 처리량 (msg/s)","        prefetch: prefetch_count","        process_ms: 건당 처리시간 (ms)","        safety: 여유 계수 (1.25 = 25% 여유)","    \"\"\"","    one = per_consumer_rate(prefetch, process_ms)","    return math.ceil(target_rate / one * safety)","","","def peak_memory_mb(peak_depth: int, avg_msg_bytes: int) -> float:","    \"\"\"피크 큐 깊이가 요구하는 대략적 메모리(MB)\"\"\"","    return peak_depth * avg_msg_bytes / (1024 * 1024)","","","if __name__ == \"__main__\":","    TARGET = 20_000      # 피크 발행 20k msg/s","    PREFETCH = 50","    PROCESS_MS = 20      # 건당 20ms","","    rate = per_consumer_rate(PREFETCH, PROCESS_MS)","    need = required_consumers(TARGET, PREFETCH, PROCESS_MS)","    mem = peak_memory_mb(500_000, 2048)  # 50만건 x 2KB","","    print(f\"소비자 1개 처리율 : {rate:,.0f} msg/s\")","    print(f\"필요 소비자 수    : {need} 개\")","    print(f\"피크 메모리 요구  : {mem:,.0f} MB\")","    # 소비자 1개 처리율 : 2,500 msg/s","    # 필요 소비자 수    : 10 개","    # 피크 메모리 요구  : 977 MB  (watermark 안이면 OK)"],
+  };
+
+  // 세계 좌표: 왼쪽 발행 앱 셋 → 판 위 connection · channel · 큐 → 오른쪽 컨슈머. 뒤에 메모리 · 디스크 눈금 기둥
+  const RMQ = ['#ffe6d5', '#fcc8a6', '#f3ab80'];
+  const GH = 120, DISK = 50; // 기둥 높이 = 100%, 디스크 전체 50GB (원본 예시 수치 19GB = 38% 여유에서)
+  const PY = [-112, -52, 8];
+  const R = {
+    pA: [[-386, -112], [-330, -112], [-330, -52], [-284, -52]],
+    pB: [[-386, -52], [-284, -52]],
+    pC: [[-386, 8], [-330, 8], [-330, -52], [-284, -52]],
+    chain: [[-236, -52], [-112, -52]],
+    del: [[72, -52], [140, -52]],
+  };
+  const PODS = [[150, -100], [150, -80], [150, -60], [150, -40], [150, -20], [174, -100], [174, -80], [174, -60], [174, -40], [174, -20]];
+
+  // 계기판: 노드 메모리 · 디스크 여유 · 발행 연결 state · 컨슈머 수 (모두 원본의 예시 수치)
+  const S = (o) => ({ mem: 22, free: 19, st: 0, cons: 4, q: 2, ...o });
+  const BASE = ['plat', 'prods', 'conn', 'chan', 'queue', 'pods', 'pL', 'cL', 'dL', 'memg', 'diskg'];
+  const PUB = ['pA', 'pB', 'pC'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'RabbitMQ', topicId: 'rabbitmq', part: 'Part V. 운영 · 보안 · 사이징', id: 'V-1-4', kick: 'Part V. 운영 · 보안 · 사이징 · 챕터 4 / 4',
+      title: 'Sizing + Flow Control', sub: '메모리 · 디스크 알람과 credit flow가 발행을 늦추는 원리, 그리고 소비자 수를 나눗셈으로 정하는 법.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-1-4.html',
+    },
+    hud: [
+      { k: 'mem', label: '노드 메모리', fmt: (v) => Math.round(v) + '<small>% RAM</small>', tone: (v) => (v >= 40 ? 'bad' : '') },
+      { k: 'free', label: '디스크 여유', fmt: (v) => v.toFixed(1) + '<small> GB</small>', tone: (v) => (v < 2 ? 'bad' : '') },
+      { k: 'st', label: '발행 연결 state', fmt: (v) => ['running', 'flow', 'blocked'][Math.round(v)], tone: (v) => (Math.round(v) >= 1 ? 'bad' : '') },
+      { k: 'cons', label: 'consumers', fmt: 'int' },
+    ],
+    init: S({}),
+    viewBox: [-440, -345, 860, 470],
+    boardPos: 'bl',
+    legend: [['#dfeaff', '발행 앱'], ['#fde0a8', '메시지'], ['#c5e9b7', 'credit · 정상'], ['#fcc8a6', '메모리'], ['#d9ccf4', '디스크 · quorum'], ['#f8bdbd', '알람 · 블록']],
+    code: CODE,
+    learn: [['메모리 워터마크와 디스크 여유선이 발행을 막는다', 0], ['credit 기반 flow control 읽기', 6], ['lazy는 끝났다 — classic v2와 Quorum, 큐 상한', 9], ['소비자 수와 메모리를 나눗셈으로 정한다', 11]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const grp = (id, layer) => node(id, el('g', { class: 'n' }, layer || L.node));
+
+      // 연결선
+      const pL = grp('pL', L.link); PUB.forEach((k) => link(pL, R[k], 'soft'));
+      link(grp('cL', L.link), R.chain);
+      link(grp('dL', L.link), R.del, 'soft');
+
+      // 바닥 강조 고리
+      spot('prods', [-403, -52], 90); spot('chain', [-176, -52], 90); spot('queue', [-20, -52], 110); spot('pods', [162, -60], 60);
+      spot('mem', [-43, -223], 50); spot('disk', [47, -223], 50);
+
+      // 브로커 판
+      node('plat', box(L.floor, { x: -300, y: -130, w: 400, d: 160, h: 4, tone: RMQ }));
+
+      // 발행 앱 셋
+      const prods = grp('prods');
+      PY.forEach((y) => { box(prods, { x: -420, y: y - 17, w: 34, d: 34, h: 30, tone: 'app' }); faceText(prods, { at: [-416, y + 17, 9], face: 'left', text: 'app', size: 10 }); });
+
+      // connection · channel · 큐 프로세스
+      const conn = node('conn', box(L.node, { x: -284, y: -70, w: 48, d: 36, h: 26, tone: 'mute' }));
+      faceText(conn, { at: [-281, -34, 9], face: 'left', text: 'conn', size: 10, fit: 42 });
+      const chan = node('chan', box(L.node, { x: -200, y: -70, w: 48, d: 36, h: 26, tone: 'mute' }));
+      faceText(chan, { at: [-197, -34, 9], face: 'left', text: 'channel', size: 10, fit: 42 });
+      const qg = grp('queue');
+      const tray = box(qg, { x: -112, y: -64, w: 184, d: 24, h: 4, tone: 'mute', noShadow: true });
+      const cubes = [];
+      for (let k = 11; k >= 0; k--) { const g = box(qg, { x: 57 - k * 15, y: -58, w: 12, d: 12, h: 11, z: 4, tone: 'user', noShadow: true }); g.classList.add('off'); cubes[k] = g; }
+      label(qg, { at: [-20, -40, 4], text: 'orders.queue', cls: 'mono halo', dy: 18 });
+      node('cap', box(L.node, { x: 74, y: -66, w: 4, d: 28, h: 22, z: 4, tone: 'bad', noShadow: true }));
+
+      // 컨슈머
+      const gp = grp('pods');
+      const pods = PODS.map(([x, y]) => pawn(gp, { x, y }));
+
+      // 메모리 · 디스크 눈금 기둥 (높이 = 사용률)
+      const memg = grp('memg');
+      box(memg, { x: -60, y: -240, w: 34, d: 34, h: GH, dash: true });
+      const memF = box(memg, { x: -58, y: -238, w: 30, d: 30, h: 26, tone: RMQ });
+      label(memg, { at: [-43, -206, 0], text: 'memory', cls: 'mono halo', dy: 16 });
+      node('wm', box(L.node, { x: -64, y: -244, w: 42, d: 42, h: 1.5, z: GH * 0.4, tone: 'bad', noShadow: true }));
+      node('pg', box(L.node, { x: -64, y: -244, w: 42, d: 42, h: 1.5, z: GH * 0.2, tone: 'user', noShadow: true }));
+      const diskg = grp('diskg');
+      box(diskg, { x: 30, y: -240, w: 34, d: 34, h: GH, dash: true });
+      const diskF = box(diskg, { x: 32, y: -238, w: 30, d: 30, h: 74, tone: 'db' });
+      label(diskg, { at: [47, -206, 0], text: 'disk (50GB 예시)', cls: 'mono halo', dy: 16 });
+      node('dl', box(L.node, { x: 26, y: -244, w: 42, d: 42, h: 1.5, z: GH * (1 - 2 / DISK), tone: 'bad', noShadow: true }));
+
+      // 꼬리표
+      tag('wm', { at: [-22, -223, GH * 0.4], text: '워터마크 0.4 × RAM', dx: -150, dy: -30, tone: 'brand' });
+      tag('pg', { at: [-22, -223, GH * 0.2], text: 'paging 0.5 → RAM 20% (CQv1)', dx: -170, dy: 10, tone: 'mono' });
+      tag('abs', { at: [-43, -223, GH], text: 'K8s · absolute = 2GB', dx: -140, dy: -20, tone: 'mono' });
+      tag('blocked', { at: [-403, -52, 30], text: '연결 blocked · 발행 멈춤', dx: 10, dy: 110, tone: 'bad' });
+      tag('keep', { at: [-20, -52, 15], text: '메시지는 버리지 않는다', dx: 10, dy: 80, tone: 'mono' });
+      tag('unblock', { at: [-403, -52, 30], text: 'connection.unblocked → 재개', dx: 10, dy: 110, tone: 'brand' });
+      tag('plus', { at: [174, -60, 20], text: '컨슈머 +4', dx: 80, dy: 30, hand: true, tone: 'brand' });
+      tag('dl', { at: [64, -223, GH * 0.96], text: 'disk_free_limit = 2GB', dx: 60, dy: -24, tone: 'brand mono' });
+      tag('d50', { at: [64, -223, GH], text: '기본 50MB는 너무 늦다', dx: 40, dy: -64, tone: 'bad' });
+      tag('dalarm', { at: [64, -223, 60], text: 'free 1.8GB < 2GB → 블록', dx: 60, dy: 40, tone: 'bad' });
+      tag('rate', { at: [-20, -52, 15], text: '발행 20,000/s > 소비 8,000/s', dx: 10, dy: 80, tone: 'bad mono' });
+      tag('credit', { at: [-176, -52, 26], text: 'credit이 안 오면 앞단이 멈춘다', dx: -30, dy: -80, tone: 'mono' });
+      tag('flowst', { at: [-260, -52, 26], text: 'state = flow', dx: -60, dy: 90, tone: 'bad mono' });
+      tag('unack', { at: [174, -60, 20], text: 'unacked = prefetch 한도', dx: 70, dy: -40, tone: 'mono' });
+      tag('conv', { at: [-20, -52, 15], text: '발행이 소비 속도(8,000/s)로 수렴', dx: 10, dy: 80, tone: 'brand' });
+      tag('running', { at: [-260, -52, 26], text: 'state = running', dx: -60, dy: 90, tone: 'brand mono' });
+      tag('lazyX', { at: [-20, -52, 15], text: 'x-queue-mode = lazy → 무시 (3.12+)', dx: 10, dy: 80, tone: 'mute' });
+      tag('cqv2', { at: [-43, -223, 30], text: 'classic v2 · 일찍 디스크로', dx: -150, dy: 20, tone: 'mono' });
+      tag('qq', { at: [-20, -52, 15], text: 'x-queue-type quorum · 항상 durable', dx: 10, dy: 80, tone: 'brand mono' });
+      tag('cap', { at: [76, -52, 26], text: 'x-max-length 1,000,000', dx: 100, dy: 10, tone: 'mono' });
+      tag('one', { at: [162, -60, 20], text: '1개 = 50 ÷ 0.02s = 2,500/s', dx: 60, dy: -46, tone: 'mono' });
+      tag('need', { at: [174, -20, 20], text: 'ceil(8 × 1.25) = 10개', dx: 50, dy: 26, tone: 'brand mono' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        pA: { path: R.pA, rate: 0.7, speed: 120, tone: 'user' },
+        pB: { path: R.pB, rate: 0.7, speed: 120, tone: 'user' },
+        pC: { path: R.pC, rate: 0.7, speed: 120, tone: 'user' },
+        chain: { path: R.chain, rate: 1.2, speed: 140, tone: 'user', back: true, backTone: 'ok' },
+        del: { path: R.del, rate: 0.8, speed: 80, tone: 'user' },
+      });
+
+      let lastSt = -1;
+      return {
+        enter(s) { paint(tray, s.qq ? 'db' : 'mute'); },
+        draw(v) {
+          reshape(memF, { h: Math.max(1, v.mem * GH / 100) });
+          reshape(diskF, { h: Math.max(1, (DISK - v.free) / DISK * GH) });
+          const n = Math.round(v.q), c = Math.round(v.cons);
+          cubes.forEach((g, k) => { const off = k >= n; if (g._off !== off) { g.classList.toggle('off', off); g._off = off; } });
+          pods.forEach((g, k) => { const off = k >= c; if (g._off !== off) { g.classList.toggle('off', off); g._off = off; } });
+          const st = Math.round(v.st);
+          if (st !== lastSt) { paint(prods, ['app', 'user', 'bad'][st]); paint(conn, st === 1 ? 'user' : st === 2 ? 'bad' : 'mute'); lastSt = st; }
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '워터마크', title: '메모리가 선을 넘으면 발행을 막는다',
+        body: ['vm_memory_high_watermark.relative = 0.4는 노드가 감지한 RAM의 40%를 선으로 삼는다는 뜻입니다. 노드 메모리가 이 선을 넘으면 브로커는 <b>발행하는 연결을 모두 블록</b>합니다. 죽는 대신 발행 속도를 강제로 늦춰 스스로를 지키는 백프레셔입니다.', '4.x의 기본값은 0.6이니 이 설정은 기본보다 낮게 잡은 것입니다. 선을 정해 두는 것만으로는 아무 일도 일어나지 않고, 넘어야 동작합니다.'],
+        code: ['rabbitmq.conf (watermark)', 1, 9, [4, 5, 6, 8, 9]],
+        v: S({}), hudOff: ['free'], show: BASE, tags: ['wm'], spot: 'mem', flows: [...PUB, 'chain', 'del'],
+        board: { h: '메모리 알람 (값은 예시)', l: '선      0.4 × RAM\n지금    22%  여유\n넘으면  발행 연결 blocked' } },
+      { g: '원리', nm: '절대값 · paging', title: '컨테이너에서는 절대값으로 선을 긋는다',
+        body: ['컨테이너에서는 노드가 cgroup 메모리 제한을 늘 알아내지는 못합니다. 그러면 relative가 호스트 RAM 기준으로 계산돼 선이 제한보다 높아지고, 알람 전에 OOM-Kill을 맞습니다. 그래서 <b>absolute = 2GB</b>처럼 절대값을 권장합니다.', 'paging_ratio 0.5는 선의 절반(RAM 20%)에서 메시지를 디스크로 내보내기 시작하라는 뜻입니다. 이것은 classic queue v1의 동작이고, 4.0에서 v1 저장 방식이 빠졌으니 4.x에서는 이 줄에 기댈 일이 없습니다.'],
+        code: ['rabbitmq.conf (watermark)', 11, 18, [12, 13, 14, 17, 18]],
+        v: S({ mem: 34, q: 6 }), hudOff: ['free'], show: [...BASE, 'wm', 'pg'], tags: ['abs', 'pg'], spot: 'mem', flows: [...PUB, 'chain', 'del'],
+        board: { h: '선을 긋는 법', rows: [['환경', '설정'], ['VM · 베어메탈', 'relative (4.x 기본 0.6)'], ['컨테이너 · K8s', 'absolute = 2GB 같은 값']], head: true } },
+      { g: '문제', nm: '발행 블록', title: '41%가 되는 순간 발행 연결이 모두 멈춘다',
+        body: ['소비가 밀려 큐가 쌓이면 메모리가 오르고, 선에 닿는 순간 publisher 연결은 blocked가 됩니다. 알람은 그 노드에서 시작해 결국 클러스터의 다른 노드도 발행을 막습니다.', 'rabbitmq-diagnostics alarms로 알람을, memory_breakdown으로 queue_procs · binary · connection 중 무엇이 메모리를 먹는지 봅니다. <b>원인을 보지 않고 선만 올리면</b> 문제가 커집니다.'],
+        call: ['주의', '메시지는 하나도 버려지지 않습니다. 발행 쪽이 멈출 뿐이니 애플리케이션이 이 정지를 견디도록 설계합니다.'],
+        code: ['rabbitmq.conf (watermark)', 1, 23, [4, 6, 21, 22, 23]],
+        v: S({ mem: 34, q: 8 }), hudOff: ['free'], show: [...BASE, 'wm'], tags: ['keep'], spot: 'mem', flows: [...PUB, 'chain', 'del'],
+        board: { h: '알람 확인 (출력 예시)', l: 'alarms → memory 알람\nmemory_breakdown\n→ queue_procs가 가장 큼' },
+        run: async (api) => {
+          await api.wait(400); if (!api.alive()) return;
+          api.set({ mem: 41, q: 12 }, 1800);
+          await api.wait(1900); if (!api.alive()) return;
+          PUB.forEach((k) => api.flow(k, false)); api.flow('chain', false);
+          api.set({ st: 2 }, 300); api.burst([-43, -223, GH * 0.42]); api.show('blocked');
+        } },
+      { g: '해법', nm: '소비자 증설', title: '소비를 늘리면 메모리가 내려가고 연결이 풀린다',
+        body: ['근본 해결은 소비자를 늘리거나 발행 속도를 제한하는 것입니다. 큐가 줄어 메모리가 선 아래로 내려가면 연결은 자동으로 unblock됩니다.', '애플리케이션은 <b>connection.blocked · unblocked</b> 콜백을 구독해 두어야 멈춤을 장애가 아니라 신호로 다룹니다. 막힌 연결은 Management UI의 Connections 탭에서 state=blocked로 보입니다.'],
+        code: ['rabbitmq.conf (watermark)', 25, 28, [26, 27, 28]],
+        v: S({ mem: 41, st: 2, q: 12 }), hudOff: ['free'], show: [...BASE, 'wm'], tags: ['plus'], spot: 'pods', flows: ['del'],
+        board: { h: '되돌아가는 순서', l: '컨슈머 4 → 8\n큐가 줄고 mem 41% → 33%\n알람 해제 → unblocked' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          api.set({ cons: 8 }, 600); api.flow('del', { rate: 1.6 });
+          await api.wait(900); if (!api.alive()) return;
+          api.set({ q: 5, mem: 33 }, 1600);
+          await api.wait(1700); if (!api.alive()) return;
+          api.set({ st: 0 }, 300); PUB.forEach((k) => api.flow(k)); api.flow('chain'); api.show('unblock');
+        } },
+      { g: '원리', nm: '디스크 여유선', title: '디스크 여유가 선 아래면 발행을 막는다',
+        body: ['데이터 디렉터리 파티션의 남은 공간이 disk_free_limit보다 작아지면 디스크 알람이 뜨고, 메모리 알람과 똑같이 발행이 막힙니다. 한 노드라도 선 아래로 내려가면 모든 노드가 발행을 받지 않습니다.', '<b>absolute = 2GB</b>는 계산이 필요 없어 가장 다루기 쉬운 시작점입니다. relative 1.0은 RAM과 같은 크기의 여유를 늘 남기라는 뜻입니다. 기본값은 50MB입니다.'],
+        code: ['rabbitmq.conf (disk)', 1, 15, [4, 5, 6, 7, 10, 13, 15]],
+        v: S({ mem: 33, free: 13, cons: 8, q: 4 }), show: [...BASE, 'wm', 'dl'], tags: ['dl'], spot: 'disk', flows: [...PUB, 'chain', 'del'],
+        board: { h: '디스크 (50GB 예시)', rows: [['사용', '여유'], ['62%', '19GB'], ['74%', '13GB'], ['선', '2GB']], head: true } },
+      { g: '문제', nm: '디스크 알람', title: '여유 1.8GB — persistent 발행이 멈춘다',
+        body: ['persistent 메시지가 초당 수천 건이면 50MB는 몇 초 만에 사라집니다. 알람이 너무 늦게 떠서 디스크가 꽉 찬 뒤에 막히면 복구가 어렵고, 로그와 메타데이터가 같은 디스크를 쓰면 더 빨리 찹니다.', '알람이 뜨면 disk_free · alarms로 브로커가 보는 값을, df -h로 실제 디스크를 봅니다. 둘이 다르면 다른 파티션을 보고 있는 것입니다. 대응은 <b>원인 확인 → 큐 비우기 → 디스크 증설 → 적재량 줄이기</b> 순서입니다. 원본의 "lazy queue로 메모리 부담을 낮춘다"는 디스크 알람의 처방이 아니라 고쳤습니다.'],
+        call: ['주의', '기본 50MB는 함정입니다. 여유를 두고 미리 울리도록 넉넉한 절대값으로 올립니다.'],
+        code: ['rabbitmq.conf (disk)', 17, 31, [18, 19, 20, 23, 24, 25, 28, 29, 30, 31]],
+        v: S({ mem: 33, free: 6, cons: 8, q: 4 }), show: [...BASE, 'wm', 'dl'], tags: ['d50'], spot: 'disk', flows: [...PUB, 'chain', 'del'],
+        board: { h: '대응 순서', l: '1  df -h      무엇이 찼나\n2  소비자 증설  큐 비우기\n3  디스크 증설  가장 확실\n4  상한 · TTL   쌓이는 양 줄이기' },
+        run: async (api) => {
+          await api.wait(400); if (!api.alive()) return;
+          api.set({ free: 1.8 }, 1800);
+          await api.wait(1900); if (!api.alive()) return;
+          PUB.forEach((k) => api.flow(k, false)); api.flow('chain', false);
+          api.set({ st: 2 }, 300); api.burst([47, -223, GH * 0.97]); api.show('dalarm');
+        } },
+      { g: '원리', nm: 'credit', title: 'connection · channel · 큐는 credit으로 이어져 있다',
+        body: ['이번에는 알람이 아닙니다. 발행 20,000/s에 소비 8,000/s인 경우입니다(예시). RabbitMQ 안의 프로세스들은 credit(받아도 되는 양)을 주고받습니다. 뒷단 큐가 밀려 credit을 내주지 않으면 앞단 channel과 connection이 새 credit을 못 받아 <b>저절로 멈춥니다</b>.', '켜고 끄는 설정이 아니라 내부 구조입니다. 밀리는 경로의 publisher만 느려지고, 연결 state가 flow로 보입니다. list_connections name state에서 flow를 grep해 none이면 스로틀은 없는 것입니다.'],
+        code: ['flow_control.sh', 1, 13, [5, 6, 7, 13]],
+        v: S({ mem: 30, free: 14, cons: 4, q: 8 }), show: BASE, tags: ['rate', 'credit'], spot: 'chain', flows: [...PUB, 'chain', 'del'],
+        run: async (api) => {
+          await api.wait(1400); if (!api.alive()) return;
+          api.set({ q: 12, st: 1 }, 900); api.flow('chain', { rate: 0.4 }); api.burst([-260, -52, 20], 'warn'); api.show('flowst');
+        } },
+      { g: '해법', nm: '채널 · 큐 · prefetch', title: '어느 채널, 어느 큐가 밀리는지 좁혀 간다',
+        body: ['list_channels에 messages_unacknowledged를 함께 뽑으면 어느 채널이 얼마나 밀렸는지 보입니다. unacked가 prefetch 값에 붙어 있으면 소비자가 ack를 못 내는 것이고, 병목은 처리 로직입니다. list_queues의 consumers가 예상보다 적으면 소비자가 죽었거나 재연결 중입니다.', 'prefetch가 너무 크면 한 소비자가 메시지를 독점하고, 너무 작으면 왕복 지연으로 처리량이 떨어집니다. flow 상태에서 발행은 결국 <b>소비 속도에 수렴</b>합니다. 정상적인 백프레셔이지만 오래 가면 소비 부족을 의심합니다.'],
+        code: ['flow_control.sh', 15, 28, [17, 21, 22, 25, 26, 28]],
+        v: S({ mem: 30, free: 14, cons: 4, q: 12, st: 1 }), show: BASE, tags: ['unack', 'flowst', 'conv'], spot: 'queue', flows: [...PUB, 'del'],
+        board: { h: 'list_queues (출력 예시)', l: 'messages_ready  420,000\nconsumers       4\n발행 20k → 14k → 11k → 8.6k → 8k' },
+        run: async (api) => { api.flow('chain', { rate: 0.4 }); } },
+      { g: '해법', nm: '해소 순서', title: '소비 쪽부터 손대고, 발행 제한은 마지막에',
+        body: ['flow가 이어지면 소비자를 늘리고, prefetch를 조정하고, 큐가 병목이면 consistent-hash exchange 같은 방법으로 나눕니다. 처리시간이 짧으면 prefetch를 크게(100+), 길면 작게(1~10) 잡는 것이 원본의 기준입니다.', '<b>발행 rate limit</b>이 마지막인 이유는 서비스 기능을 깎기 때문입니다. 소비자를 두 배로 늘리자 credit이 다시 돌고 연결 state는 running으로 돌아옵니다.'],
+        code: ['flow_control.sh', 30, 34, [31, 32, 33, 34]],
+        v: S({ mem: 30, free: 14, cons: 4, q: 12, st: 1 }), show: BASE, tags: [], spot: 'pods', flows: [...PUB, 'del'],
+        board: { h: '손대는 순서', l: '1  컨슈머 스케일 아웃\n2  prefetch 조정\n3  큐 나누기\n4  발행 rate limit' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          api.set({ cons: 8 }, 600); api.flow('del', { rate: 1.6 }); api.show('plus');
+          await api.wait(900); if (!api.alive()) return;
+          api.set({ q: 4, st: 0 }, 1400); api.flow('chain');
+          await api.wait(1400); if (!api.alive()) return;
+          api.show('running');
+        } },
+      { g: '원리', nm: 'lazy는 끝났다', title: 'x-queue-mode=lazy는 이제 아무 일도 하지 않는다',
+        body: ['lazy queue는 classic 큐의 메시지를 처음부터 디스크에 두어 RAM을 아끼는 옵션이었습니다. 대량 백로그에 쓰였지만 소비 지연이 조금 늘고 디스크 I/O가 커졌습니다.', '3.12부터 classic 큐는 메시지를 잠깐만 메모리에 두고 일찍 디스크로 내리는 방식(v2)이 기본이 되어, lazy 설정은 무시됩니다. 4.x에는 lazy 모드 자체가 없습니다. 원본 예시의 <b>arguments={"x-queue-mode": "lazy"}</b>는 지금 선언해도 효과가 없습니다.'],
+        call: ['주의', '큐의 종류와 인자는 선언할 때 정해집니다. 이미 있는 큐를 다른 종류로 바꾸려면 지우고 다시 선언합니다.'],
+        code: ['lazy_queue.py', 1, 22, [5, 6, 16, 17, 21]],
+        v: S({ mem: 24, free: 14, cons: 8, q: 9 }), show: [...BASE, 'wm'], tags: ['lazyX', 'cqv2'], spot: 'queue', flows: [...PUB, 'chain', 'del'],
+        board: { h: '판마다', rows: [['판', 'classic 큐'], ['~3.11', 'lazy 옵션이 있음'], ['3.12+', 'v2가 기본, lazy 무시'], ['4.x', 'v2만 · lazy 없음']], head: true } },
+      { g: '해법', nm: 'Quorum · 상한', title: 'Quorum 큐에 상한과 재전달 한도를 건다',
+        body: ['x-queue-type=quorum은 디스크 우선에 Raft 복제를 더합니다. 항상 durable이고, 기본 복제 수 3처럼 3 · 5노드 클러스터에서 보장을 제대로 받습니다. 신규 설계의 기본 선택지입니다.', 'x-max-length를 넘으면 기본 동작(drop-head)으로 오래된 것부터 버리고, x-delivery-limit 5를 넘긴 메시지도 버립니다. <b>dead-letter는 DLX를 설정했을 때만</b> 갑니다. 원본 주석은 그냥 dead-letter된다고 했는데 고쳤습니다. 4.0부터 quorum 큐의 재전달 한도는 따로 정하지 않아도 20입니다.'],
+        code: ['lazy_queue.py', 24, 44, [25, 28, 30, 31, 32, 39, 42, 43]],
+        v: S({ mem: 22, free: 14, cons: 8, q: 7 }), qq: true, show: [...BASE, 'wm', 'cap'], tags: ['qq', 'cap'], spot: 'queue', flows: [...PUB, 'chain', 'del'],
+        board: { h: '고르는 기준', rows: [['큐', '언제'], ['classic', '작은 큐 · 빠른 소비 · 최저 지연'], ['quorum', '내구성 · HA · 신규 설계'], ['상한', '모든 큐의 마지막 안전핀']], head: true } },
+      { g: '정리', nm: '사이징 계산', title: '소비자 수는 감이 아니라 나눗셈이다',
+        body: ['소비자 1개 처리율은 동시 처리 건수 ÷ 처리시간입니다. 받아 둔 50건을 동시에 처리하면 50 ÷ 0.02초 = 2,500/s이고, 목표 20,000/s ÷ 2,500 × 여유 1.25를 올림하면 <b>10개</b>입니다. 한 건씩 처리하는 소비자는 prefetch와 상관없이 1 ÷ 0.02초 = 50/s라서 500개가 필요합니다. prefetch는 왕복 지연만 숨길 뿐 처리를 빠르게 하지 않습니다.', '피크 깊이 50만 건 × 2KB는 약 977MB입니다. RAM 4GB 노드에서 선 0.4면 1.6GB라 들어옵니다. 본문만 센 값이라 인덱스와 프로세스 몫까지 여유를 둡니다. 워터마크 · 디스크 · flow는 폭주 때의 마지막 방어선입니다.'],
+        call: ['정리', '필요 소비자 = 목표 처리량 ÷ 소비자 1개 처리율 × 여유율. 큐가 계속 자라면 소비가 모자란 것입니다.'],
+        code: ['sizing_calc.py', 1, 61, [5, 6, 7, 25, 39, 44, 48, 49, 50, 59, 60, 61]],
+        v: S({ mem: 22, free: 14, cons: 10, q: 3 }), show: [...BASE, 'wm'], tags: ['one', 'need'], spot: 'pods', flows: [...PUB, 'chain', 'del'],
+        board: { h: '입력과 결과 (예시)', rows: [['항목', '값'], ['목표', '20,000 msg/s'], ['prefetch · 처리', '50 · 20ms'], ['1개 처리율', '2,500 msg/s'], ['필요 소비자', '10개'], ['피크 메모리', '977 MB']], head: true } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

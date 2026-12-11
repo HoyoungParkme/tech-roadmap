@@ -92,6 +92,7 @@
     // fit: 세계 길이(면의 폭). 글자가 더 길면 글자 크기를 줄여 맞춘다
     const fitNow = () => { if (!o.fit) return; t.setAttribute('font-size', o.size || 11); try { const w = t.getBBox().width; if (w > o.fit) t.setAttribute('font-size', ((o.size || 11) * o.fit / w).toFixed(2)); } catch (e) { /* 그려지기 전 */ } };
     fitNow();
+    if (o.fit && document.fonts) document.fonts.ready.then(fitNow); // 웹 글꼴이 늦게 오면 다 받은 뒤 다시 맞춘다
     t._say = (text) => { t.textContent = text; fitNow(); }; // 면 글자 바꾸기 (fit 이 있으면 다시 맞춘다)
     return t;
   }
@@ -253,8 +254,9 @@
       },
       clearAll() { for (const id in flows) flows[id].rate = 0; },
       purge() { while (live.length) live.pop().g.remove(); },
+      purgeShots() { for (let i = live.length - 1; i >= 0; i--) if (live[i].f.once) { const p = live[i]; p.g.remove(); live.splice(i, 1); if (p.done) p.done(); } }, // 한 번 쏜 패킷만 치운다
       shoot(o) { // 한 번만 보내는 패킷
-        const f = { ...o, m: measure(o.path), rate: 0 };
+        const f = { ...o, m: measure(o.path), rate: 0, once: true };
         return new Promise((res) => { const p = spawn(f, { done: res }); if (!p) res(); });
       },
       tick(dt) {

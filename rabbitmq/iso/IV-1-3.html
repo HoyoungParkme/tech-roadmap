@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streams · RabbitMQ</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* RabbitMQ IV-1-3. Streams — 지우지 않고 쌓는 로그, 소비자마다 자기 커서 */
+(() => {
+  const { el, box, server, link, faceText, label, mover } = ISO;
+
+  // 기존 챕터의 코드 (rabbitmq/part4/IV-1-3.html). 사실과 다른 줄만 그 자리에서 고쳤다:
+  //  declare_stream.py 40, consume_offset.py 36·45, MultiConsumer.java 5
+  const CODE = {
+    'stream_vs_queue.py': ['"""','stream_vs_queue.py — 일반 큐 vs Stream 의 근본 차이','','핵심:','  - 일반 큐: ack 하면 메시지 삭제 (한 번 소비되면 사라짐)','  - Stream : append-only 로그, 소비해도 삭제 안 됨','  - Stream 은 여러 소비자가 offset 으로 독립 재생 가능','"""','','# ── 일반 큐 (classic / quorum) ────────────────────','#   메시지 흐름: publish → deliver → ack → 삭제','#   소비자가 여럿이면 메시지를 "나눠" 가진다 (경쟁 소비)','#   한 번 ack 된 메시지는 다시 읽을 수 없다','','# ── Stream (x-queue-type: stream) ───────────────','#   메시지 흐름: publish → append(offset++) → 로그에 영구 보관','#   소비자가 여럿이면 각자 "전체" 로그를 독립적으로 읽는다','#   offset 을 되감아 몇 번이고 재생(replay) 가능','','LOG = [                       # append-only 로그 (개념 모델)','    {"offset": 0, "key": "order.created", "body": "order_id=42"},','    {"offset": 1, "key": "order.paid",    "body": "order_id=42"},','    {"offset": 2, "key": "order.created", "body": "order_id=43"},','    {"offset": 3, "key": "order.shipped", "body": "order_id=42"},',']','','# 새 메시지는 항상 로그의 "끝"에 붙는다 (offset 자동 증가)','def append(message: dict) -> int:','    """로그 끝에 메시지를 추가하고 부여된 offset 을 반환한다','','    Args:','        message: 저장할 메시지 (dict)','','    Returns:','        int: 이 메시지에 부여된 offset','    """','    offset = len(LOG)','    LOG.append({"offset": offset, **message})','    return offset','','# ── 언제 Stream 을 쓰나 ─────────────────────────','#   ✓ 이벤트 소싱 / audit 로그 (전체 이력 보관)','#   ✓ 대용량 fan-out (수십 소비자가 같은 데이터를 읽음)','#   ✓ 재처리가 필요한 파이프라인 (offset 되감기)'],
+    'declare_stream.py': ['"""','declare_stream.py — RabbitMQ Stream 선언 (AMQP / pika)','','핵심:','  - x-queue-type: stream 이 Stream 을 만든다','  - retention: x-max-age 또는 x-max-length-bytes','  - 타입·세그먼트 크기는 변경 불가, retention 은 policy 로 변경 가능','"""','import pika','','connection = pika.BlockingConnection(','    pika.ConnectionParameters(host="localhost", port=5672)',')','channel = connection.channel()','','# ── Stream 큐 선언 ──────────────────────────────','channel.queue_declare(','    queue="orders.stream",','    durable=True,                    # Stream 은 항상 durable','    arguments={','        "x-queue-type": "stream",    # ← 이 한 줄이 Stream 을 만든다','        # retention (둘 중 하나 이상 권장) ─────────','        "x-max-age": "7D",           # 7일 지난 메시지 제거','        "x-max-length-bytes": 5_000_000_000,   # 5GB 초과분 제거','        # 세그먼트 파일 크기 (로그 분할 단위) ──────','        "x-stream-max-segment-size-bytes": 100_000_000,  # 100MB','    },',')','','# ── Publish: 일반 큐와 동일한 API ────────────────','#   Stream 이라고 발행 코드가 달라지지 않는다','channel.basic_publish(','    exchange="",','    routing_key="orders.stream",','    body=b\'{"order_id": 42, "event": "created"}\',','    properties=pika.BasicProperties(delivery_mode=2),  # persistent',')','','# ── retention 동작 ──────────────────────────────','#   x-max-age("7D") → 7일 지난 세그먼트를 앞쪽부터 통째로 삭제','#   x-max-length-bytes → 용량 초과 시 오래된 세그먼트 삭제','#   ⚠️ 잘려나간 offset 은 더 이상 읽을 수 없다','','# ── 단위 표기 ───────────────────────────────────','#   x-max-age: "Y"(년) "M"(월) "D"(일) "h"(시) "m"(분) "s"(초)','#   예) "1h", "30m", "7D", "1M"'],
+    'consume_offset.py': ['"""','consume_offset.py — Stream offset 기반 소비 (rstream 클라이언트)','','설치: pip install rstream   (전용 Stream 프로토콜, 고성능)','','핵심:','  - OffsetType 으로 시작 위치를 고른다','  - store_offset 으로 소비자가 위치를 서버에 저장','  - 재접속 시 저장된 offset 부터 이어읽기','"""','import asyncio','from rstream import Consumer, ConsumerOffsetSpecification, OffsetType','','STREAM = "orders.stream"','','','async def on_message(msg, message_context):','    """메시지 1건 처리 후 offset 을 저장한다','','    Args:','        msg: 메시지 본문 (bytes)','        message_context: offset / consumer 정보 포함','    """','    offset = message_context.offset','    print(f"offset={offset} body={bytes(msg)!r}")','    # 처리한 위치를 서버에 저장 → 재접속 시 이어읽기','    await message_context.consumer.store_offset(','        stream=STREAM,','        offset=offset,','        subscriber_name="analytics",   # 소비자 식별자','    )','','','async def main():','    """다양한 시작점으로 Stream 을 구독한다"""','    consumer = Consumer(host="localhost", port=5552, username="guest", password="guest")','    await consumer.start()','','    # ── 시작 위치 5가지 ────────────────────────','    #   FIRST     : 로그 맨 처음 (가장 오래된 메시지)','    #   LAST      : 마지막 청크부터','    #   NEXT      : 지금 이후 새 메시지만','    #   OFFSET    : 특정 정수 offset (예: 2)','    #   TIMESTAMP : 특정 시각(ms) 이후','    spec = ConsumerOffsetSpecification(OffsetType.FIRST, None)','    # spec = ConsumerOffsetSpecification(OffsetType.OFFSET, 2)','    # spec = ConsumerOffsetSpecification(OffsetType.TIMESTAMP, 1_716_200_000_000)','','    await consumer.subscribe(','        stream=STREAM,','        callback=on_message,','        offset_specification=spec,','    )','    await consumer.run()','','','if __name__ == "__main__":','    asyncio.run(main())'],
+    'MultiConsumer.java': ['/**',' * MultiConsumer.java — 하나의 Stream 을 여러 소비자가 독립 재생',' *',' * 의존성 (Maven):',' *   com.rabbitmq:stream-client:1.13.2',' *',' * 핵심:',' *   - 소비자마다 offset() 시작점이 다르다',' *   - 같은 로그를 각자 독립적으로 읽는다 (경쟁 아님)',' *   - 소비해도 로그는 삭제되지 않는다',' */','import com.rabbitmq.stream.Environment;','import com.rabbitmq.stream.OffsetSpecification;','','public class MultiConsumer {','    public static void main(String[] args) {','        Environment env = Environment.builder()','            .host("localhost").port(5552).build();','','        String stream = "orders.stream";','','        // ① analytics: 처음부터 전체 재생','        env.consumerBuilder().stream(stream)','            .offset(OffsetSpecification.first())','            .messageHandler((ctx, msg) ->','                handle("analytics", ctx.offset(), msg))','            .build();','','        // ② live-feed: 지금 이후 새 메시지만','        env.consumerBuilder().stream(stream)','            .offset(OffsetSpecification.next())','            .messageHandler((ctx, msg) ->','                handle("live-feed", ctx.offset(), msg))','            .build();','','        // ③ reprocess: offset 2 로 되감아 재처리','        env.consumerBuilder().stream(stream)','            .offset(OffsetSpecification.offset(2L))','            .messageHandler((ctx, msg) ->','                handle("reprocess", ctx.offset(), msg))','            .build();','    }','','    // 세 소비자는 같은 로그를 "나눠" 갖지 않고 각자 전부 읽는다','    static void handle(String name, long offset, Object msg) {','        System.out.printf("[%s] offset=%d%n", name, offset);','    }','}'],
+    'super_stream.sh': ['#!/usr/bin/env bash','# super_stream.sh — super stream 생성 및 운영 (rabbitmq-streams CLI)','#','# 핵심:','#   - super stream = 여러 파티션(개별 Stream)의 논리적 묶음','#   - 라우팅 키 해시로 파티션 분산 → 병렬 처리·수평 확장','#   - 같은 키는 같은 파티션 → 키 단위 순서 보장','','set -euo pipefail','','# ── 1. super stream 생성 (파티션 3개) ────────────','rabbitmq-streams add_super_stream orders.events \\','  --partitions 3 \\','  --max-age 7D','','# ── 2. 상태 확인 ────────────────────────────────','rabbitmqctl list_queues name type messages \\','  | grep orders.events','#   orders.events-0   stream   1240','#   orders.events-1   stream   1187','#   orders.events-2   stream   1203','','# ── 3. retention 정책 확인 ──────────────────────','rabbitmqctl list_queues name arguments \\','  | grep orders.events','','# ── 4. 특정 파티션의 offset 조회 ────────────────','rabbitmq-streams stream_status orders.events-0','','# ── 이벤트 소싱 재처리 절차 (운영 SOP) ──────────','#   1) 버그 배포 → 잘못 처리된 시점의 timestamp 확보','#   2) 소비자를 OffsetType.TIMESTAMP 로 그 시점부터 재구독','#   3) 멱등 처리(idempotent)로 중복 재생에도 안전하게','#   4) 처리 완료 후 store_offset 으로 최신 위치 저장','','# ── Stream vs Kafka 한 줄 정리 ──────────────────','#   • 둘 다 append-only 로그 + offset 재생','#   • RabbitMQ 는 AMQP/Stream 프로토콜 둘 다 지원','#   • 기존 RabbitMQ 인프라에 로그 기능을 더할 때 유리'],
+  };
+
+  // 세계 좌표: 로그 테이프가 x 방향(오른쪽 아래)으로 자란다. 프로듀서는 뒤쪽 레일로 끝에 붙인다
+  const ST = 42, CW = 36, CD = 30, CH = 22, NC = 7;
+  const cx = (k) => k * ST + CW / 2;
+  const PRX = -125, PRY = -75, RAIL = -75;
+  const CONS = { A: { x: -30, tone: 'app', name: 'analytics' }, R: { x: 70, tone: 'db', name: 'reprocess' }, L: { x: 170, tone: 'cache', name: 'live-feed' } };
+  const CY = 80, CDP = 35;
+  const PY = [-60, 10, 80], PS = 34, PW = 30; // super stream 파티션
+  const R = {
+    append: (k) => [[PRX + 25, RAIL], [cx(k), RAIL], [cx(k), 0]],
+    take: (k, c) => [[cx(k), CD], [cx(k), 58], [CONS[c].x + 25, 58], [CONS[c].x + 25, CY]],
+    toRouter: [[PRX, PRY + 25], [PRX, -10]],
+    route: (i) => [[PRX + 25, 15], [-40, 15], [-40, PY[i] + 12], [0, PY[i] + 12]],
+    toW: [[[4 * PS + PW, PY[0] + 12], [215, PY[0] + 12]], [[4 * PS + PW, PY[1] + 12], [192, PY[1] + 12], [192, -30], [215, -30]], [[4 * PS + PW, PY[2] + 12], [215, PY[2] + 12]]],
+  };
+  const TAPE = ['tape', 'seg', 'prod', 'rail'];
+  const ALLC = ['conA', 'conR', 'conL'];
+  const SUPER = ['prod', 'router', 'p0', 'p1', 'p2', 'w1', 'w2', 'slinks'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'RabbitMQ', topicId: 'rabbitmq', part: 'Part IV. Cluster · Mirror · Stream', id: 'IV-1-3', kick: 'Part IV. Cluster · Mirror · Stream · 챕터 3 / 4',
+      title: 'Streams', sub: '읽어도 지워지지 않는 로그. 소비자마다 자기 offset 커서를 든다.',
+      chips: ['중급'], back: '../index.html', old: '../part4/IV-1-3.html', next: './IV-1-4.html',
+    },
+    hud: [
+      { k: 'tail', label: '마지막 offset', fmt: 'int' },
+      { k: 'oldest', label: '가장 오래된 offset', fmt: 'int', tone: (v) => (v > 0 ? 'bad' : '') },
+      { k: 'cA', label: 'analytics 다음 offset', fmt: 'int' },
+    ],
+    init: { tail: 3, oldest: 0, cA: 0, cR: 2, cL: 6 },
+    viewBox: [-260, -160, 740, 354],
+    boardPos: 'tr',
+    legend: [['#fde0a8', '메시지 (offset)'], ['#c2d5f7', 'analytics'], ['#d9ccf4', 'reprocess'], ['#a3e1d5', 'live-feed'], ['#e6e6e1', '세그먼트 파일']],
+    code: CODE,
+    learn: [['큐와 스트림의 근본 차이', 1], ['stream 선언과 offset 지정 소비', 5], ['소비자마다 독립 재생', 6], ['retention, super stream, 재처리', 9]],
+
+    build(ctx) {
+      const { L, N, node, tag, spot, FLOW } = ctx;
+      const lg = (id) => node(id, el('g', { class: 'n' }, L.link));
+      link(lg('rail'), [[PRX + 25, RAIL], [cx(NC - 1), RAIL]]);
+      const sl = lg('slinks');
+      link(sl, R.toRouter); [0, 1, 2].forEach((i) => { link(sl, R.route(i)); link(sl, R.toW[i]); });
+
+      spot('prod', [PRX, PRY], 46); spot('tail', [cx(4), 15], 34); spot('conA', [CONS.A.x + 25, CY + 17], 44); spot('seg0', [40, 15], 60); spot('router', [PRX, 15], 46);
+
+      // 세그먼트 판 (바닥): [0,1] [2,3,4] [5,6]
+      const seg = node('seg', el('g', { class: 'n' }, L.floor));
+      const segs = [[0, 1], [2, 4], [5, 6]].map(([a, b]) => box(seg, { x: a * ST - 4, y: -4, w: (b - a) * ST + CW + 8, d: CD + 8, h: 4, tone: 'mute', noShadow: true }));
+
+      // 프로듀서
+      const prod = node('prod', server(L.node, { x: PRX - 25, y: PRY - 25, w: 50, d: 50, h: 32, tone: 'mute' }));
+      faceText(prod, { at: [PRX - 20, PRY + 25, 10], face: 'left', text: 'app', size: 12 });
+
+      // 로그 테이프: offset 0..6
+      const tape = node('tape', el('g', { class: 'n' }, L.node));
+      const cells = [];
+      for (let k = 0; k < NC; k++) {
+        const c = box(tape, { x: k * ST, y: 0, w: CW, d: CD, h: CH, tone: 'user' });
+        faceText(c, { at: [k * ST + 13, CD, 6], face: 'left', text: String(k), size: 13 });
+        cells.push(c);
+      }
+
+      // 소비자 셋 + 각자의 커서 핀
+      const pins = {};
+      Object.entries(CONS).forEach(([k, c], j) => {
+        const s = node('con' + k, server(L.node, { x: c.x, y: CY, w: 50, d: CDP, h: 28, tone: c.tone }));
+        faceText(s, { at: [c.x + 4, CY + CDP, 9], face: 'left', text: c.name, size: 9.5, fit: 46 });
+        const m = mover(L.node);
+        box(m, { x: CW / 2 - 4, y: 3 + j * 9, w: 7, d: 7, h: 30, z: CH, tone: c.tone, noShadow: true });
+        node('pin' + k, m.outer); pins[k] = m;
+      });
+
+      // super stream: 라우터 · 파티션 셋 · 워커 둘
+      const rt = node('router', server(L.node, { x: PRX - 25, y: -10, w: 50, d: 50, h: 30, tone: 'db' }));
+      faceText(rt, { at: [PRX - 20, 40, 9], face: 'left', text: 'hash', size: 11 });
+      PY.forEach((y, i) => {
+        const g = node('p' + i, el('g', { class: 'n' }, L.node));
+        for (let k = 0; k < 5; k++) box(g, { x: k * PS, y, w: PW, d: 24, h: 18, tone: 'user' });
+        label(g, { at: [0, y + 24, 9], text: 'orders.events-' + i, dx: -8, dy: 4, cls: 'mono halo', anchor: 'end' });
+      });
+      const w1 = node('w1', server(L.node, { x: 215, y: -70, w: 46, d: 50, h: 28, tone: 'app' }));
+      faceText(w1, { at: [219, -20, 9], face: 'left', text: 'worker-1', size: 10, fit: 40 });
+      const w2 = node('w2', server(L.node, { x: 215, y: 72, w: 46, d: 40, h: 28, tone: 'app' }));
+      faceText(w2, { at: [219, 112, 9], face: 'left', text: 'worker-2', size: 10, fit: 40 });
+
+      // 꼬리표
+      tag('ack', { at: [cx(0), 15, CH], text: 'ack 하면 사라짐', dx: -130, dy: -25, hand: true, tone: 'bad' });
+      tag('split', { at: [CONS.R.x + 25, CY + 17, 28], text: '소비자끼리 나눠 가짐', dx: 120, dy: 40, tone: 'mute' });
+      tag('keep', { at: [cx(1), 15, CH], text: '읽어도 그대로', dx: -110, dy: -70, hand: true, tone: 'brand' });
+      tag('all', { at: [CONS.L.x + 25, CY + 17, 28], text: '각자 전체를 읽음', dx: 110, dy: 30, tone: 'brand' });
+      tag('len', { at: [cx(4), 15, CH], text: 'offset = len(LOG)', dx: 70, dy: -40, tone: 'mono' });
+      tag('rail', { at: [cx(2), RAIL, 0], text: '언제나 끝에만 붙음', dx: 20, dy: -50, tone: 'mute' });
+      tag('xqt', { at: [cx(2), 15, CH], text: 'x-queue-type: stream', dx: -40, dy: -90, tone: 'mono brand' });
+      tag('same', { at: [PRX, PRY, 32], text: 'basic_publish 그대로', dx: -60, dy: 50, tone: 'mute' });
+      tag('port', { at: [CONS.A.x, CY + CDP, 14], text: 'stream 프로토콜 :5552', dx: 30, dy: 70, tone: 'mono' });
+      tag('store', { at: [cx(1), 10, CH + 30], text: 'store_offset("analytics")', dx: 40, dy: -70, tone: 'mono brand' });
+      tag('first', { at: [cx(0), 4, CH + 30], text: 'FIRST', dx: -60, dy: -40, tone: 'mono' });
+      tag('off2', { at: [cx(2), 13, CH + 30], text: 'OFFSET 2', dx: -20, dy: -70, tone: 'mono' });
+      tag('next', { at: [cx(6), 22, CH + 30], text: 'NEXT · 새 것만 기다림', dx: 40, dy: -50, tone: 'mono' });
+      tag('fresh', { at: [cx(5), 15, CH], text: '새 offset 5를 셋 다 받음', dx: 120, dy: 45, tone: 'brand' });
+      tag('age', { at: [6 * ST + CW, 20, 4], text: 'x-max-age 7D · 5GB', dx: 60, dy: 5, tone: 'mono' });
+      tag('cut', { at: [40, 15, CH], text: '세그먼트째 삭제', dx: -150, dy: -30, hand: true, tone: 'bad' });
+      tag('gone', { at: [cx(2), 15, CH], text: '0·1은 다시 못 읽음', dx: 50, dy: -70, tone: 'bad' });
+      tag('hash', { at: [PRX, 15, 30], text: '라우팅 키 해시', dx: -40, dy: -50, tone: 'mono' });
+      tag('order', { at: [2 * PS, PY[2] + 12, 18], text: '같은 키 = 같은 파티션', dx: 40, dy: 60, tone: 'brand' });
+      tag('ts', { at: [238, -45, 28], text: 'TIMESTAMP로 되감기', dx: 60, dy: -30, tone: 'mono' });
+      tag('idem', { at: [238, 92, 28], text: '멱등 처리로 중복 견딤', dx: 90, dy: 10, tone: 'brand' });
+
+      Object.assign(FLOW, {
+        r0: { path: R.route(0), rate: 0.6, speed: 160, tone: 'user' },
+        r1: { path: R.route(1), rate: 0.6, speed: 160, tone: 'user' },
+        r2: { path: R.route(2), rate: 0.6, speed: 160, tone: 'user' },
+        in: { path: R.toRouter, rate: 1.6, speed: 160, tone: 'user' },
+        w0: { path: R.toW[0], rate: 0.6, speed: 120, tone: 'user' },
+        w1: { path: R.toW[1], rate: 0.6, speed: 160, tone: 'user' },
+        w2: { path: R.toW[2], rate: 0.6, speed: 120, tone: 'user' },
+      });
+
+      // 매 프레임: 수치 → 장면 (테이프 길이·잘린 앞쪽·커서 자리)
+      let lt = -1, lo = -1;
+      return {
+        draw(v) {
+          const t = Math.round(v.tail), o = Math.round(v.oldest);
+          if (t !== lt || o !== lo) {
+            cells.forEach((c, k) => c.classList.toggle('off', k > t || k < o));
+            segs[0].classList.toggle('off', o >= 2);
+            lt = t; lo = o;
+          }
+          pins.A.to(v.cA * ST, 0, 0); pins.R.to(v.cR * ST, 0, 0); pins.L.to(v.cL * ST, 0, 0);
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '큐는 지운다', title: '일반 큐는 ack 하면 지운다',
+        body: ['classic이든 quorum이든 일반 큐는 <b>ack</b>를 받으면 메시지를 지웁니다. 소비자가 여럿이면 메시지를 나눠 가지고, 한 번 ack 된 메시지는 다시 읽을 수 없습니다.', '지금 테이프의 offset 0과 1이 각각 다른 소비자에게 가고, ack와 함께 사라집니다.'],
+        code: ['stream_vs_queue.py', 4, 13, [5, 11, 12, 13]],
+        v: { tail: 3, oldest: 0, cA: 0, cR: 2, cL: 6 }, hudOff: ['oldest', 'cA'], show: [...TAPE, 'conA', 'conR'], tags: ['ack', 'split'], spot: null, flows: [],
+        board: { h: '일반 큐', l: 'publish → deliver → ack → <span class="bad">삭제</span>\n소비자 여럿 = 나눠 가짐' },
+        run: async (api) => {
+          await api.wait(600);
+          await api.shoot({ path: R.take(0, 'A'), tone: 'user', speed: 200 }); if (!api.alive()) return;
+          api.set({ oldest: 1 }, 200); api.burst([cx(0), 15, CH]);
+          await api.shoot({ path: R.take(1, 'R'), tone: 'user', speed: 200 }); if (!api.alive()) return;
+          api.set({ oldest: 2 }, 200); api.burst([cx(1), 15, CH]);
+        } },
+      { g: '원리', nm: '스트림은 쌓는다', title: 'Stream은 읽어도 지우지 않는다',
+        body: ['RabbitMQ 3.9부터 있는 <b>Stream</b>은 append-only 로그입니다. 메시지는 offset 0, 1, 2… 순서로 끝에 쌓이기만 하고, 읽혀도 남습니다.', '그래서 소비자 여럿이 같은 로그를 각자 처음부터 끝까지 읽을 수 있고, 몇 번이고 되감아 다시 읽을 수 있습니다. 코드의 LOG 리스트 네 줄이 지금 테이프의 네 칸입니다.'],
+        code: ['stream_vs_queue.py', 15, 25, [16, 17, 18, 20]],
+        v: { tail: 3, oldest: 0, cA: 0, cR: 2, cL: 6 }, hudOff: ['cA'], show: [...TAPE, ...ALLC], tags: ['keep', 'all'], spot: null, flows: [],
+        board: { h: 'Stream', l: 'publish → append(offset++)\n→ 로그에 <span class="ok">보관</span>\n소비자 여럿 = 각자 전체' },
+        run: async (api) => {
+          await api.wait(600);
+          api.shoot({ path: R.take(0, 'A'), tone: 'user', speed: 220 });
+          api.shoot({ path: R.take(0, 'R'), tone: 'user', speed: 220 });
+          await api.shoot({ path: R.take(0, 'L'), tone: 'user', speed: 220 }); if (!api.alive()) return;
+          api.shoot({ path: R.take(1, 'A'), tone: 'user', speed: 220 });
+          api.shoot({ path: R.take(1, 'R'), tone: 'user', speed: 220 });
+          await api.shoot({ path: R.take(1, 'L'), tone: 'user', speed: 220 });
+        } },
+      { g: '원리', nm: '끝에 붙인다', title: '새 메시지는 언제나 끝에 붙는다',
+        body: ['append는 지금 로그 길이를 offset으로 받습니다. 네 칸이 있으니 새 메시지는 <b>offset 4</b>가 됩니다.', '중간에 끼어들거나 앞에 붙는 일은 없습니다. offset은 늘기만 하는 번호라서, 소비자는 이 번호 하나로 어디까지 읽었는지 기억합니다.'],
+        code: ['stream_vs_queue.py', 27, 39, [28, 37, 38]],
+        v: { tail: 3, oldest: 0, cA: 0, cR: 2, cL: 6 }, hudOff: ['cA'], show: [...TAPE, ...ALLC], tags: ['len', 'rail'], spot: 'tail', flows: [],
+        board: { h: 'append', l: 'offset = len(LOG)   # 4\nLOG.append({...})\nreturn 4' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: R.append(4), tone: 'user', speed: 240 }); if (!api.alive()) return;
+          api.set({ tail: 4 }, 200); api.burst([cx(4), 15, CH], 'ok');
+        } },
+      { g: '해법', nm: 'Stream 선언', title: '인자 하나로 Stream이 된다',
+        body: ['queue_declare에 <b>x-queue-type: stream</b>을 주고 durable로 선언합니다. 발행 코드는 일반 큐와 똑같이 basic_publish를 씁니다. 프로듀서는 한 줄도 바뀌지 않습니다.', '전체 이력이 필요한 이벤트 소싱과 감사 로그, 수십 소비자가 같은 데이터를 읽는 fan-out, offset을 되감는 재처리 파이프라인이 Stream의 자리입니다.'],
+        code: ['declare_stream.py', 16, 37, [19, 21, 32, 36]],
+        v: { tail: 4, oldest: 0, cA: 0, cR: 2, cL: 6 }, hudOff: ['cA'], show: [...TAPE, ...ALLC], tags: ['xqt', 'same'], spot: 'prod', flows: [],
+        board: { h: '언제 쓰나', l: '✓ 이벤트 소싱 · audit 로그\n✓ 대용량 fan-out\n✓ offset 되감아 재처리' } },
+      { g: '원리', nm: 'offset 소비', title: '소비자는 읽을 자리를 직접 고른다',
+        body: ['전용 Stream 프로토콜 클라이언트(rstream)로 붙습니다. 포트는 5552이고, 서버에 <b>rabbitmq_stream</b> 플러그인이 켜져 있어야 합니다. AMQP로도 읽을 수 있지만 prefetch와 수동 ack가 필요합니다.', '메시지를 하나 처리할 때마다 <b>store_offset</b>으로 이름(analytics) 별 위치를 서버에 남깁니다. 다시 접속하면 거기서 이어 읽습니다.'],
+        code: ['consume_offset.py', 24, 37, [24, 27, 30, 36]],
+        v: { tail: 4, oldest: 0, cA: 0, cR: 2, cL: 6 }, show: [...TAPE, ...ALLC, 'pinA'], tags: ['port', 'store'], spot: 'conA', flows: [],
+        board: { h: 'analytics', l: '읽음    offset 0\nstore   0 → 커서 <span class="hi">1</span>\n재접속  1부터 이어 읽기' },
+        run: async (api) => {
+          await api.wait(600);
+          await api.shoot({ path: R.take(0, 'A'), tone: 'user', speed: 220 }); if (!api.alive()) return;
+          api.set({ cA: 1 }, 700);
+        } },
+      { g: '원리', nm: '시작점 5가지', title: '어디서부터 읽을지 다섯 가지로 정한다',
+        body: ['<b>FIRST</b>는 남아 있는 가장 오래된 메시지부터, LAST는 마지막 청크(묶음)부터, NEXT는 붙은 뒤에 새로 들어오는 것만 읽습니다.', 'OFFSET은 정수 위치를, TIMESTAMP는 그 시각 이후를 지정합니다. 세 소비자에게 서로 다른 시작점을 주면 핀이 세 자리에 꽂힙니다.'],
+        code: ['consume_offset.py', 39, 47, [40, 41, 42, 43, 44, 45]],
+        v: { tail: 4, oldest: 0, cA: 0, cR: 2, cL: 5 }, show: [...TAPE, ...ALLC, 'pinA', 'pinR', 'pinL'], tags: ['first', 'off2', 'next'], spot: null, flows: [],
+        board: { h: 'OffsetType', head: true, rows: [['이름', '시작 위치'], ['FIRST', '가장 오래된 것'], ['LAST', '마지막 청크'], ['NEXT', '이후 새 것만'], ['OFFSET', '정수 위치'], ['TIMESTAMP', '그 시각 이후']] } },
+      { g: '결과', nm: '독립 재생', title: '세 커서가 같은 로그를 따로 읽는다',
+        body: ['analytics는 처음부터 끝까지, reprocess는 offset 2부터 다시 읽습니다. live-feed는 지금 이후 것만 기다립니다. 누구도 메시지를 가져가 지우지 않으니 셋은 서로 방해하지 않습니다.', '새 메시지 offset 5가 들어오자 <b>셋이 모두</b> 받습니다. 새 소비자를 나중에 붙여도 남아 있는 과거를 처음부터 재생할 수 있습니다.'],
+        call: ['핵심', '경쟁 소비가 아니라 독립 재생입니다. 위치는 소비자가 들고, 로그는 그대로 둡니다.'],
+        code: ['MultiConsumer.java', 22, 47, [24, 31, 38, 44]],
+        v: { tail: 4, oldest: 0, cA: 0, cR: 2, cL: 5 }, show: [...TAPE, ...ALLC, 'pinA', 'pinR', 'pinL'], tags: ['fresh'], spot: null, flows: [],
+        board: { h: '읽은 범위 (핀 = 다음에 읽을 자리)', l: 'analytics  0 … <span class="ok">5</span>\nreprocess  2 … <span class="ok">5</span>\nlive-feed  <span class="ok">5</span> 만' },
+        run: async (api) => {
+          await api.wait(500);
+          api.set({ cA: 4, cR: 4 }, 2600);
+          await api.wait(2900); if (!api.alive()) return;
+          await api.shoot({ path: R.append(5), tone: 'user', speed: 260 }); if (!api.alive()) return;
+          api.set({ tail: 5 }, 200);
+          api.shoot({ path: R.take(5, 'A'), tone: 'user', speed: 220 });
+          api.shoot({ path: R.take(5, 'R'), tone: 'user', speed: 220 });
+          await api.shoot({ path: R.take(5, 'L'), tone: 'user', speed: 220 }); if (!api.alive()) return;
+          api.set({ cA: 6, cR: 6, cL: 6 }, 700);
+        } },
+      { g: '주의', nm: 'retention', title: '쌓기만 하면 디스크가 찬다',
+        body: ['그래서 retention을 반드시 정합니다. <b>x-max-age</b>는 시간(7D), x-max-length-bytes는 용량(5GB) 기준입니다. retention은 나중에 policy로 바꿀 수 있고, 타입과 세그먼트 크기는 선언 때 정합니다.', '로그는 세그먼트 파일로 나뉘어 저장되고(기본 500MB, 이 코드는 100MB), 삭제도 가장 오래된 세그먼트부터 통째로 일어납니다. 잘린 offset은 다시 읽을 수 없으니 보존 기간은 재처리 요구에 맞춥니다.'],
+        code: ['declare_stream.py', 22, 46, [23, 24, 26, 40, 41, 42]],
+        v: { tail: 5, oldest: 0, cA: 6, cR: 6, cL: 6 }, show: [...TAPE, ...ALLC], tags: ['age', 'cut', 'gone'], spot: 'seg0', flows: [],
+        board: { h: 'retention 인자', l: 'x-max-age            "7D"\nx-max-length-bytes   5GB\nsegment-size         100MB\n단위  Y M D h m s' },
+        run: async (api) => {
+          await api.wait(1400);
+          api.burst([40, 15, CH]); api.set({ oldest: 2 }, 300);
+        } },
+      { g: '해법', nm: 'super stream', title: '파티션으로 나눈 super stream',
+        body: ['Stream 하나는 리더 노드 하나가 쓰기를 맡아 확장에 한계가 있습니다. 3.11부터 있는 <b>super stream</b>은 여러 Stream을 파티션으로 묶은 것으로, Kafka의 파티션 토픽에 해당합니다.', 'add_super_stream에 파티션 3개를 주면 orders.events-0/1/2가 한꺼번에 생깁니다. 메시지는 라우팅 키 해시로 파티션에 흩어지고, 같은 키는 늘 같은 파티션에 가서 키 단위 순서가 지켜집니다.'],
+        code: ['super_stream.sh', 4, 21, [5, 6, 7, 12, 13]],
+        v: { tail: 5, oldest: 2, cA: 6, cR: 6, cL: 6 }, hudOff: ['tail', 'oldest', 'cA'], show: SUPER, tags: ['hash', 'order'], spot: 'router', flows: ['in', 'r0', 'r1', 'r2', 'w0', 'w1', 'w2'],
+        board: { h: 'add_super_stream orders.events', l: '--partitions 3\n--max-age 7D\n→ orders.events-0 · 1 · 2' } },
+      { g: '해법', nm: '재처리', title: '버그가 났다면 그 시각으로 되감는다',
+        body: ['list_queues의 arguments로 파티션마다 retention이 걸렸는지 보고, stream_status로 파티션의 offset을 봅니다.', '잘못 처리한 시점을 찾았다면 소비자를 <b>TIMESTAMP</b>로 그 시각부터 다시 구독합니다. 같은 메시지를 두 번 받아도 괜찮게 처리를 멱등으로 만들고, 끝나면 store_offset으로 위치를 다시 저장합니다.'],
+        code: ['super_stream.sh', 23, 34, [24, 28, 31, 32, 33, 34]],
+        v: { tail: 5, oldest: 2, cA: 6, cR: 6, cL: 6 }, hudOff: ['tail', 'oldest', 'cA'], show: SUPER, tags: ['ts', 'idem'], spot: null, flows: ['in', 'r0', 'r1', 'r2', 'w0', 'w1', 'w2'],
+        board: { h: '재처리 절차', l: '1) 잘못된 시점 timestamp 확보\n2) TIMESTAMP 로 재구독\n3) 멱등 처리\n4) store_offset 으로 저장' } },
+      { g: '정리', nm: 'Kafka와 견줘', title: '기존 RabbitMQ에 로그를 더한다',
+        body: ['Stream과 Kafka는 둘 다 append-only 로그에 offset으로 재생합니다. Stream은 AMQP와 전용 Stream 프로토콜을 함께 지원합니다.', '이미 RabbitMQ를 쓰고 있고 재생 가능한 로그가 필요하다면, 새 시스템을 들이는 대신 <b>Stream</b>을 더하는 편이 가볍습니다.'],
+        call: ['정리', '큐는 일을 나눠 주고 지웁니다. Stream은 기록을 남기고, 읽을 자리는 소비자가 정합니다.'],
+        code: ['super_stream.sh', 36, 39, [37, 38, 39]],
+        v: { tail: 5, oldest: 2, cA: 6, cR: 6, cL: 6 }, show: [...TAPE, ...ALLC, 'pinA', 'pinR', 'pinL'], tags: [], spot: null, flows: [],
+        board: { h: '고르는 기준', head: true, rows: [['', '일반 큐', 'Stream'], ['읽으면', '삭제', '보존'], ['소비자 여럿', '나눠 가짐', '각자 전체'], ['위치', '브로커', '소비자 offset'], ['되감기', '불가', '가능']] } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

@@ -18,7 +18,8 @@ const URL = `http://localhost:8766/${name}.html`;
   page.on('pageerror', (e) => errs.push('pageerror ' + e.message));
   page.on('console', (m) => { if (m.type() === 'error') errs.push('console ' + m.text()); });
   await page.goto(URL + '#s=0', { waitUntil: 'networkidle', timeout: 60000 });
-  await page.waitForFunction(() => window.__iso && window.__iso.steps, null, { timeout: 30000 }); // 부하가 크면 늦게 뜬다
+  try { await page.waitForFunction(() => window.__iso && window.__iso.steps, null, { timeout: 30000 }); } // 부하가 크면 늦게 뜬다
+  catch (e) { console.log(errs.length ? '페이지 오류로 시작하지 못함: ' + JSON.stringify(errs) : '시간 초과(페이지 오류 없음, 부하 탓이면 다시 돌린다)'); console.log('문제 합계: 1'); await browser.close(); return; }
   await page.waitForTimeout(1500);
   const n = await page.evaluate(() => window.__iso.steps.length);
   let total = 0;
@@ -56,8 +57,27 @@ const URL = `http://localhost:8766/${name}.html`;
       if (narr.bottom > innerHeight + 2) res.push('설명 패널이 화면 아래로 넘침(' + Math.round(narr.bottom) + 'px)');
       return [...new Set(res)];
     });
+    // 주의(합계에 넣지 않음): 화면에서 8px 보다 작게 찍히는 면 글자, 무대 밖으로 나간 무대 글자(label)
+    const warns = await page.evaluate(() => {
+      const st = document.getElementById('stage').getBoundingClientRect();
+      const shown = (t) => { if (t.closest('.off') || !t.textContent.trim()) return false; for (let e = t; e && e.id !== 'svg'; e = e.parentElement) { const cs = getComputedStyle(e); if (cs.opacity === '0' || cs.display === 'none' || cs.visibility === 'hidden') return false; } return true; };
+      const w = [];
+      for (const t of document.querySelectorAll('#svg .face-t')) {
+        if (!shown(t)) continue;
+        const m = t.getScreenCTM(); if (!m) continue;
+        const px = parseFloat(getComputedStyle(t).fontSize) * Math.hypot(m.c, m.d); // 글자 높이 방향(y축)이 화면에서 늘거나 준 만큼
+        if (px < 8) w.push('면 글자가 작음(' + px.toFixed(1) + 'px): ' + t.textContent.trim().slice(0, 20));
+      }
+      for (const t of document.querySelectorAll('#svg .stage-t')) {
+        if (!shown(t)) continue;
+        const r = t.getBoundingClientRect();
+        if (r.width && (r.left < st.left - 1 || r.right > st.right + 1 || r.top < st.top - 1 || r.bottom > st.bottom + 1)) w.push('무대 글자가 무대 밖: ' + t.textContent.trim().slice(0, 20));
+      }
+      for (const v of document.querySelectorAll('.hc .v')) if (v.scrollWidth > v.clientWidth + 2) w.push('계기판 값이 칸을 넘침: ' + v.textContent.trim().slice(0, 20));
+      return [...new Set(w)];
+    });
     total += issues.length;
-    console.log(String(i + 1).padStart(2), issues.length ? issues.join(' ; ') : 'ok');
+    console.log(String(i + 1).padStart(2) + ' ' + (issues.length ? issues.join(' ; ') : 'ok') + (warns.length ? '  · 주의: ' + warns.join(' ; ') : ''));
   }
   const m = await browser.newPage({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 2 });
   await m.goto(URL + '#s=1', { waitUntil: 'networkidle', timeout: 60000 });
