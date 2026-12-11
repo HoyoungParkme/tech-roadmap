@@ -18,7 +18,8 @@ const URL = `http://localhost:8766/${name}.html`;
   page.on('pageerror', (e) => errs.push('pageerror ' + e.message));
   page.on('console', (m) => { if (m.type() === 'error') errs.push('console ' + m.text()); });
   await page.goto(URL + '#s=0', { waitUntil: 'networkidle', timeout: 60000 });
-  await page.waitForFunction(() => window.__iso && window.__iso.steps, null, { timeout: 30000 }); // 부하가 크면 늦게 뜬다
+  try { await page.waitForFunction(() => window.__iso && window.__iso.steps, null, { timeout: 30000 }); } // 부하가 크면 늦게 뜬다
+  catch (e) { console.log(errs.length ? '페이지 오류로 시작하지 못함: ' + JSON.stringify(errs) : '시간 초과(페이지 오류 없음, 부하 탓이면 다시 돌린다)'); console.log('문제 합계: 1'); await browser.close(); return; }
   await page.waitForTimeout(1500);
   const n = await page.evaluate(() => window.__iso.steps.length);
   let total = 0;
