@@ -312,7 +312,7 @@
           const from = (m.pos || [0, 0, 0]).slice(), t0 = performance.now(), e = (k) => 1 - Math.pow(1 - k, 3);
           const f = (now) => {
             if (my !== token) return res();
-            const k = Math.min(1, (now - t0) / ms), q = e(k);
+            const k = ms > 0 ? Math.min(1, (now - t0) / ms) : 1, q = e(k); // 길이 0 구간(ms 0)이면 0/0 = NaN 이 되므로 바로 끝낸다
             m.to(...from.map((v, i) => v + ((to[i] || 0) - v) * q));
             if (k < 1) requestAnimationFrame(f); else res();
           };
