@@ -97,5 +97,5 @@
 - check.cjs 의 "무대 밖" 은 어느 쪽으로 몇 px 넘었는지 함께 찍는다(예: 무대 밖(오른 12px)).
 - node(id, el) 로 켜고 끄기는 class 'n' 이 있는 요소에만 먹는다. link()·label() 이 돌려준 선·글자를 바로 등록하지 말고, el('g', { class: 'n' }) 묶음에 넣어 그 묶음을 등록한다.
 - 설명 카드 `l` 한 줄 안에서 공백 두 칸은 열 구분으로 쓰인다.
-- run 안의 api.paint·api.dashed 는 단계를 넘겨도 남는다. ISO.Lesson({ resetRun: true, ... }) 를 주면 단계를 넘길 때 run 이 바꾼 색·점선을 처음 모양으로 되돌린다(enter() 에서 직접 칠한 것은 그대로). 새 장은 resetRun: true 를 권한다.
+- run 안의 api.paint·api.dashed 는 단계를 넘겨도 남는다. ISO.Lesson({ resetRun: true, ... }) 를 주면 단계를 넘길 때 run 이 바꾼 색·점선을 처음 모양으로 되돌린다(enter() 에서 직접 칠한 것은 그대로. enter() 가 끝난 뒤 run·타이머에서 부른 ISO.paint·ISO.dashed 도 되돌린다). 새 장은 resetRun: true 를 권한다.
 - 계기판 값이 칸보다 길면 틀이 글자를 12px 까지 줄인다. 그래도 넘치면 check 가 "· 주의: 계기판 값이 칸을 넘침" 을 띄운다.

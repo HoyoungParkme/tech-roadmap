@@ -246,6 +246,12 @@
     }
     // C.resetRun: true 면 run 안의 api.paint·api.dashed 로 바꾼 색·점선을 단계를 넘길 때 처음 모양으로 되돌린다
     const touched = new Map();
+    let recording = false; // enter() 가 끝난 뒤(= run 과 타이머)에 ISO.paint·ISO.dashed 로 칠한 것도 기록한다
+    if (C.resetRun) {
+      const p0 = ISO.paint, d0 = ISO.dashed;
+      ISO.paint = (g, t) => { if (recording) keep(g); return p0(g, t); };
+      ISO.dashed = (g, on, t) => { if (recording) keep(g); return d0(g, on, t); };
+    }
     function keep(g) {
       if (!C.resetRun || !g) return;
       const shapes = g._faces ? [g] : [...g.querySelectorAll('g')].filter((x) => x._faces);
@@ -254,6 +260,7 @@
     function go(i, opts = {}) {
       if (i < 0 || i >= C.steps.length) return;
       const changed = i !== cur || opts.force;
+      recording = false;
       for (const [f, [fill, dash]] of touched) { if (fill == null) f.removeAttribute('fill'); else f.setAttribute('fill', fill); f.classList.toggle('dash', dash); }
       touched.clear();
       if (i !== cur) F.purgeShots(); // 앞 단계 run 이 쏜 패킷이 새 단계 화면에 남지 않게
@@ -261,6 +268,7 @@
       const s = C.steps[i];
       setScene(s, !!opts.instant);
       if (scene.enter) scene.enter(s, i, !!opts.instant); // 단계에 들어올 때 한 번 (범주형 상태 바꾸기)
+      recording = true;
       if (changed && !opts.instant) for (const k in hudEl) {
         if (s.v && k in s.v && Math.round(V.cur[k]) !== Math.round(s.v[k])) { hudEl[k].classList.remove('flash'); void hudEl[k].offsetWidth; hudEl[k].classList.add('flash'); }
       }
