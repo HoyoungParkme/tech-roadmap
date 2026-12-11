@@ -134,7 +134,7 @@
         const off = hudOff.includes(k) || v[k] == null || Number.isNaN(v[k]);
         const t = off ? '—' : typeof v[k] === 'string' && typeof h.fmt !== 'function' ? esc(v[k]) : String((typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v)); // 글자 값은 그대로
         const vEl = hudEl[k].querySelector('.v');
-        if (vEl.innerHTML !== t) { vEl.innerHTML = t; vEl.classList.toggle('txt', /[가-힣]/.test(t.replace(/<[^>]+>/g, ''))); }
+        if (vEl.innerHTML !== t) { vEl.innerHTML = t; vEl.classList.toggle('txt', /[가-힣]/.test(t.replace(/<[^>]+>/g, ''))); vEl.style.fontSize = ''; if (vEl.scrollWidth > vEl.clientWidth + 1) vEl.style.fontSize = Math.max(12, parseFloat(getComputedStyle(vEl).fontSize) * vEl.clientWidth / vEl.scrollWidth).toFixed(1) + 'px'; } // 긴 값은 칸에 맞게 글자를 줄인다(최소 12px)
         const tn = !off && h.tone ? h.tone(v[k], v) : ''; // 끈 칸은 색도 끈다
         hudEl[k].classList.toggle('bad', tn === 'bad'); hudEl[k].classList.toggle('good', tn === 'good');
       }

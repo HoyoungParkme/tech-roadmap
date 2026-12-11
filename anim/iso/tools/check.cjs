@@ -72,6 +72,7 @@ const URL = `http://localhost:8766/${name}.html`;
         const r = t.getBoundingClientRect();
         if (r.width && (r.left < st.left - 1 || r.right > st.right + 1 || r.top < st.top - 1 || r.bottom > st.bottom + 1)) w.push('무대 글자가 무대 밖: ' + t.textContent.trim().slice(0, 20));
       }
+      for (const v of document.querySelectorAll('.hc .v')) if (v.scrollWidth > v.clientWidth + 2) w.push('계기판 값이 칸을 넘침: ' + v.textContent.trim().slice(0, 20));
       return [...new Set(w)];
     });
     total += issues.length;

@@ -92,6 +92,7 @@
     // fit: 세계 길이(면의 폭). 글자가 더 길면 글자 크기를 줄여 맞춘다
     const fitNow = () => { if (!o.fit) return; t.setAttribute('font-size', o.size || 11); try { const w = t.getBBox().width; if (w > o.fit) t.setAttribute('font-size', ((o.size || 11) * o.fit / w).toFixed(2)); } catch (e) { /* 그려지기 전 */ } };
     fitNow();
+    if (o.fit && document.fonts) document.fonts.ready.then(fitNow); // 웹 글꼴이 늦게 오면 다 받은 뒤 다시 맞춘다
     t._say = (text) => { t.textContent = text; fitNow(); }; // 면 글자 바꾸기 (fit 이 있으면 다시 맞춘다)
     return t;
   }
