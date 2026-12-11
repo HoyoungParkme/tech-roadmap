@@ -19,7 +19,7 @@
                board: { h, l } | { h, cmp: [[이름, 전, 후, 단위]] } | { h, rows: [[칸...]], head } | null, run: async (api) => {} }],
    })
 
-   ctx = { svg, L: { floor, link, spot, pk, node, fx, tag }, N, T, S, FLOW, ISO, P, el, tag(id, o), spot(id, at, r), node(id, g) }
+   ctx = { svg, L: { floor, link, spot, pk, node, fx, tag }, N, T, S, FLOW, ISO, P, el, tag(id, o), spot(id, at, r, {front}), node(id, g) }
      - L.floor: 선·패킷·노드보다 아래 층(바닥 판, 구역 바닥). box(L.floor, ...) 를 node(id, g) 로 등록하면 켜고 끌 수 있다.
      - N[id]: 단계의 show 로 켜고 끄는 노드(g). 꺼지면 위에서 내려오며 나타난다. g 에 class 'n' 이 있어야 움직임이 붙는다.
      - T[id]: 꼬리표. 단계의 tags 에 있으면 차례로 나타난다.
@@ -109,7 +109,7 @@
     const ctx = {
       svg, L, N, T, S, FLOW, ISO, P, el,
       tag: (id, o) => (T[id] = ISO.tag(o.parent || L.tag, o)), // o.parent: mover 를 주면 함께 움직인다
-      spot: (id, at, r) => (S[id] = ISO.spot(L.spot, at, r)),
+      spot: (id, at, r, o = {}) => (S[id] = ISO.spot(o.front ? L.fx : L.spot, at, r)), // o.front: 노드 위 층에 그린다(상자 윗면에 올린 것을 가리킬 때)
       node: (id, g) => { N[id] = g; return g; },
     };
     const scene = C.build(ctx) || {};

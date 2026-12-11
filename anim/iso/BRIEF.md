@@ -99,3 +99,4 @@
 - 설명 카드 `l` 한 줄 안에서 공백 두 칸은 열 구분으로 쓰인다.
 - run 안의 api.paint·api.dashed 는 단계를 넘겨도 남는다. ISO.Lesson({ resetRun: true, ... }) 를 주면 단계를 넘길 때 run 이 바꾼 색·점선을 처음 모양으로 되돌린다(enter() 에서 직접 칠한 것은 그대로. enter() 가 끝난 뒤 run·타이머에서 부른 ISO.paint·ISO.dashed 도 되돌린다). 새 장은 resetRun: true 를 권한다.
 - 계기판 값이 칸보다 길면 틀이 글자를 12px 까지 줄인다. 그래도 넘치면 check 가 "· 주의: 계기판 값이 칸을 넘침" 을 띄운다.
+- 상자나 판 위에 올린 것을 고리로 가리킬 때는 ctx.spot(id, at, r, { front: true }) 로 노드 위 층에 그린다(기본은 노드 아래 바닥 층이라 상자에 가려진다).
