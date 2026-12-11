@@ -60,12 +60,12 @@ const URL = `http://localhost:8766/${name}.html`;
     // 주의(합계에 넣지 않음): 화면에서 8px 보다 작게 찍히는 면 글자, 무대 밖으로 나간 무대 글자(label)
     const warns = await page.evaluate(() => {
       const st = document.getElementById('stage').getBoundingClientRect();
-      const shown = (t) => !t.closest('.off') && getComputedStyle(t).opacity !== '0' && t.textContent.trim();
+      const shown = (t) => { if (t.closest('.off') || !t.textContent.trim()) return false; for (let e = t; e && e.id !== 'svg'; e = e.parentElement) { const cs = getComputedStyle(e); if (cs.opacity === '0' || cs.display === 'none' || cs.visibility === 'hidden') return false; } return true; };
       const w = [];
       for (const t of document.querySelectorAll('#svg .face-t')) {
         if (!shown(t)) continue;
         const m = t.getScreenCTM(); if (!m) continue;
-        const px = parseFloat(getComputedStyle(t).fontSize) * Math.sqrt(Math.abs(m.a * m.d - m.b * m.c));
+        const px = parseFloat(getComputedStyle(t).fontSize) * Math.hypot(m.c, m.d); // 글자 높이 방향(y축)이 화면에서 늘거나 준 만큼
         if (px < 8) w.push('면 글자가 작음(' + px.toFixed(1) + 'px): ' + t.textContent.trim().slice(0, 20));
       }
       for (const t of document.querySelectorAll('#svg .stage-t')) {
