@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lag 모니터링과 알람 · Apache Kafka</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Kafka III-2-1. Lag 모니터링과 알람 — 파티션 줄 3개의 latest·committed 깃발 사이가 lag. 뒤쪽으로 exporter → Prometheus → Grafana / Alertmanager → Slack */
+(() => {
+  const { el, box, server, cyl, link, label, faceText, panel, paint, mover } = ISO;
+
+  // 기존 챕터의 코드 (kafka/part3/III-2-1.html 에서. lag-formula.md 11·12줄, grafana.json 36줄은 사실을 바로잡음)
+  const CODE = {
+    'lag-formula.md': ["# Lag 공식 — 가장 먼저 외워야 할 한 줄","","## 정의","","```","Lag(partition) = Topic latest offset − Consumer committed offset","```","","## 각 값의 의미","","- **Topic latest offset (CLI 표기 LOG-END-OFFSET)**","  - 컨슈머가 읽을 수 있는 끝 = high watermark (ISR 복제가 끝난 위치 + 1)","  - \"지금까지 총 몇 개가 들어왔는가\"","","- **Consumer committed offset**","  - Consumer Group이 __consumer_offsets 에 커밋한 위치","  - \"내가 어디까지 읽고 처리했는가\"","","- **Lag**","  - Lag = 0  → 실시간 처리 (idle)","  - Lag > 0  → 처리 대기 중","  - Lag 지속 증가 → Consumer가 못 따라감 (장애 신호)","","## 예시","","| 시간 | latest | committed | Lag | 해석 |","|:--|:--|:--|:--|:--|","| 09:00 | 10000 | 9985  | 15   | 정상 |","| 09:01 | 11000 | 10800 | 200  | 약간 밀림 |","| 09:02 | 12000 | 10900 | 1100 | ⚠ 임계 초과 |","| 09:03 | 13000 | 10950 | 2050 | 🚨 위험 |","","## 왜 Lag이 가장 중요한 지표인가?","- 메시지 수가 아닌 \"처리 지연\"을 직접 나타낸다","- 사용자 체감 지연시간과 직결된다","- Consumer 성능 / 다운 / 무한루프를 가장 먼저 잡는다","","# → Step 2: 실제로 Lag을 어떻게 측정하나?"],
+    'describe.sh': ["#!/usr/bin/env bash","# Consumer Group Lag 조회 — Kafka 기본 CLI","# 사용 시점: \"처리가 느려진 것 같다\" 싶을 때 가장 먼저 친다","","BROKER=\"kafka-1.internal:9092\"","GROUP=\"order-processor\"","","# ── 1. 모든 Consumer Group 목록 ──────────────────","kafka-consumer-groups.sh --bootstrap-server \"$BROKER\" --list","","# 출력 예시:","#   order-processor","#   payment-processor","#   notification-sender","","# ── 2. 특정 Group의 partition별 Lag 조회 ────────","kafka-consumer-groups.sh \\","  --bootstrap-server \"$BROKER\" \\","  --group \"$GROUP\" \\","  --describe","","# 출력 예시:","# GROUP            TOPIC   PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG","# order-processor  orders  0          11200           12000           800","# order-processor  orders  1          11195           12010           815","# order-processor  orders  2          11210           11995           785","#                                                                 ────────","#                                                                 합계: 2400","","# ── 3. 합계 추출 (awk) ─────────────────────────────","kafka-consumer-groups.sh \\","  --bootstrap-server \"$BROKER\" --group \"$GROUP\" --describe \\","  2>/dev/null | awk \"NR>1 {sum+=\\$6} END {print sum+0}\"","","# ── 4. 임계 초과 시 알람 (간이 버전) ──────────────","THRESHOLD=1000","TOTAL_LAG=$(kafka-consumer-groups.sh \\","  --bootstrap-server \"$BROKER\" --group \"$GROUP\" --describe \\","  2>/dev/null | awk \"NR>1 {sum+=\\$6} END {print sum+0}\")","","if [ \"$TOTAL_LAG\" -gt \"$THRESHOLD\" ]; then","  echo \"🚨 $GROUP 전체 Lag = $TOTAL_LAG > $THRESHOLD\"","  # cron + bash 로는 한계 분명 → 다음 단계: exporter","fi","","# 한계","#   ❌ 매번 사람이 친다 (자동화 안 됨)","#   ❌ 추세(시간에 따른 변화)를 보기 어렵다","#   ❌ 여러 Group을 한눈에 못 본다","#   ❌ 알람 인프라가 따로 필요","#","# → 다음 단계: Prometheus Exporter로 상시 수집"],
+    'prometheus.yml': ["# Prometheus 설정 — Kafka Lag 시계열 수집","# 구조:","#   kafka-exporter (:9308) — 브로커에서 Lag 긁어와 /metrics 노출","#   prometheus     (:9090) — 15초마다 scrape","#   grafana        (:3000) — Prometheus를 datasource로 사용","","global:","  scrape_interval: 15s        # 15초 간격 (Prometheus 기본값은 1m)","  evaluation_interval: 15s    # 알람 규칙 평가 주기","  external_labels:","    cluster: kafka-prod","    region: ap-northeast-2","","# ── 알람 규칙 파일 ───────────────────────────────────","rule_files:","  - /etc/prometheus/rules/kafka-lag.yaml","","# ── Alertmanager 연결 (Slack 호출 담당) ──────────────","alerting:","  alertmanagers:","    - static_configs:","        - targets: [\"alertmanager:9093\"]","","# ── scrape 대상: kafka-exporter ──────────────────────","scrape_configs:","  - job_name: \"kafka-exporter\"","    scrape_interval: 15s","    static_configs:","      - targets: [\"kafka-exporter:9308\"]","        labels: { cluster: kafka-prod }","    # 노출 메트릭:","    #   kafka_consumergroup_lag{consumergroup, topic, partition}","    #   kafka_consumergroup_current_offset{consumergroup, topic, partition}","    #   kafka_topic_partition_current_offset{topic, partition}","","  - job_name: \"kafka-jmx\"","    static_configs:","      - targets: [\"kafka-1:7071\", \"kafka-2:7071\", \"kafka-3:7071\"]","","# ── PromQL 예시 (Grafana 패널에서 사용) ───────────────","#  1. Group별 총 Lag      → sum by (consumergroup) (kafka_consumergroup_lag)","#  2. partition top 10    → topk(10, kafka_consumergroup_lag)","#  3. Lag 증가 속도       → deriv(kafka_consumergroup_lag[5m])","#  4. Consumer 처리량     → rate(kafka_consumergroup_current_offset[1m])","#  5. Producer 입력량     → rate(kafka_topic_partition_current_offset[1m])","#     → 4 < 5 가 지속되면 Lag은 반드시 누적된다","","# 한계와 보완","#   ✓ 시계열 저장 → 추세 분석 가능","#   ✓ PromQL → 유연한 집계","#   ❌ 숫자만으로는 직관적이지 않다 → Grafana 필요","#   ❌ 단순 임계값은 false positive 많다 → 다음 단계 알람 규칙","","# → Step 4: Grafana 대시보드로 한눈에 본다"],
+    'grafana.json': ["{","  \"dashboard\": {","    \"title\": \"Kafka Consumer Lag — order-processor\",","    \"uid\": \"kafka-lag-order-processor\",","    \"tags\": [\"kafka\", \"lag\", \"consumer\"],","    \"refresh\": \"30s\",","    \"time\": { \"from\": \"now-1h\", \"to\": \"now\" },","    \"panels\": [","      {","        \"id\": 1, \"type\": \"stat\",","        \"title\": \"총 Lag (Consumer Group)\",","        \"gridPos\": { \"x\": 0, \"y\": 0, \"w\": 6, \"h\": 4 },","        \"targets\": [{","          \"expr\": \"sum by (consumergroup) (kafka_consumergroup_lag{consumergroup=\\\"order-processor\\\"})\",","          \"legendFormat\": \"{{consumergroup}}\"","        }],","        \"fieldConfig\": { \"defaults\": { \"thresholds\": {","          \"mode\": \"absolute\",","          \"steps\": [","            { \"color\": \"green\",  \"value\": 0 },","            { \"color\": \"yellow\", \"value\": 500 },","            { \"color\": \"orange\", \"value\": 1000 },","            { \"color\": \"red\",    \"value\": 5000 }","          ]","        } } }","      },","      {","        \"id\": 2, \"type\": \"timeseries\",","        \"title\": \"Lag 시간 추이 (1시간)\",","        \"gridPos\": { \"x\": 6, \"y\": 0, \"w\": 18, \"h\": 8 },","        \"targets\": [{","          \"expr\": \"sum by (consumergroup) (kafka_consumergroup_lag)\",","          \"legendFormat\": \"{{consumergroup}}\"","        }],","        \"alert\": {","          \"name\": \"Lag 임계 초과 (패널 안 legacy 알림 — Grafana 11+ 에서 제거)\",","          \"conditions\": [{","            \"evaluator\": { \"type\": \"gt\", \"params\": [1000] },","            \"reducer\":   { \"type\": \"avg\" }","          }],","          \"for\": \"5m\"","        }","      },","      {","        \"id\": 3, \"type\": \"heatmap\",","        \"title\": \"Partition별 Lag (heatmap)\",","        \"gridPos\": { \"x\": 0, \"y\": 8, \"w\": 12, \"h\": 6 },","        \"targets\": [{","          \"expr\": \"kafka_consumergroup_lag{consumergroup=\\\"order-processor\\\"}\",","          \"format\": \"heatmap\"","        }]","      },","      {","        \"id\": 4, \"type\": \"timeseries\",","        \"title\": \"Producer 입력 vs Consumer 처리 (records/sec)\",","        \"gridPos\": { \"x\": 12, \"y\": 8, \"w\": 12, \"h\": 6 },","        \"targets\": [","          { \"expr\": \"rate(kafka_topic_partition_current_offset{topic=\\\"orders\\\"}[1m])\", \"legendFormat\": \"Producer (in)\" },","          { \"expr\": \"rate(kafka_consumergroup_current_offset{consumergroup=\\\"order-processor\\\"}[1m])\", \"legendFormat\": \"Consumer (out)\" }","        ]","      }","    ]","  }","}","","/*","  4개 패널이 한 화면에서 답하는 질문:","    [1] 지금 얼마나 밀려 있나?      → Stat (큰 숫자 + 색)","    [2] 추세는 어떤가?              → Time series (1h)","    [3] 특정 partition만 문제인가?  → Heatmap","    [4] 처리가 입력을 따라가는가?    → in vs out 비교","","  → 그러나 사람이 24시간 보고 있을 수 없다","  → Step 5: 임계값 알람으로 Slack에 자동 호출","*/"],
+    'alert.yaml': ["# Prometheus 알람 규칙 — Kafka Lag 임계 초과 시 Slack 호출","# 파일 위치: /etc/prometheus/rules/kafka-lag.yaml","","groups:","  - name: kafka-consumer-lag","    interval: 30s","    rules:","","      # ── [WARNING] Lag > 1000 이 5분 지속 ──────────────","      - alert: KafkaConsumerLagWarning","        expr: sum by (consumergroup) (kafka_consumergroup_lag) > 1000","        for: 5m","        labels:","          severity: warning","          team: data-platform","        annotations:","          summary: \"Consumer Group {{ $labels.consumergroup }} Lag 경고\"","          description: \"Lag 이 5분간 1000 초과. 현재 {{ $value }}\"","          runbook_url: \"https://wiki/runbook/kafka-lag\"","","      # ── [CRITICAL] Lag > 5000 이 5분 지속 ─────────────","      - alert: KafkaConsumerLagCritical","        expr: sum by (consumergroup) (kafka_consumergroup_lag) > 5000","        for: 5m","        labels:","          severity: critical","          team: data-platform","          page: \"true\"","        annotations:","          summary: \"🚨 {{ $labels.consumergroup }} Lag 위험\"","          description: \"Lag 이 5분간 5000 초과 — 즉시 확인. 현재 {{ $value }}\"","","      # ── [INFO] Lag 증가 속도 (가속도 알람) ─────────────","      - alert: KafkaConsumerLagSpike","        expr: deriv(kafka_consumergroup_lag[5m]) * 60 > 50","        for: 10m","        labels:","          severity: warning","        annotations:","          summary: \"{{ $labels.consumergroup }} Lag 증가 가속 (분당 50+)\"","","---","# Alertmanager 설정 (alertmanager.yml) — Slack 라우팅","route:","  receiver: slack-ops","  group_by: [\"alertname\", \"consumergroup\"]","  group_wait: 30s","  repeat_interval: 4h","  routes:","    - matchers: [severity = \"critical\"]","      receiver: slack-ops-critical","      continue: true","","receivers:","  - name: slack-ops","    slack_configs:","      - api_url: \"https://hooks.slack.com/services/T0XXX/B0XXX/XXX\"","        channel: \"#ops-kafka\"","        title: \"[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}\"","        text: |","          *Group:* {{ .CommonLabels.consumergroup }}","          *Severity:* {{ .CommonLabels.severity }}","          *Description:* {{ .CommonAnnotations.description }}","          *Runbook:* {{ .CommonAnnotations.runbook_url }}","        send_resolved: true","","  - name: slack-ops-critical","    slack_configs:","      - api_url: \"https://hooks.slack.com/services/T0XXX/B0YYY/YYY\"","        channel: \"#ops-kafka-critical\"","        title: \"🚨 [CRITICAL] {{ .CommonLabels.consumergroup }}\"","        text: \"즉시 확인 — {{ (index .Alerts 0).Annotations.description }}\"","        send_resolved: true","","# 5단계 파이프라인 최종 정리","#   ① Lag 정의       — (latest) − (committed)","#   ② CLI 측정       — kafka-consumer-groups.sh --describe","#   ③ Exporter 수집  — Prometheus scrape 15s 간격","#   ④ Grafana 시각화 — 한 화면, 4개 패널","#   ⑤ Slack 알람     — Lag > 1000 / 5000, 5분 지속","#","# → 운영자는 평소엔 잊고, 진짜 문제 때만 깨어난다"],
+  };
+
+  // 세계 좌표: 브로커 판(x 0~300)에 파티션 줄 3개, 프로듀서는 왼쪽 앞, 컨슈머는 오른쪽. 감시 사슬은 판 왼쪽 뒤(-x)로 뻗는다
+  const ROWY = [-56, 0, 56], N = 10;
+  const SX = (k) => 16 + k * 27;                 // 칸 자리 (그림용 칸. 실제 offset 수는 계기판·설명 카드에)
+  const FX = (k) => SX(k) - 4;                   // 깃발 자리: k 번째 칸 앞
+  const PR = [90, 150];                          // 프로듀서 윗변 가운데
+  const KX = 370, KY = -60;                      // 컨슈머 (판 뒤쪽 줄 끝에 붙는다)
+  const EX = [-90, 0], PM = [-160, 0], AM = [-160, 120], SL = [-160, 222]; // exporter · Prometheus · Alertmanager · Slack
+  const GF = { x0: -320, x1: -210 };             // Grafana 판 (y=0, xz 면)
+  const ORANGE = ['#ffe0cf', '#f9b98f', '#ee9a68'];
+  const STAT = (lag) => (lag >= 5000 ? '#f19a9a' : lag >= 1000 ? '#f9b98f' : lag >= 500 ? '#f7e27a' : '#9fd88f');
+  const HEAT = (n) => (n >= 6 ? '#f19a9a' : n >= 4 ? '#f9b98f' : n >= 2 ? '#f7e27a' : '#c5e9b7');
+  const SCRAPE = [[0, 0, 20], [EX[0], 0, 30], [PM[0] + 20, 0, 40]];
+  const TOAM = [[PM[0], 24, 30], [AM[0], AM[1], 30]];
+  const TOSL = [[AM[0], AM[1] + 20, 30], [SL[0], SL[1], 30]];
+  const IN = (r, k) => [[...PR, 40], [SX(k) + 11, 110, 40], [SX(k) + 11, ROWY[r], 30]];
+  const OUT = (r, k) => [[SX(k) + 11, ROWY[r], 30], [SX(k) + 11, ROWY[r], 44], [KX, KY, 30]];
+
+  // 수치 묶음 (e·c: 줄마다 latest·committed 깃발 칸 위치, lag: 실제 lag 합, rin·rout: 초당 입력·처리(예시), al: 알람 상태)
+  const B = { e0: 8, e1: 8, e2: 8, c0: 5, c1: 5, c2: 5, lag: 15, rin: null, rout: null, al: null };
+  const D = { ...B, e0: 9, e1: 9, e2: 9, c0: 3, c1: 3, c2: 3, lag: 2400 };
+  const CORE = ['broker', 'prod', 'cons', 'pLk', 'kLk'];
+  const MON = [...CORE, 'exp', 'prom', 'eLk', 'mLk'];
+  const DASH = [...MON, 'graf', 'gLk'];
+  const ALL = [...DASH, 'am', 'slack', 'aLk', 'sLk'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Apache Kafka', topicId: 'kafka', part: 'Part Ⅲ. 보장과 운영', id: 'III-2-1', kick: 'Part Ⅲ. 보장과 운영 · 챕터 3 / 4',
+      title: 'Lag 모니터링과 알람', sub: 'latest − committed 한 줄을 CLI로 재고, Prometheus·Grafana로 늘 보고, 넘치면 Slack이 부른다.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-2-1.html', next: './III-2-2.html',
+    },
+    hud: [
+      { k: 'lag', label: '총 lag', fmt: 'int', tone: (v) => (v >= 1000 ? 'bad' : v < 1 ? 'good' : '') },
+      { k: 'rin', label: '입력 /초 (예시)', fmt: 'int' },
+      { k: 'rout', label: '처리 /초 (예시)', fmt: 'int' },
+      { k: 'al', label: '알람', fmt: (v) => v, tone: (v) => (v === 'firing' ? 'bad' : v === '조용' ? 'good' : '') },
+    ],
+    init: B,
+    viewBox: [-440, -266, 1010, 486],
+    boardPos: 'tr',
+    legend: [['#fde0a8', '안 읽은 메시지(lag)'], ['#c2d5f7', 'latest · 프로듀서'], ['#a3e1d5', 'committed · 컨슈머'], ['#f9b98f', 'Prometheus'], ['#2c313b', '브로커 · Grafana']],
+    code: CODE,
+    learn: [['lag = latest − committed', 0], ['CLI로 파티션별 lag 보기', 3], ['Prometheus · Grafana로 늘 보기', 8], ['알람 규칙과 Slack 연결', 11]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const ln = (id, path, dash) => { const g = node(id, el('g', { class: 'n' }, L.link)); link(g, path, dash); return g; };
+      ln('pLk', [PR, [PR[0], 90]]);
+      ln('kLk', [[300, KY], [KX, KY]]);
+      ln('eLk', [[0, 0], [EX[0] + 20, 0]]);
+      ln('mLk', [[EX[0] - 20, 0], [PM[0] + 24, 0]]);
+      ln('gLk', [[PM[0] - 24, 0], [GF.x1, 0]]);
+      ln('aLk', [[PM[0], 24], [AM[0], AM[1] - 20]]);
+      ln('sLk', [[AM[0], AM[1] + 20], [SL[0], SL[1] - 22]]);
+
+      spot('row', [150, 0], 150); spot('cons', [KX + 30, KY], 64); spot('prom', [PM[0], 0], 50); spot('graf', [-265, 0], 80); spot('am', [AM[0], AM[1] + 50], 90); spot('exp', [EX[0], 0], 40);
+
+      // 노드 (뒤 → 앞)
+      const graf = node('graf', el('g', { class: 'n' }, L.node));
+      panel(graf, { x: GF.x0, y: 0, w: GF.x1 - GF.x0, h: 80, plane: 'xz', tone: 'dark' });
+      const tile = (x, z, w, h, fill) => { const p = panel(graf, { x, y: 1, z, w, h, plane: 'xz', fill }); return p; };
+      const stat = tile(GF.x0 + 6, 44, 46, 30, STAT(15));
+      const statT = faceText(graf, { at: [GF.x0 + 10, 2, 52], face: 'left', text: '15', size: 13, cls: 'mono' });
+      tile(GF.x0 + 58, 44, 46, 30, '#e8ecf3');
+      const sp = (pts, x0, z0, cls, color) => el('polyline', { points: pts.map(([a, b]) => ISO.P(x0 + a, 2, z0 + b).map((n) => n.toFixed(1)).join(',')).join(' '), fill: 'none', stroke: color, 'stroke-width': 2 }, graf);
+      sp([[3, 4], [12, 6], [20, 5], [28, 12], [36, 18], [43, 26]], GF.x0 + 58, 44, '', '#ee9a68');
+      const heat = [0, 1, 2].map((r) => tile(GF.x0 + 6, 8 + (2 - r) * 10.3, 46, 9, HEAT(1)));
+      tile(GF.x0 + 58, 8, 46, 30, '#e8ecf3');
+      sp([[3, 20], [14, 21], [26, 20], [43, 22]], GF.x0 + 58, 8, '', '#7f9fe0');
+      sp([[3, 19], [14, 14], [26, 12], [43, 10]], GF.x0 + 58, 8, '', '#3bb39d');
+
+      node('prom', cyl(L.node, { x: PM[0], y: PM[1], r: 24, h: 50, tone: ORANGE, bands: [0.5] }));
+      node('exp', server(L.node, { x: EX[0] - 20, y: -20, w: 40, d: 40, h: 40, tone: 'mute' }));
+      const am = node('am', server(L.node, { x: AM[0] - 20, y: AM[1] - 20, w: 40, d: 40, h: 40, tone: 'mute' }));
+      const slack = node('slack', el('g', { class: 'n' }, L.node));
+      box(slack, { x: SL[0] - 22, y: SL[1] - 22, w: 44, d: 44, h: 26, tone: 'ok' });
+      faceText(slack, { at: [SL[0] - 16, SL[1] + 22, 8], face: 'left', text: '#ops', size: 12, cls: 'mono' });
+
+      const broker = node('broker', el('g', { class: 'n' }, L.node));
+      box(broker, { x: 0, y: -90, w: 300, d: 180, h: 12, tone: 'dark' });
+      const cells = [], leo = [], cm = [];
+      ROWY.forEach((y, r) => {
+        box(broker, { x: 8, y: y - 18, w: 284, d: 36, h: 2, z: 12, tone: 'mute', noShadow: true });
+        label(broker, { at: [0, y, 12], text: 'p' + r, cls: 'mono halo', anchor: 'end', dx: -14, dy: 4 });
+        cells.push([...Array(N)].map((_, k) => box(broker, { x: SX(k), y: y - 12, w: 22, d: 24, h: 14, z: 14, tone: 'user', noShadow: true })));
+        const mk = (tone, dy) => { const m = mover(broker, 'flag'); box(m, { x: FX(0), y: y - 16 + dy, w: 3, d: 16, h: 36, z: 14, tone, noShadow: true }); return m; };
+        cm.push(mk('cache', 16)); leo.push(mk('app', 0));
+      });
+      node('prod', server(L.node, { x: PR[0] - 30, y: PR[1], w: 60, d: 60, h: 60, tone: 'app' }));
+      node('cons', server(L.node, { x: KX, y: KY - 30, w: 60, d: 60, h: 60, tone: 'cache' }));
+
+      // 꼬리표
+      tag('leoT', { at: [FX(8), ROWY[0] - 8, 50], text: 'latest offset', dx: 20, dy: -50, tone: 'mono' });
+      tag('cmT', { at: [FX(5), ROWY[0] + 8, 50], text: 'committed offset', dx: -90, dy: -50, tone: 'mono' });
+      tag('lagT', { at: [SX(6) + 11, ROWY[2], 28], text: '사이 = lag', dx: -40, dy: 70, hand: true, tone: 'bad' });
+      tag('idleT', { at: [FX(8), ROWY[2], 50], text: 'lag 0 → 실시간', dx: 20, dy: 60, tone: 'brand' });
+      tag('slowT', { at: [KX, KY + 30, 20], text: '처리가 못 따라감', dx: -120, dy: 50, hand: true, tone: 'bad' });
+      tag('prod', { at: [PR[0] - 30, PR[1] + 60, 30], text: 'Producer', dx: -60, dy: 20 });
+      tag('cons', { at: [KX + 60, KY, 60], text: 'Consumer', dx: 20, dy: -40 });
+      tag('cliT', { at: [KX + 30, KY - 30, 60], text: 'kafka-consumer-groups.sh', dx: -80, dy: -60, tone: 'mono' });
+      tag('p0T', { at: [300, ROWY[0], 12], text: 'p0  800', dx: 60, dy: -30, tone: 'mono' });
+      tag('p1T', { at: [300, ROWY[1], 12], text: 'p1  815', dx: 60, dy: -20, tone: 'mono' });
+      tag('p2T', { at: [300, ROWY[2], 12], text: 'p2  785', dx: 60, dy: -10, tone: 'mono' });
+      tag('manT', { at: [KX + 30, KY - 30, 60], text: '사람이 매번 친다', dx: -80, dy: -60, hand: true, tone: 'bad' });
+      tag('expT', { at: [EX[0], -20, 40], text: 'kafka-exporter :9308', dx: -20, dy: -60, tone: 'mono' });
+      tag('promT', { at: [PM[0], 0, 50], text: 'Prometheus · 15초마다', dx: 30, dy: -70, tone: 'mono' });
+      tag('inT', { at: [...PR, 60], text: 'in 1200/s', dx: -100, dy: -20, tone: 'mono' });
+      tag('outT', { at: [KX + 30, KY - 30, 60], text: 'out 900/s', dx: -60, dy: -50, tone: 'bad mono' });
+      tag('grafT', { at: [GF.x0, 0, 80], text: 'Grafana', dx: -60, dy: 0 });
+      tag('statT', { at: [GF.x0 + 6, 1, 44], text: '총 lag · 색 = 임계', dx: -90, dy: 30, tone: 'mono' });
+      tag('heatT', { at: [GF.x0 + 6, 1, 20], text: 'p1만 뜨겁다', dx: -90, dy: 30, hand: true, tone: 'bad' });
+      tag('legT', { at: [GF.x1, 0, 80], text: '패널 안 알림 = Grafana 11에서 제거', dx: 60, dy: -40, tone: 'mute' });
+      tag('ruleT', { at: [PM[0], 0, 50], text: 'lag > 1000 · for 5m', dx: 30, dy: -70, tone: 'mono' });
+      tag('pendT', { at: [PM[0], 24, 30], text: 'pending → 5분 지켜봄', dx: -150, dy: 20, tone: 'mute' });
+      tag('fireT', { at: [PM[0], 24, 30], text: 'firing', dx: -110, dy: 20, tone: 'bad mono' });
+      tag('spikeT', { at: [PM[0], 0, 50], text: 'deriv × 60 > 50 · for 10m', dx: 30, dy: -70, tone: 'mono' });
+      tag('amT', { at: [AM[0] + 20, AM[1], 30], text: 'Alertmanager', dx: 60, dy: 10 });
+      tag('slT', { at: [SL[0] + 22, SL[1], 20], text: '#ops-kafka', dx: 60, dy: 16, tone: 'brand mono' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        in: { path: [PR, [PR[0], 90]], rate: 1.2, speed: 220, tone: 'user' },
+        out: { path: [[300, KY], [KX, KY]], rate: 0.9, speed: 200, tone: 'user' },
+        scrape: { path: [[0, 0], [EX[0] + 20, 0], [EX[0] - 20, 0], [PM[0] + 24, 0]], rate: 0.5, speed: 200, tone: 'mute' },
+      });
+
+      // 매 프레임: 깃발 위치 → 칸 색, 계기판 lag → Grafana 숫자·색
+      let last = '';
+      return {
+        draw(v) {
+          const E = [v.e0, v.e1, v.e2].map(Math.round), C = [v.c0, v.c1, v.c2].map(Math.round), lag = Math.round(v.lag || 0);
+          const key = [E, C, lag, v.al].join('|');
+          if (key === last) return; last = key;
+          for (let r = 0; r < 3; r++) {
+            cells[r].forEach((c, k) => { c.classList.toggle('off', k >= E[r]); paint(c, k < C[r] ? 'mute' : 'user'); });
+            leo[r].to(E[r] * 27, 0, 0); cm[r].to(C[r] * 27, 0, 0);
+            heat[r]._face.setAttribute('fill', HEAT(E[r] - C[r]));
+          }
+          stat._face.setAttribute('fill', STAT(lag)); statT._say(String(lag));
+          paint(am, v.al === 'firing' ? 'bad' : 'mute');
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: 'lag 공식', title: 'lag = latest − committed',
+        body: ['파티션마다 두 위치가 있습니다. 프로듀서가 쌓은 끝인 <b>latest offset</b>과, 컨슈머 그룹이 어디까지 처리했다고 커밋한 committed offset입니다. 둘 사이가 lag, 곧 아직 처리 안 된 메시지 수입니다.', 'lag 0은 실시간으로 따라가는 상태이고, lag가 계속 늘면 컨슈머가 입력을 못 따라간다는 뜻입니다.'],
+        call: ['한 줄', 'lag(파티션) = latest offset − committed offset. 이 숫자가 처리 지연을 바로 보여 줍니다.'],
+        code: ['lag-formula.md', 1, 22, [6, 11, 15, 20, 21, 22]],
+        v: B, show: CORE, tags: ['leoT', 'cmT', 'lagT', 'prod', 'cons'], spot: 'row', flows: [],
+        board: { h: '한 파티션 (예시)', l: 'latest      10000\ncommitted    9985\n<span class="hi">lag            15</span>' },
+        run: async (api) => {
+          await api.wait(500); api.hide('cmT'); api.hide('lagT');
+          for (let k = 6; k <= 8; k++) {
+            for (let r = 0; r < 3; r++) api.shoot({ path: OUT(r, k - 1), tone: 'user', speed: 420 });
+            await api.wait(700); if (!api.alive()) return;
+            api.set({ c0: k, c1: k, c2: k, lag: [10, 5, 0][k - 6] });
+          }
+          api.show('idleT');
+        } },
+      { g: '문제', nm: 'lag 증가', title: '숫자가 계속 커지면 장애 신호다',
+        body: ['09:00에 15이던 lag가 1분마다 200, 1100, 2050으로 커집니다. 입력은 분당 1000건씩 들어오는데 committed는 거의 그대로입니다.', 'lag는 메시지 수가 아니라 <b>처리 지연</b>을 바로 보여 줍니다. 사용자가 느끼는 지연과 이어지고, 컨슈머가 느려졌거나 죽었거나 무한 루프에 빠진 것을 가장 먼저 잡아냅니다.'],
+        code: ['lag-formula.md', 24, 36, [28, 29, 30, 31, 34, 35, 36]],
+        v: { ...B, e0: 4, e1: 4, e2: 4, c0: 3, c1: 3, c2: 3 }, show: CORE, tags: ['prod', 'cons', 'slowT'], spot: 'row', flows: ['in'],
+        board: { h: '1분마다 (예시)', l: '시각    latest  committed   lag\n09:00   10000   9985        15\n09:01   11000   10800      200\n09:02   12000   10900     <span class="bad">1100</span>\n09:03   13000   10950     <span class="bad">2050</span>' },
+        run: async (api) => {
+          api.hide('slowT');
+          const seq = [[6, 3, 200], [8, 4, 1100], [10, 4, 2050]];
+          for (const [e, c, lag] of seq) {
+            await api.wait(1200); if (!api.alive()) return;
+            api.set({ e0: e, e1: e, e2: e, c0: c, c1: c, c2: c, lag });
+          }
+          api.show('slowT');
+        } },
+      { g: '해법', nm: 'CLI', title: 'kafka-consumer-groups.sh로 먼저 잰다',
+        body: ['처리가 느려진 것 같으면 Kafka에 들어 있는 CLI부터 칩니다. <b>--list</b>는 컨슈머 그룹 목록을 보여 줍니다.', '--group으로 그룹을 골라 --describe를 붙이면 파티션마다 CURRENT-OFFSET, LOG-END-OFFSET, LAG가 한 줄씩 나옵니다.'],
+        code: ['describe.sh', 5, 20, [9, 12, 13, 14, 17, 19, 20]],
+        v: D, show: CORE, tags: ['cliT', 'cons'], spot: 'cons', flows: [],
+        board: { h: '--list', l: 'order-processor\npayment-processor\nnotification-sender' } },
+      { g: '결과', nm: 'describe 출력', title: '파티션마다 lag가 나온다',
+        body: ['order-processor 그룹의 orders 세 파티션 lag는 800, 815, 785이고 합치면 <b>2400</b>입니다.', 'LOG-END-OFFSET 열은 이름과 달리 컨슈머가 읽을 수 있는 끝, 곧 high watermark입니다. 팔로워 복제가 덜 끝난 메시지는 아직 이 값에 들지 않습니다.'],
+        code: ['describe.sh', 22, 28, [24, 25, 26, 28]],
+        v: D, show: CORE, tags: ['p0T', 'p1T', 'p2T'], spot: 'row', flows: [],
+        board: { h: 'order-processor · orders', head: true, rows: [['P', 'CURRENT', 'LOG-END', 'LAG'], ['0', '11200', '12000', '800'], ['1', '11195', '12010', '815'], ['2', '11210', '11995', '785']] } },
+      { g: '주의', nm: '손으로 재기', title: 'awk 합계와 cron에는 한계가 있다',
+        body: ['awk로 6번째 열(LAG)을 더하면 2400이 나오고, 1000을 넘으면 경고를 찍게 할 수 있습니다.', '그래도 <b>사람이 매번 쳐야</b> 하고, 시간에 따른 추세를 보기 어렵고, 여러 그룹을 한눈에 못 보고, 알람을 보낼 길도 따로 만들어야 합니다.'],
+        call: ['다음 단계', '숫자를 늘 모아 두는 수집기가 필요합니다. 그게 exporter와 Prometheus입니다.'],
+        code: ['describe.sh', 30, 52, [33, 36, 41, 42, 47, 48, 49, 50]],
+        v: D, show: CORE, tags: ['manT', 'cons'], spot: 'cons', flows: [],
+        board: { h: 'awk 합계', l: 'TOTAL_LAG   2400\nTHRESHOLD   1000\n→ <span class="bad">🚨 2400 > 1000</span>' } },
+      { g: '해법', nm: 'exporter', title: 'exporter가 긁고 Prometheus가 모은다',
+        body: ['kafka-exporter(커뮤니티 도구, 포트 9308)가 브로커에서 그룹 offset을 읽어 kafka_consumergroup_lag 같은 메트릭으로 내놓습니다.', 'Prometheus는 이 주소를 <b>15초마다</b> scrape 해 시계열로 저장합니다. scrape_interval을 적지 않으면 기본은 1분입니다.'],
+        code: ['prometheus.yml', 1, 34, [3, 4, 8, 26, 29, 32, 33, 34]],
+        v: D, show: MON, tags: ['expT', 'promT'], spot: 'prom', flows: [],
+        board: { h: '나오는 메트릭', l: 'kafka_consumergroup_lag\nkafka_consumergroup_current_offset\nkafka_topic_partition_current_offset' },
+        run: async (api) => {
+          for (let i = 0; i < 3; i++) {
+            await api.shoot({ path: SCRAPE, tone: 'mute', speed: 300 }); if (!api.alive()) return;
+            api.burst([PM[0], 0, 50], 'ok'); await api.wait(500); if (!api.alive()) return;
+          }
+        } },
+      { g: '원리', nm: 'in vs out', title: '처리량이 입력보다 작으면 lag는 쌓인다',
+        body: ['PromQL로 두 속도를 잽니다. 프로듀서 입력은 rate(kafka_topic_partition_current_offset[1m]), 컨슈머 처리는 rate(kafka_consumergroup_current_offset[1m])입니다.', '<b>처리 &lt; 입력</b>이 이어지면 lag는 반드시 쌓입니다. 여기서는 초당 1200건이 들어오는데 900건만 처리합니다(예시).'],
+        code: ['prometheus.yml', 40, 52, [41, 43, 44, 45, 46]],
+        v: { ...D, e0: 5, e1: 5, e2: 5, c0: 3, c1: 3, c2: 3, lag: 600, rin: 1200, rout: 900 }, show: MON, tags: ['inT', 'outT'], spot: 'row', flows: ['in', 'out', 'scrape'],
+        board: { h: 'PromQL', l: '총 lag     sum by (consumergroup)\n상위 10    topk(10, …lag)\n증가 속도  deriv(…lag[5m])\n입력·처리  rate(…offset[1m])' },
+        run: async (api) => {
+          for (const [e, c, lag] of [[7, 4, 900], [9, 5, 1200]]) {
+            await api.wait(1500); if (!api.alive()) return;
+            api.set({ e0: e, e1: e, e2: e, c0: c, c1: c, c2: c, lag });
+          }
+        } },
+      { g: '해법', nm: 'Grafana stat', title: 'Grafana가 숫자를 색으로 바꾼다',
+        body: ['Grafana는 Prometheus를 데이터 소스로 씁니다. 첫 패널은 그룹의 총 lag를 큰 숫자 하나로 보여 주는 stat입니다.', 'thresholds로 <b>0 초록, 500 노랑, 1000 주황, 5000 빨강</b>을 정해 두면 숫자를 읽기 전에 색으로 상태를 압니다.'],
+        code: ['grafana.json', 1, 26, [10, 14, 20, 21, 22, 23]],
+        v: { ...D, lag: 300 }, show: DASH, tags: ['grafT', 'statT'], spot: 'graf', flows: ['scrape'],
+        board: { h: 'thresholds', l: '<span class="ok">0      green</span>\n500    yellow\n1000   orange\n<span class="bad">5000   red</span>' },
+        run: async (api) => {
+          for (const lag of [700, 2400, 5200]) {
+            await api.wait(1300); if (!api.alive()) return;
+            api.set({ lag });
+          }
+        } },
+      { g: '원리', nm: '4패널', title: '한 화면에서 네 가지를 묻는다',
+        body: ['stat은 지금 얼마나 밀렸는지, time series는 추세를, heatmap은 특정 파티션만 문제인지, in vs out은 처리가 입력을 따라가는지 답합니다. 여기서는 heatmap에서 <b>p1만</b> 뜨겁습니다.', '원래 코드의 time series 패널에 붙은 alert 블록은 패널 안 legacy 알림입니다. Grafana 11에서 없어졌으니, 알람은 Grafana Alerting이나 다음 단계의 Prometheus 규칙으로 겁니다.'],
+        code: ['grafana.json', 27, 75, [36, 45, 49, 58, 59, 68, 69, 70, 71]],
+        v: { ...D, e0: 6, e1: 10, e2: 6, c0: 4, c1: 3, c2: 4, lag: 2400 }, show: DASH, tags: ['grafT', 'heatT', 'legT'], spot: 'graf', flows: [],
+        board: { h: '패널 4개', l: 'stat         지금 얼마나?\ntime series  추세는?\nheatmap      어느 파티션?\nin vs out    따라가나?' } },
+      { g: '해법', nm: '알람 규칙', title: '1000을 5분 넘게 넘으면 부른다',
+        body: ['Prometheus 알람 규칙으로 KafkaConsumerLagWarning은 lag &gt; 1000, KafkaConsumerLagCritical은 lag &gt; 5000을 겁니다. 둘 다 <b>for: 5m</b>이 붙어 있습니다.', '조건이 처음 참이 되면 pending으로 지켜보고, 5분 내내 참일 때만 firing이 되어 Alertmanager로 넘어갑니다. 잠깐 튀었다 내려오는 lag로는 울리지 않습니다.'],
+        code: ['alert.yaml', 1, 31, [11, 12, 14, 23, 24, 26]],
+        v: { ...D, lag: 800, al: '조용' }, show: ALL, tags: ['ruleT', 'amT'], spot: 'prom', flows: ['scrape'],
+        board: { h: '상태 (5분 지속 확인)', l: 'lag ≤ 1000        조용\nlag > 1000        <span class="hi">pending</span>\n5분 내내 > 1000   <span class="bad">firing</span>' },
+        run: async (api) => {
+          await api.wait(800); if (!api.alive()) return;
+          api.set({ lag: 1300, al: 'pending' }); api.show('pendT');
+          await api.wait(1800); if (!api.alive()) return;
+          api.hide('pendT'); api.set({ lag: 1450, al: 'firing' }); api.show('fireT');
+          await api.shoot({ path: TOAM, tone: 'bad', speed: 300 }); if (!api.alive()) return;
+          api.burst([AM[0], AM[1], 40]);
+        } },
+      { g: '주의', nm: '증가 속도', title: '임계 아래에서도 가속은 잡는다',
+        body: ['고정 임계만 쓰면 lag가 600에서 빠르게 오르는 중이어도 1000을 넘기 전까지 조용합니다.', 'KafkaConsumerLagSpike는 <b>deriv(…lag[5m]) × 60 &gt; 50</b>, 곧 분당 50 넘게 늘어나는 상태가 10분 이어지면 울립니다. 임계를 넘기 전에 미리 알 수 있습니다.'],
+        code: ['alert.yaml', 33, 40, [35, 36, 40]],
+        v: { ...D, e0: 4, e1: 4, e2: 4, c0: 3, c1: 3, c2: 3, lag: 300, rin: 1200, rout: 900, al: '조용' }, show: ALL, tags: ['spikeT', 'amT'], spot: 'prom', flows: ['in', 'out'],
+        board: { h: 'KafkaConsumerLagSpike', l: 'lag      300 → 600\n임계     1000 (아직 아래)\n기울기   <span class="bad">분당 50 넘음 → 경고</span>' },
+        run: async (api) => {
+          for (const [e, lag] of [[5, 420], [6, 600]]) {
+            await api.wait(1300); if (!api.alive()) return;
+            api.set({ e0: e, e1: e, e2: e, lag });
+          }
+          api.set({ al: 'firing' });
+          await api.shoot({ path: TOAM, tone: 'bad', speed: 300 }); if (!api.alive()) return;
+          api.burst([AM[0], AM[1], 40], 'warn');
+        } },
+      { g: '정리', nm: 'Slack', title: 'Alertmanager가 Slack으로 보낸다',
+        body: ['Alertmanager는 alertname과 consumergroup으로 알람을 묶어 30초 기다렸다 보내고, 풀리지 않으면 4시간마다 다시 보냅니다. 기본 수신처는 #ops-kafka입니다.', 'severity가 critical이면 하위 route가 잡아 <b>#ops-kafka-critical</b>로 보냅니다. continue: true는 뒤에 오는 형제 route도 이어서 검사하라는 뜻입니다. send_resolved가 켜져 있어 풀리면 그것도 알려 줍니다.'],
+        call: ['다섯 단계', 'lag 공식 → CLI → exporter·Prometheus → Grafana → 알람과 Slack. 평소엔 잊고, 진짜 문제일 때만 깹니다.'],
+        code: ['alert.yaml', 42, 82, [44, 46, 47, 48, 50, 51, 52, 58, 70]],
+        v: { ...D, lag: 2400, al: 'firing' }, show: ALL, tags: ['amT', 'slT', 'fireT'], spot: 'am', flows: [],
+        board: { h: 'route', l: '기본       #ops-kafka\ncritical   <span class="bad">#ops-kafka-critical</span>\ngroup_wait 30s · repeat 4h' },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: TOAM, tone: 'bad', speed: 320 }); if (!api.alive()) return;
+          api.burst([AM[0], AM[1], 40]);
+          await api.shoot({ path: TOSL, tone: 'bad', speed: 320 }); if (!api.alive()) return;
+          api.burst([SL[0], SL[1], 30], 'warn');
+        } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

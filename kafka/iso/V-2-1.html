@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cluster 운영 + 파티션 재분배 · Apache Kafka</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Kafka V-2-1. Cluster 운영 + 파티션 재분배 — 브로커 네 대 위에 topic-A 의 replica 큐브(p0~p5 자리 고정)가 놓이고, 재분배는 복제 관을 타고 옮겨진다 */
+(() => {
+  const { P, el, box, server, cyl, faceText, link, paint, dashed, reshape, sortDepth } = ISO;
+
+  // 기존 챕터의 코드 (kafka/part5/V-2-1.html 에서). 고친 줄: add-broker.md 8·15·21·30·39 (KRaft 전용 4.x), execute-throttle.sh 28
+  const CODE = {
+    'add-broker.md': ['# Step 1. Broker 추가 — broker.id 부여 + Cluster 합류', '', '## 목표', '- 기존 3-broker cluster (id=1,2,3) 에 broker 1대 추가', '- 새 broker.id = 4', '', '## 사전 조건', '- 동일한 cluster.id 를 가진 KRaft controller quorum 이 존재 (4.x 는 ZooKeeper 없음)', '- 네트워크: 9092(client), 9093(controller) 포트 통신 가능', '- 디스크/메모리 사양은 기존 broker 와 동일 권장 (안정성)', '', '## server.properties (broker 4)', '', '    # 필수: 클러스터 내 유일 ID', '    # broker.id 는 ZooKeeper 시절 이름 — KRaft 는 node.id', '    node.id=4', '    process.roles=broker', '', '    # 컨트롤러 연결 (KRaft 기준)', '    controller.quorum.voters=1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093', '    controller.listener.names=CONTROLLER', '    # 외부 접속', '    listeners=PLAINTEXT://0.0.0.0:9092', '    advertised.listeners=PLAINTEXT://kafka-4:9092', '', '    # 데이터 디렉토리 (충분한 디스크)', '    log.dirs=/var/kafka/data', '', '## 기동', '    $ bin/kafka-storage.sh format -t <cluster.id> -c config/server.properties', '    $ bin/kafka-server-start.sh -daemon config/server.properties', '', '## 합류 확인', '', '    $ bin/kafka-broker-api-versions.sh --bootstrap-server kafka-1:9092', '    kafka-1:9092 (id: 1 rack: null) -> ...', '    kafka-2:9092 (id: 2 rack: null) -> ...', '    kafka-3:9092 (id: 3 rack: null) -> ...', '    kafka-4:9092 (id: 4 rack: null) -> ...   ← 새로 보임', '', '## 여기까지의 결과', '- broker 4 가 cluster 멤버로 등록됨', '- BUT: 기존 topic-A 의 partition 은 여전히 broker 1,2,3 에만 존재', '', '# → Step 2: 그럼 broker 4 는 데이터를 받기 시작하나?'],
+    'auto-balance.md': ['# Step 2. 자동 재분배가 안 되는 이유', '', '## 흔한 오해', '- "broker 를 추가하면 알아서 데이터가 분산되겠지"', '- "AWS Auto Scaling 처럼 동작하겠지"', '', '## 실제 동작', '- Kafka 는 기존 partition replica 위치를 **자동으로 옮기지 않는다**', '- broker 4 가 받는 것:', '    1) 이 시점 이후 새로 생성되는 topic 의 partition', '    2) 이 시점 이후 새로 생성되는 partition (kafka-topics --alter --partitions)', '- broker 4 가 받지 못하는 것:', '    1) 기존 topic-A 의 p0~p5 (이미 1,2,3 에 자리잡음)', '    2) 기존 __consumer_offsets 의 50개 partition', '', '## 왜 자동으로 안 옮길까?', '- partition 이동 = 디스크 복제 = 네트워크 폭증 = production 장애 위험', '- "언제 / 얼마나 / 어떤 순서로" 는 운영자가 결정해야 안전', '- 자동화 도구(Cruise Control 등)는 별도로 운영', '', '## 현재 cluster 상태', '', '    broker 1  ▓▓▓▓▓▓▓▓▓▓  (p0, p1)   busy', '    broker 2  ▓▓▓▓▓▓▓▓▓▓  (p2, p3)   busy', '    broker 3  ▓▓▓▓▓▓▓▓▓▓  (p4, p5)   busy', '    broker 4  ░░░░░░░░░░  ( ! )       idle', '', '## 증상', '- CPU: 1/2/3 = 80% , 4 = 5%', '- Disk I/O: 1/2/3 = 포화, 4 = 거의 0', '- 추가한 의미가 없다', '', '# → Step 3: 그럼 어떻게 옮기지?'],
+    'reassign-plan.sh': ['#!/usr/bin/env bash', '# Step 3. 재분배 계획 생성', 'set -euo pipefail', '', 'BOOTSTRAP="kafka-1:9092"', 'TOPIC="topic-A"', '', '# 1) 대상 topic 목록 JSON 작성', 'cat > topics-to-move.json <<EOF', '{', '  "topics": [ { "topic": "${TOPIC}" } ],', '  "version": 1', '}', 'EOF', '', '# 2) --generate : 현재(current) + 제안(proposed) JSON 출력', 'bin/kafka-reassign-partitions.sh \\', '  --bootstrap-server "${BOOTSTRAP}" \\', '  --topics-to-move-json-file topics-to-move.json \\', '  --broker-list "1,2,3,4" \\', '  --generate \\', '  > reassign-output.txt', '', '# 3) 결과에서 current / proposed 분리 저장', '#    - rollback-plan.json  : 되돌릴 때 쓸 현재 분포', '#    - reassignment.json   : 적용할 제안 분포', "awk '/Current partition replica assignment/{f=1;next}", '     /Proposed partition reassignment configuration/{f=0}', "     f' reassign-output.txt | sed '/^$/d' > rollback-plan.json", '', "awk '/Proposed partition reassignment configuration/{f=1;next}", "     f' reassign-output.txt | sed '/^$/d' > reassignment.json", '', '# 4) 사람이 검토 — 적용하기 전에 두 분포를 눈으로 대조한다', 'echo "=== rollback-plan.json (현재) ==="', 'cat rollback-plan.json', 'echo "=== reassignment.json (제안) ==="', 'cat reassignment.json', '', '# 5) 검토 포인트', '#    [ ] 새 broker(4) 에 partition 이 골고루 갔는가?', '#    [ ] replication factor 가 유지되는가? (RF=2 면 replica 2개)', '#    [ ] rack-aware 가 위반되지 않았는가?', '#    [ ] leader 가 너무 한쪽에 쏠리지 않는가?', '#    [ ] 한 번에 옮기는 partition 수가 너무 많지 않은가?', '', '# 6) reassignment.json 백업', 'cp reassignment.json "reassignment-$(date +%Y%m%d-%H%M%S).json"', '', 'echo "✅ 계획 생성 완료. 다음: execute-throttle.sh 실행"'],
+    'execute-throttle.sh': ['#!/usr/bin/env bash', '# Step 4. 재분배 실행 + throttle', 'set -euo pipefail', '', 'BOOTSTRAP="kafka-1:9092"', 'PLAN="reassignment.json"', '', '# 운영 시간 throttle: broker 당 50 MB/s = 52428800 byte/s', 'THROTTLE_BPS=52428800', '', '# 1) --execute : 실제 재분배 시작 + throttle 동시 적용', 'bin/kafka-reassign-partitions.sh \\', '  --bootstrap-server "${BOOTSTRAP}" \\', '  --reassignment-json-file "${PLAN}" \\', '  --throttle "${THROTTLE_BPS}" \\', '  --execute', '', 'echo "재분배 시작됨 — throttle=${THROTTLE_BPS} B/s"', '', '# 2) --verify : 진행률 확인 (주기적으로 호출)', 'while true; do', '  STATUS=$(bin/kafka-reassign-partitions.sh \\', '            --bootstrap-server "${BOOTSTRAP}" \\', '            --reassignment-json-file "${PLAN}" \\', '            --verify)', '  echo "$STATUS"', '', '  # "still in progress" 줄이 없으면 모든 partition 완료 → 종료', '  if echo "$STATUS" | grep -q "still in progress"; then', '    sleep 30', '    continue', '  fi', '  break', 'done', '', 'echo "✅ 재분배 완료"', '', '# 3) throttle 제거 — 안 지우면 평소 복제 속도까지 영구 제한됨', 'bin/kafka-reassign-partitions.sh \\', '  --bootstrap-server "${BOOTSTRAP}" \\', '  --reassignment-json-file "${PLAN}" \\', '  --verify', '# (--verify 통과 시 throttle 자동 해제)', '', '# 4) 수동 확인 (혹시 leftover 가 있다면)', 'bin/kafka-configs.sh --bootstrap-server "${BOOTSTRAP}" \\', '  --entity-type brokers --entity-name 1 --describe \\', '  | grep -E "throttled.replicas|throttle"', '', '# ─── 운영 팁 ─────────────────────────────────────', '# - 새벽 배치 시간: --throttle 209715200 (200MB/s) 까지 가능', '# - 운영 피크: 절대 50MB/s 이상 올리지 말 것', '# - 모니터링: under-replicated partitions (URP) 가 폭증하면 throttle 낮추기', '# - 중단해야 하면 --cancel 옵션으로 안전 중단 가능'],
+    'remove-broker.md': ['# Step 5. Broker 안전 제거', '', '## 시나리오', '- 4-broker → 3-broker 로 축소 (broker 3 회수)', '- broker 3 위의 모든 partition 을 1, 2, 4 로 이동', '- 무중단, replication factor 유지', '', '## 절대 하면 안 되는 것', '- ❌ broker 3 process 를 바로 kill', '  → 그 broker 가 leader 였던 partition 은 자동으로 다른 replica 가 승격되지만', '  → broker 3 에만 있는 replica 가 있었다면 under-replicated 발생', '  → RF 가 임시로 줄어들어 데이터 손실 위험', '', '## 올바른 순서', '', '### 1) topic 목록 추출', '', '    bin/kafka-topics.sh --bootstrap-server kafka-1:9092 --list', '', '### 2) reassign 계획 생성 (broker-list 에 3 제외)', '', '    cat > all-topics.json <<EOF', '    {', '      "topics": [', '        { "topic": "topic-A" },', '        { "topic": "topic-B" },', '        { "topic": "topic-C" }', '      ],', '      "version": 1', '    }', '    EOF', '', '    bin/kafka-reassign-partitions.sh \\', '      --bootstrap-server kafka-1:9092 \\', '      --topics-to-move-json-file all-topics.json \\', '      --broker-list "1,2,4" \\', '      --generate > drain-broker-3.txt', '', '### 3) 실행 + throttle + verify', '', '    bin/kafka-reassign-partitions.sh \\', '      --bootstrap-server kafka-1:9092 \\', '      --reassignment-json-file drain-broker-3.json \\', '      --throttle 52428800 --execute', '', '    # 모든 partition 이동 완료까지 --verify 반복', '', '### 4) broker 3 에 replica 가 0 인지 최종 확인', '', '    bin/kafka-topics.sh --bootstrap-server kafka-1:9092 \\', '      --describe | grep "Replicas:.*3"', '    # 결과가 없으면 안전', '', '### 5) broker 3 process 안전 종료', '', '    ssh kafka-3 "bin/kafka-server-stop.sh"', '', '### 6) cluster 메타에서 제거 (KRaft)', '', '    bin/kafka-cluster.sh unregister \\', '      --bootstrap-server kafka-1:9092 --id 3', '    # KRaft 메타의 broker 3 등록을 지운다', '    # (컨트롤러를 겸한 노드라면 quorum 에서 빼는 작업이 따로 필요)', '    # 이후 kafka-broker-api-versions.sh 목록에서 3 이 없는지 확인', '', '## 운영 체크리스트', '- [ ] reassign --verify 통과', '- [ ] under-replicated partitions = 0', '- [ ] consumer lag 비정상 증가 없음', '- [ ] disk usage / network 정상 복귀', '- [ ] throttle 자동 해제 확인', '', '# → 다음: V-2-2 운영 체크리스트 (출항 점검표)'],
+  };
+
+  // 브로커 네 대: x 축으로 늘어선다. 윗면에 p0~p5 자리(3열 × 2줄)가 고정돼 있다
+  const BX = { 1: 0, 2: 160, 3: 320, 4: 480 };
+  const BW = 102, BD = 70, BH = 46, CS = 26;
+  const slot = (b, p) => [BX[b] - BW / 2 + 6 + (p % 3) * 32, -BD / 2 + 6 + Math.floor(p / 3) * 32];
+  const PIPE_Y = 70;
+  const pipe = (a, b) => [[BX[a], BD / 2], [BX[a], PIPE_Y], [BX[b], PIPE_Y], [BX[b], BD / 2]];
+
+  // replica 배치: 'pN' 뒤에 L 이면 leader, G 면 옮겨 오는 중(점선), X 면 짝을 잃은 replica
+  //   current : p0[1,2] p1[1,3] p2[2,3] p3[2,1] p4[3,1] p5[3,2]
+  //   proposed: p0[1,4] p1[4,3] p2[2,4] p3[2,1] p4[3,1] p5[4,2]  (--generate 출력 예시)
+  //   drain   : p1[4,3]→[4,1], p4[3,1]→[1,2]  (broker 3 비우기 예시)
+  const CUR = { 1: '0L 1L 3 4', 2: '0 2L 3L 5', 3: '1 2 4L 5L', 4: '' };
+  const PLAN = { 1: '0L 1L 3 4', 2: '0 2L 3L 5', 3: '1 2 4L 5L', 4: '0G 1G 2G 5G' };
+  const DONE = { 1: '0L 3 4', 2: '2L 3L 5', 3: '1 4L', 4: '0 1L 2 5L' };
+  const KILL = { 1: '0L 3 4LX', 2: '2L 3L 5', 3: '', 4: '0 1LX 2 5L' };
+  const DRAIN = { 1: '0L 1G 3 4', 2: '2L 3L 4G 5', 3: '1 4L', 4: '0 1L 2 5L' };
+  const EMPTY3 = { 1: '0L 1 3 4L', 2: '2L 3L 4 5', 3: '', 4: '0 1L 2 5L' };
+  const ALL4 = ['b1', 'b2', 'b3', 'b4', 'bus', 'ctrl'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Apache Kafka', topicId: 'kafka', part: 'Part Ⅴ. 운영과 보안', id: 'V-2-1', kick: 'Part Ⅴ. 운영과 보안 · 챕터 3 / 4',
+      title: 'Cluster 운영 + 파티션 재분배', sub: '브로커를 늘려도 데이터는 그대로다. 계획 → throttle 실행 → 확인 순서로 옮긴다.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-2-1.html', next: './V-2-2.html',
+    },
+    hud: [
+      { k: 'brokers', label: '브로커 수', fmt: 'int' },
+      { k: 'b4', label: 'broker 4의 replica', fmt: 'int', tone: (v, c) => (c.brokers >= 4 && v === 0 ? 'bad' : '') },
+      { k: 'thr', label: '복제 throttle' },
+      { k: 'urp', label: 'under-replicated', fmt: 'int', tone: (v) => (v > 0 ? 'bad' : '') },
+    ],
+    init: { brokers: 3, b4: 0, thr: '없음', urp: 0 },
+    viewBox: [-270, -160, 920, 450],
+    boardPos: 'bl',
+    legend: [['#fde0a8', 'leader replica'], ['#e6e6e1', 'follower replica'], ['#f8bdbd', '짝 잃은 replica'], ['#a3e1d5', '복제 데이터'], ['#c2d5f7', '브로커']],
+    code: CODE,
+    learn: [['KRaft 클러스터에 브로커 붙이기', 1], ['새 브로커가 놀고 있는 이유', 3], ['--generate → --execute → --verify', 7], ['브로커를 안전하게 빼는 순서', 11]],
+
+    build(ctx) {
+      const { L, N, node, tag, spot, FLOW } = ctx;
+
+      // 컨트롤러 버스와 복제 관
+      const bus = node('bus', el('g', { class: 'n' }, L.link));
+      link(bus, [[BX[1], -110], [BX[4], -110]], 'soft');
+      [1, 2, 3, 4].forEach((b) => link(bus, [[BX[b], -110], [BX[b], -BD / 2]], 'soft'));
+      const pipes = node('pipes', el('g', { class: 'n' }, L.link));
+      link(pipes, [[BX[1], BD / 2], [BX[1], PIPE_Y], [BX[4], PIPE_Y], [BX[4], BD / 2]]);
+      [2, 3].forEach((b) => link(pipes, [[BX[b], BD / 2], [BX[b], PIPE_Y]]));
+
+      spot('b4', [BX[4], 0], 80); spot('b3', [BX[3], 0], 80); spot('all', [240, 0], 300); spot('pipe', [240, PIPE_Y], 200); spot('ctrl', [240, -180], 60);
+
+      // KRaft 컨트롤러 (메타데이터 quorum)
+      node('ctrl', cyl(L.node, { x: 240, y: -180, r: 34, h: 40, tone: 'db', bands: [0.5] }));
+
+      // 브로커와 부하 기둥
+      const brk = {};
+      [1, 2, 3, 4].forEach((b) => {
+        const g = node('b' + b, el('g', { class: 'n' }, L.node));
+        brk[b] = server(g, { x: BX[b] - BW / 2, y: -BD / 2, w: BW, d: BD, h: BH, tone: 'app' });
+        faceText(brk[b], { at: [BX[b] - BW / 2 + 8, BD / 2, 14], face: 'left', text: 'broker ' + b, size: 13 });
+      });
+      const load = node('load', el('g', { class: 'n' }, L.node));
+      const CPU = { 1: 80, 2: 80, 3: 80, 4: 5 };
+      [1, 2, 3, 4].forEach((b) => {
+        const t = box(load, { x: BX[b] + 58, y: -10, w: 16, d: 16, h: Math.max(4, CPU[b] * 0.9), tone: CPU[b] > 50 ? 'bad' : 'ok' });
+        faceText(t, { at: [BX[b] + 74, 4, CPU[b] * 0.9 + 6], face: 'right', text: CPU[b] + '%', size: 11 });
+      });
+
+      // replica 큐브 24개 (브로커 4 × p0~p5). 자리는 고정, 상태만 바뀐다
+      const rep = {};
+      [1, 2, 3, 4].forEach((b) => {
+        rep[b] = [0, 1, 2, 3, 4, 5].map((p) => {
+          const [x, y] = slot(b, p);
+          const g = box(L.node, { x, y, w: CS, d: CS, h: 14, z: BH, tone: 'mute', noShadow: true });
+          faceText(g, { at: [x + 4, y + CS, BH + 3], face: 'left', text: 'p' + p, size: 9.5 });
+          g.classList.add('off');
+          return g;
+        });
+      });
+      sortDepth(L.node);
+      const cur = {};
+      function setRep(b, p, s) {
+        const g = rep[b][p]; cur[b + ':' + p] = s;
+        if (!s) { g.classList.add('off'); return; }
+        g.classList.remove('off');
+        const lead = s.includes('L'), ghost = s.includes('G'), bad = s.includes('X');
+        reshape(g, { h: lead ? 22 : 14 });
+        dashed(g, ghost);
+        if (!ghost) paint(g, bad ? 'bad' : lead ? 'user' : 'mute');
+      }
+      function layout(Lo) {
+        [1, 2, 3, 4].forEach((b) => {
+          const m = {}; (Lo[b] || '').split(' ').filter(Boolean).forEach((t) => (m[+t[0]] = t.slice(1) || 'F'));
+          for (let p = 0; p < 6; p++) setRep(b, p, m[p] || null);
+        });
+      }
+
+      // 꼬리표
+      tag('ctrl', { at: [240, -180, 40], text: 'KRaft controller', dx: -90, dy: -20, tone: 'mono' });
+      tag('join', { at: [BX[4], -BD / 2, BH], text: 'node.id=4 · 합류', dx: 90, dy: -50, tone: 'brand mono' });
+      tag('empty', { at: [BX[4], 0, BH], text: 'replica 0개', dx: 70, dy: -70, hand: true, tone: 'bad' });
+      tag('rf', { at: [BX[1], -BD / 2, BH + 14], text: 'topic-A · 6 partition · RF=2', dx: -60, dy: -50, tone: 'mono' });
+      tag('newp', { at: [BX[4], 0, BH], text: '새 partition만 여기로', dx: 80, dy: -64, tone: 'brand' });
+      tag('plan', { at: [BX[4], -BD / 2, BH + 14], text: 'proposed: p0 · p1 · p2 · p5', dx: 70, dy: -60, tone: 'mono' });
+      tag('thr', { at: [240, PIPE_Y, 0], text: 'throttle 50MB/s', dx: 40, dy: 46, tone: 'brand mono' });
+      tag('lead', { at: [BX[4], 0, BH + 22], text: 'leader p1 · p5', dx: 70, dy: -60, tone: 'mono' });
+      tag('kill', { at: [BX[3], BD / 2, 20], text: 'kill', dx: 50, dy: 50, hand: true, tone: 'bad' });
+      tag('urp', { at: [BX[1], 0, BH + 22], text: 'p1 · p4: replica 1개뿐', dx: -40, dy: -70, tone: 'bad' });
+      tag('drain', { at: [BX[3], -BD / 2, BH + 14], text: '--broker-list "1,2,4"', dx: 60, dy: -60, tone: 'mono' });
+      tag('zero', { at: [BX[3], 0, BH], text: 'replica 0 → 종료', dx: 40, dy: -70, tone: 'brand' });
+      tag('unreg', { at: [BX[3], BD / 2, 0], text: 'kafka-cluster.sh unregister --id 3', dx: 40, dy: 60, tone: 'mono' });
+      tag('cruise', { at: [240, -180, 40], text: '자동 균형은 Cruise Control 등 별도 도구', dx: 110, dy: 30, tone: 'mute' });
+
+      // 흐름: 복제 관 (원본 → broker 4) · 컨트롤러 등록
+      Object.assign(FLOW, {
+        m1: { path: pipe(1, 4), rate: 0.7, speed: 160, tone: 'cache' },
+        m2: { path: pipe(2, 4), rate: 0.7, speed: 160, tone: 'cache' },
+        m3: { path: pipe(3, 4), rate: 0.9, speed: 160, tone: 'cache' },
+        d31: { path: pipe(3, 1).map((q) => q), rate: 0.7, speed: 160, tone: 'cache' },
+        d32: { path: pipe(3, 2), rate: 0.7, speed: 160, tone: 'cache' },
+        hb: { path: [[BX[2], -BD / 2], [BX[2], -110], [240, -110], [240, -146]], rate: 0.5, speed: 120, tone: 'mute' },
+      });
+
+      return {
+        setRep, rep,
+        enter(s) {
+          layout(s.lay);
+          [1, 2, 3, 4].forEach((b) => { dashed(brk[b], (s.bDash || []).includes(b)); if (!(s.bDash || []).includes(b)) paint(brk[b], (s.bBad || []).includes(b) ? 'bad' : (s.bIdle || []).includes(b) ? 'mute' : 'app'); });
+          [1, 2, 3, 4].forEach((b) => rep[b].forEach((g) => g.classList.toggle('off', !N['b' + b].classList.contains('off') ? g.classList.contains('off') : true)));
+        },
+        brk,
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '지금 클러스터', title: '브로커 셋, replica 열둘',
+        body: ['topic-A는 partition 6개, replication factor 2로 브로커 1·2·3에 나뉘어 있습니다. 브로커마다 replica 4개를 들고, 그중 2개의 leader를 맡습니다. 노란 큐브가 leader입니다.', '트래픽이 늘어 브로커를 한 대 더 붙이기로 합니다. 새 서버는 같은 cluster.id의 <b>KRaft 컨트롤러</b>에 닿아야 하고, 9092(클라이언트)와 9093(컨트롤러) 포트가 열려 있어야 합니다. 4.x에는 ZooKeeper가 없습니다.'],
+        code: ['add-broker.md', 3, 10, [4, 8, 9, 10]],
+        v: { brokers: 3, b4: 0, thr: '없음', urp: 0 },
+        lay: CUR, show: ['b1', 'b2', 'b3', 'bus', 'ctrl'], tags: ['ctrl', 'rf'], spot: 'all', flows: ['hb'],
+        board: { h: '현재 replica 분포', head: true, rows: [['partition', 'replicas', 'leader'], ['p0 · p1', '[1,2] · [1,3]', '1'], ['p2 · p3', '[2,3] · [2,1]', '2'], ['p4 · p5', '[3,1] · [3,2]', '3']] } },
+
+      { g: '해법', nm: '브로커 4 합류', title: 'node.id=4로 띄우면 클러스터에 붙는다',
+        body: ['새 서버의 server.properties에 <b>node.id=4</b>, process.roles=broker를 적습니다. broker.id는 ZooKeeper 시절 이름이고 KRaft는 node.id를 씁니다. 컨트롤러 주소(controller.quorum.voters)와 controller.listener.names, 광고 주소, log.dirs도 넣습니다.', 'KRaft 브로커는 기동 전에 kafka-storage.sh format으로 같은 cluster.id를 디스크에 새겨야 합니다. 띄우면 컨트롤러에 등록되고, kafka-broker-api-versions 목록에 id 4가 보입니다.'],
+        code: ['add-broker.md', 12, 39, [16, 17, 20, 21, 24, 30, 31, 39]],
+        v: { brokers: 4, b4: 0, thr: '없음', urp: 0 },
+        lay: CUR, show: ALL4, tags: ['ctrl', 'join'], spot: 'b4', flows: ['hb'],
+        board: { h: 'server.properties (broker 4)', l: 'node.id=<span class="hi">4</span>\nprocess.roles=broker\ncontroller.quorum.voters=1@kafka-1:9093,…\ncontroller.listener.names=CONTROLLER\nadvertised.listeners=…kafka-4:9092' },
+        run: async (api) => {
+          api.dashed('b4', true);
+          await api.wait(700); if (!api.alive()) return;
+          await api.shoot({ path: [[BX[4], -BD / 2], [BX[4], -110], [240, -110], [240, -146]], tone: 'ok', speed: 220 }); if (!api.alive()) return;
+          api.burst([240, -180, 40], 'ok');
+          await api.shoot({ path: [[240, -146], [240, -110], [BX[4], -110], [BX[4], -BD / 2]], tone: 'ok', speed: 220 }); if (!api.alive()) return;
+          api.dashed('b4', false, 'app'); api.burst([BX[4], 0, BH], 'ok');
+        } },
+
+      { g: '문제', nm: '데이터는 그대로', title: '합류했지만 broker 4는 논다',
+        body: ['broker 4는 멤버가 됐지만 replica가 하나도 없습니다. topic-A의 p0~p5는 여전히 브로커 1·2·3에만 있습니다. 기존 __consumer_offsets의 50개 partition도 오지 않습니다.', '결과는 그대로입니다. 브로커 1·2·3의 CPU는 <b>80%</b>, broker 4는 5%입니다. 디스크 I/O도 1·2·3은 포화, 4는 거의 0입니다. 서버를 늘렸는데 부하는 줄지 않았습니다.'],
+        code: ['auto-balance.md', 21, 31, [23, 24, 25, 26, 29, 30]],
+        v: { brokers: 4, b4: 0, thr: '없음', urp: 0 },
+        lay: CUR, show: [...ALL4, 'load'], tags: ['empty'], spot: 'b4', flows: [],
+        board: { h: 'CPU', l: 'broker 1  <span class="bad">80%</span>\nbroker 2  <span class="bad">80%</span>\nbroker 3  <span class="bad">80%</span>\nbroker 4   5%' } },
+
+      { g: '원리', nm: '자동 이동 없음', title: 'Kafka는 기존 replica를 알아서 옮기지 않는다',
+        body: ['브로커를 늘리면 데이터가 알아서 퍼질 것 같지만 Kafka는 Auto Scaling 그룹이 아닙니다. broker 4가 받는 것은 이제부터 새로 만드는 topic과 partition뿐입니다.', 'partition 이동은 디스크 복제이고, 곧 네트워크를 크게 먹습니다. 그래서 언제, 얼마나, 어떤 순서로 옮길지는 <b>운영자</b>가 정합니다. 자동 균형이 필요하면 Cruise Control 같은 도구를 따로 둡니다.'],
+        call: ['핵심', '브로커 추가는 절반입니다. 재분배를 해야 끝납니다.'],
+        code: ['auto-balance.md', 3, 19, [4, 8, 10, 11, 17, 18, 19]],
+        v: { brokers: 4, b4: 0, thr: '없음', urp: 0 },
+        lay: CUR, show: ALL4, tags: ['newp', 'cruise'], spot: null, flows: [] },
+
+      { g: '해법', nm: '계획 생성', title: '--generate로 옮길 계획부터 뽑는다',
+        body: ['topics-to-move.json에 topic-A를 적고, kafka-reassign-partitions.sh <b>--generate</b>에 --broker-list "1,2,3,4"를 줍니다. 출력에는 현재 분포(current)와 제안 분포(proposed)가 함께 나옵니다.', 'current 부분은 rollback-plan.json으로, proposed 부분은 reassignment.json으로 잘라 둡니다. 제안대로면 p0·p1·p2·p5가 broker 4로 갑니다. 점선 큐브가 옮겨 올 자리입니다.'],
+        code: ['reassign-plan.sh', 3, 38, [11, 19, 20, 21, 29, 32]],
+        v: { brokers: 4, b4: 0, thr: '없음', urp: 0 },
+        lay: PLAN, show: ALL4, tags: ['plan'], spot: 'b4', flows: [],
+        board: { h: 'current → proposed (예시)', head: true, rows: [['p', 'current', 'proposed'], ['p0', '[1, 2]', '<span class="hi">[1, 4]</span>'], ['p1', '[1, 3]', '<span class="hi">[4, 3]</span>'], ['p2', '[2, 3]', '<span class="hi">[2, 4]</span>'], ['p3 · p4', '그대로', '그대로'], ['p5', '[3, 2]', '<span class="hi">[4, 2]</span>']] } },
+
+      { g: '주의', nm: '사람이 검토', title: '적용 전에 다섯 가지를 눈으로 본다',
+        body: ['제안을 그대로 넣으면 뜻밖의 leader 이동이나 쏠림을 운영에 들여옵니다. 새 브로커에 골고루 갔는지, RF가 유지되는지, rack 배치를 어기지 않는지 봅니다.', 'leader가 한쪽에 몰리지 않는지, 한 번에 옮기는 양이 많지 않은지도 봅니다. 계획 파일은 시각을 붙여 <b>백업</b>해 둡니다. rollback-plan.json이 되돌릴 때 쓸 유일한 보험입니다.'],
+        code: ['reassign-plan.sh', 40, 50, [41, 42, 43, 44, 45, 48]],
+        v: { brokers: 4, b4: 0, thr: '없음', urp: 0 },
+        lay: PLAN, show: ALL4, tags: ['plan'], spot: null, flows: [],
+        board: { h: '검토 포인트', l: '[ ] broker 4에 골고루?\n[ ] RF=2 유지?\n[ ] rack 위반 없음?\n[ ] leader 쏠림 없음?\n[ ] 한 번에 너무 많지 않음?' } },
+
+      { g: '해법', nm: 'throttle 실행', title: '--execute에 throttle을 같이 건다',
+        body: ['검토한 reassignment.json을 <b>--execute</b>로 적용합니다. 그냥 돌리면 브로커들이 전속력으로 복제해 운영 트래픽까지 먹습니다. 그래서 --throttle 52428800, 브로커당 50MB/s로 묶습니다.', '복제는 새 replica를 먼저 만들고 따라잡은 뒤 옛 replica를 지우는 순서입니다. --verify를 30초마다 불러 "still in progress"가 사라질 때까지 기다립니다.'],
+        code: ['execute-throttle.sh', 5, 34, [9, 15, 16, 25, 29, 30]],
+        v: { brokers: 4, b4: 0, thr: '50 MB/s', urp: 0 },
+        lay: PLAN, show: [...ALL4, 'pipes'], tags: ['thr'], spot: 'pipe', flows: ['m1', 'm2', 'm3'],
+        board: { h: '--verify 출력 (예시)', l: 'Reassignment of partition topic-A-0\n  is still in progress.\n…\n→ 30초 뒤 다시' },
+        run: async (api) => {
+          const sc = api.scene;
+          const order = [[0, 2], [2, 3], [1, 1], [5, 3]];
+          for (let i = 0; i < order.length; i++) {
+            const [p, from] = order[i];
+            await api.wait(1500); if (!api.alive()) return;
+            sc.setRep(4, p, 'F'); api.burst([slot(4, p)[0] + 13, slot(4, p)[1] + 13, BH + 14], 'ok'); api.set({ b4: i + 1 }, 400);
+          }
+        } },
+
+      { g: '결과', nm: '완료와 해제', title: '옛 replica가 빠지고 throttle도 풀린다',
+        body: ['새 replica가 따라잡으면 옛 replica가 지워집니다. p1과 p5는 옛 leader가 빠지면서 broker 4가 <b>leader</b>를 맡습니다. 이제 broker 4도 replica 4개를 듭니다.', '--verify가 통과하면 걸어 둔 throttle 설정이 자동으로 풀립니다. 남아 있으면 평소 복제까지 느려지니 kafka-configs로 throttle 잔재를 확인합니다. 새벽에는 200MB/s까지 올리고, URP가 치솟으면 낮추고, 멈춰야 하면 --cancel을 씁니다.'],
+        code: ['execute-throttle.sh', 36, 54, [42, 43, 46, 48, 51, 53, 54]],
+        v: { brokers: 4, b4: 4, thr: '해제', urp: 0 },
+        lay: DONE, show: ALL4, tags: ['lead'], spot: 'all', flows: [],
+        board: { h: '재분배 뒤', head: true, rows: [['broker', 'replica', 'leader'], ['1', 'p0 p3 p4', 'p0'], ['2', 'p2 p3 p5', 'p2 p3'], ['3', 'p1 p4', 'p4'], ['4', 'p0 p1 p2 p5', '<span class="hi">p1 p5</span>']] } },
+
+      { g: '문제', nm: '바로 끄면', title: '브로커를 그냥 끄면 replica가 모자란다',
+        body: ['이번에는 broker 3을 회수합니다. 무중단이고 RF도 지켜야 합니다. 프로세스를 바로 kill하면 leader였던 p4는 다른 replica가 승격해 버팁니다.', '하지만 broker 3에 있던 replica는 사라집니다. p1과 p4는 replica가 하나만 남아 <b>under-replicated</b>가 됩니다. RF가 잠시 1이 되어, 남은 브로커 하나만 더 죽어도 데이터를 잃습니다.'],
+        code: ['remove-broker.md', 3, 12, [4, 6, 9, 10, 11, 12]],
+        v: { brokers: 4, b4: 4, thr: '없음', urp: 0 },
+        lay: DONE, show: ALL4, tags: ['kill'], spot: 'b3', flows: [],
+        board: { h: 'kill 직후', l: 'p4 leader → broker 1로 승격\np1 [4, <span class="bad">3</span>] → replica 1개\np4 [<span class="bad">3</span>, 1] → replica 1개\n<span class="bad">URP 2</span>' },
+        run: async (api) => {
+          const sc = api.scene;
+          await api.wait(800); if (!api.alive()) return;
+          api.paint('b3', 'bad'); api.burst([BX[3], 0, BH]);
+          await api.wait(500); if (!api.alive()) return;
+          sc.setRep(3, 1, null); sc.setRep(3, 4, null);
+          await api.wait(700); if (!api.alive()) return;
+          sc.setRep(1, 4, 'LX'); sc.setRep(4, 1, 'LX'); api.set({ urp: 2 }, 400); api.show('urp');
+          await api.wait(600); if (!api.alive()) return;
+          api.dashed('b3', true);
+        } },
+
+      { g: '해법', nm: '먼저 비운다', title: '끄기 전에 broker 3을 비운다',
+        body: ['순서를 바꿉니다. kafka-topics --list로 topic 전체를 뽑아 all-topics.json에 적고, <b>--broker-list "1,2,4"</b>로 --generate합니다. 남길 브로커만 적으면 broker 3을 비우는 계획이 나옵니다.', '출력의 제안 부분을 drain-broker-3.json으로 잘라 두고, 추가 때와 같이 throttle을 걸어 --execute합니다. p1은 broker 1로, p4는 broker 2로 복제됩니다.'],
+        code: ['remove-broker.md', 14, 46, [18, 33, 36, 37, 43, 44]],
+        v: { brokers: 4, b4: 4, thr: '50 MB/s', urp: 0 },
+        lay: DRAIN, show: [...ALL4, 'pipes'], tags: ['drain', 'thr'], spot: 'pipe', flows: ['d31', 'd32'],
+        board: { h: 'drain 계획 (예시)', head: true, rows: [['p', '지금', '계획'], ['p1', '[4, 3]', '<span class="hi">[4, 1]</span>'], ['p4', '[3, 1]', '<span class="hi">[1, 2]</span>']] },
+        run: async (api) => {
+          const sc = api.scene;
+          await api.wait(2000); if (!api.alive()) return;
+          sc.setRep(1, 1, 'F'); api.burst([slot(1, 1)[0] + 13, slot(1, 1)[1] + 13, BH + 14], 'ok');
+          await api.wait(1800); if (!api.alive()) return;
+          sc.setRep(2, 4, 'F'); api.burst([slot(2, 4)[0] + 13, slot(2, 4)[1] + 13, BH + 14], 'ok');
+          await api.wait(800); if (!api.alive()) return;
+          sc.setRep(3, 1, null); sc.setRep(3, 4, null); sc.setRep(1, 4, 'L'); sc.setRep(1, 0, 'L');
+        } },
+
+      { g: '결과', nm: '종료와 등록 해제', title: 'replica 0을 확인하고 끈다',
+        body: ['kafka-topics --describe에서 broker 3이 Replicas에 잡히는 줄이 하나도 없어야 끌 수 있습니다. 확인되면 kafka-server-stop.sh로 내립니다.', 'KRaft 메타데이터에는 broker 3 등록이 남아 있으니 <b>kafka-cluster.sh unregister</b>로 지웁니다. 컨트롤러를 겸한 노드라면 quorum에서 빼는 작업이 따로 필요합니다. 클러스터는 다시 브로커 셋입니다.'],
+        code: ['remove-broker.md', 48, 64, [50, 51, 56, 60, 61, 63]],
+        v: { brokers: 4, b4: 4, thr: '해제', urp: 0 },
+        lay: EMPTY3, show: ALL4, tags: ['zero', 'unreg'], spot: 'b3', flows: [],
+        board: { h: '비운 뒤', head: true, rows: [['broker', 'replica', 'leader'], ['1', 'p0 p1 p3 p4', 'p0 p4'], ['2', 'p2 p3 p4 p5', 'p2 p3'], ['3', '<span class="ok">없음</span>', '—'], ['4', 'p0 p1 p2 p5', 'p1 p5']] },
+        run: async (api) => {
+          await api.wait(1500); if (!api.alive()) return;
+          api.paint('b3', 'mute'); api.burst([BX[3], 0, BH], 'ok');
+          await api.wait(1000); if (!api.alive()) return;
+          api.dashed('b3', true); api.set({ brokers: 3 }, 400);
+          await api.wait(1200); if (!api.alive()) return;
+          api.node('b3', false);
+        } },
+
+      { g: '정리', nm: '체크리스트', title: '늘릴 때도 줄일 때도 같은 세 단계',
+        body: ['브로커를 늘릴 때는 합류 → 계획 → throttle 실행 → 확인, 줄일 때는 비우기 → 확인 → 종료 → 등록 해제 순서입니다. 데이터를 옮기는 일은 언제나 운영자가 시점을 정합니다.', '끝나면 다섯 가지를 봅니다. --verify 통과, under-replicated partition 0, consumer lag 정상, 디스크와 네트워크 복귀, <b>throttle 해제</b>입니다.'],
+        call: ['정리', '브로커 수를 바꾸는 일과 데이터를 옮기는 일은 따로입니다. 옮기는 일은 계획하고, 묶고, 확인합니다.'],
+        code: ['remove-broker.md', 66, 73, [67, 68, 69, 70, 71]],
+        v: { brokers: 3, b4: 4, thr: '해제', urp: 0 },
+        lay: EMPTY3, show: ['b1', 'b2', 'b4', 'bus', 'ctrl'], tags: ['ctrl'], spot: 'all', flows: ['hb'],
+        board: { h: '운영 체크리스트', l: '[✓] reassign --verify 통과\n[✓] under-replicated = 0\n[✓] consumer lag 정상\n[✓] disk · network 복귀\n[✓] throttle 해제' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

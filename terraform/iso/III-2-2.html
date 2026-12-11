@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>충돌과 lock 복구 · Terraform</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Terraform III-2-2. 충돌과 lock 복구
+   장면: 왼쪽 Alice·Bob(·팀) → 위쪽 잠금 테이블, 가운데 S3 state → 오른쪽 아래 prod 인프라. 오른쪽 위에 CI runner와 잡 줄, Atlantis PR. */
+(() => {
+  const { P, el, box, server, cyl, pawn, link, label, faceText, panel, dashed } = ISO;
+
+  // 기존 챕터의 코드 (terraform/part3/III-2-2.html). 고친 줄: lock-flow.md 10, stale-lock.md 29, force-unlock.sh 21·22·23·36, prevent.md 31·47
+  const CODE = {
+    'concurrent.sh': ['# Step 1. 두 사람이 동시에 apply 하는 상황', '# 같은 backend(S3 + DynamoDB)를 바라보는 두 터미널', '', '# === Alice 의 터미널 ===', 'cd infra/prod', 'terraform plan -out=alice.tfplan', 'terraform apply alice.tfplan        # T+0.00s 시작', '', '# === Bob 의 터미널 (같은 순간) ===', 'cd infra/prod', 'terraform plan -out=bob.tfplan', 'terraform apply bob.tfplan          # T+0.01s 시작', '', '# 만약 lock 이 없다면 일어나는 일:', '#  1) Alice 가 terraform.tfstate 를 읽음', '#  2) Bob 도 terraform.tfstate 를 읽음 (같은 버전)', '#  3) Alice 가 변경하고 write', '#  4) Bob 도 변경하고 write → Alice 의 변경 위에 덮어쓰기', '#  5) Alice 의 리소스는 state 에 사라짐 → drift 발생', '', '# → 그래서 Terraform 은 state 에 잠금을 건다', '#   (다음 단계에서 어떻게 잠그는지 본다)'],
+    'lock-flow.md': ['# Step 2. DynamoDB lock 획득 흐름', '', '## 백엔드 구성 (예시)', '```hcl', 'terraform {', '  backend "s3" {', '    bucket         = "team-tfstate"', '    key            = "prod/terraform.tfstate"', '    region         = "ap-northeast-2"', '    dynamodb_table = "tfstate-lock"   # ← lock 저장소 (1.11+ deprecated → 새 구성은 use_lockfile = true)', '    encrypt        = true', '  }', '}', '```', '', '## apply 시 일어나는 일 (요약)', '1. terraform 이 무작위 UUID(lockId) 생성', '2. DynamoDB 에 PutItem (조건: key 가 비어있을 때만)', '   - 성공 → lock 보유, state 작업 진행', '   - 실패 → Error acquiring the state lock 출력 후 종료', '3. apply 완료 후 DeleteItem 으로 lock 해제', '', '## Bob 이 본 에러 메시지 (실제 출력 예)', '```', '│ Error: Error acquiring the state lock', '│', '│   Lock Info:', '│     ID:        a3f1-9c22-4e7b-bc01-1d3e9c0f2a44', '│     Path:      team-tfstate/prod/terraform.tfstate', '│     Operation: OperationTypeApply', '│     Who:       alice@team', '│     Created:   2026-05-19 11:02:18 UTC', '```', '', '## 핵심', '- 기본값(-lock-timeout=0s)은 기다리지 않고 즉시 거절한다', '- -lock-timeout=5m 처럼 주면 그 시간 동안 잠금을 다시 시도한다'],
+    'stale-lock.md': ['# Step 3. Stale lock 이 발생하는 시나리오', '', '## 어떨 때 발생하나?', '', '| 상황 | 원인 |', '|:--|:--|', '| 노트북 갑자기 종료 | 배터리 방전, OS 크래시 |', '| 네트워크 단절 | VPN 끊김, 와이파이 끊김 |', '| Ctrl+C 두 번 | 정리 핸들러 실행 전에 죽음 |', '| CI 러너 강제 종료 | 타임아웃, 잡 취소 |', '| AWS API 호출 중 OOM | terraform 프로세스가 kill -9 |', '', '## 왜 자동으로 안 풀리나?', '', '- DynamoDB 의 lock 항목에는 TTL 이 설정되어 있지 않다', '- terraform 은 "끝났을 때 본인이 푸는" 모델이다', '- 즉, 본인이 죽으면 lock 도 같이 죽지 않는다 (좀비)', '', '## 위험 신호', '', '- 모든 팀원에게 같은 lockId 의 에러가 표시됨', '- "Created" 시각이 비현실적으로 오래됨 (예: 30분 전, 어제)', '- Slack 에 "lock 안 풀려요" 가 두세 번 올라옴', '', '## 절대로 하면 안 되는 것', '', '- DynamoDB 콘솔에서 직접 항목 삭제 (lockId 검증 우회 → 실제 작업 중이던 사람과 충돌)', '- state 파일을 S3 에서 수동으로 덮어쓰기', '- 잠금을 끄고 실행하기 (-lock=false)', '', '## 올바른 복구 방법', '- 다음 단계 `terraform force-unlock <LOCK_ID>` 를 사용한다', '- 반드시 Alice 가 정말로 죽었는지 본인에게 확인 후'],
+    'force-unlock.sh': ['#!/usr/bin/env bash', '# Step 4. force-unlock 복구 절차 — 반드시 순서대로', '', '# ① 누가 lock 을 잡고 있는지 에러 메시지에서 LOCK_ID 와 Who 확인', '#    예) Lock Info:', '#         ID:   a3f1-9c22-4e7b-bc01-1d3e9c0f2a44', '#         Who:  alice@team', '', '# ② 그 사람에게 직접 확인 (필수, 생략 금지)', '#    Slack: "혹시 prod 에 apply 중이세요?"', '#    답: "아니요, 노트북 죽어서 다시 켰어요"', '#    → 죽은 lock 이라고 확정', '', '# ③ force-unlock 실행 — LOCK_ID 인자 정확히 입력', 'LOCK_ID="a3f1-9c22-4e7b-bc01-1d3e9c0f2a44"', '', 'terraform force-unlock "$LOCK_ID"', '# 출력 예:', '#   Do you really want to force-unlock?', '#     Terraform will remove the lock on the remote state.', '#     This will allow local Terraform commands to modify this state, even though it', '#     may still be in use. Only \'yes\' will be accepted to confirm.', '#', '#   Enter a value: yes', '#   Terraform state has been successfully unlocked!', '', '# ④ drift 확인 — 죽기 직전 어디까지 적용됐는지 모름', 'terraform plan', '#   - 깨끗하면 그대로 apply 재시작', '#   - 차이가 있으면 어떤 리소스가 어긋났는지 검토', '', '# ⑤ 재시작', 'terraform apply', '', '# 주의:', '#  - LOCK_ID 를 잘못 입력하면 "Failed to unlock state: lock ID … does not match existing lock" 으로 거절', '#  - 정상 작업 중인 동료의 lock 을 풀면 실제 사고로 이어진다', '#  - -force 를 붙이면 확인 없이 바로 풀린다. 스크립트에 넣지 않는다'],
+    'prevent.md': ['# Step 5. 충돌을 예방하는 두 가지 방법', '', '## 방법 A. CI 에서만 apply (가장 단순)', '', '### 정책', '- 사람은 plan 까지만 (로컬에서 검토)', '- apply 는 main 브랜치 merge 시 CI 가 실행', '- CI 잡은 동시에 하나만 (concurrency)', '', '### GitHub Actions 예시', '```yaml', 'name: terraform-apply', 'on:', '  push:', '    branches: [main]', 'concurrency:', '  group: prod-apply        # ← 같은 그룹 잡은 한 번에 1개', '  cancel-in-progress: false', 'jobs:', '  apply:', '    runs-on: ubuntu-latest', '    steps:', '      - uses: actions/checkout@v4', '      - uses: hashicorp/setup-terraform@v3', '      - run: terraform init', '      - run: terraform apply -auto-approve', '```', '', '### IAM 정책 (사람 user 의 state 쓰기 금지)', '- s3:PutObject on team-tfstate/prod/* → CI role 에게만', '- dynamodb:PutItem on tfstate-lock → CI role 에게만 (plan 도 잠금을 잡으므로 사람은 plan -lock=false)', '', '## 방법 B. Atlantis 도입 (PR 워크플로)', '', '- PR 을 열면 Atlantis 봇이 자동으로 `terraform plan` 댓글', '- 리뷰어가 승인하고 `atlantis apply` 댓글 → Atlantis 가 apply', '- Atlantis 가 PR 단위로 lock 을 잡아 동시 apply 자체가 불가능', '- 누가 언제 무엇을 적용했는지 PR 에 영구 기록', '', '## 두 방법의 공통 효과', '- 사람의 노트북 crash → lock 영향 없음 (CI 가 처리)', '- 두 사람 동시 apply → 큐잉으로 순차 실행', '- 사후 force-unlock 사용 빈도가 사실상 0 으로 수렴', '', '## 정리', '1. 작은 팀: GitHub Actions + concurrency 만으로 충분', '2. 큰 팀/여러 stack: Atlantis 또는 HCP Terraform', '3. 어느 쪽이든 "로컬 apply 금지" 가 핵심'],
+  };
+
+  // 세계 좌표
+  const A = [-150, -60], B = [-150, 60];
+  const LT = { x: 80, y: -200, w: 100, d: 60, h: 36 }; // 잠금 테이블
+  const ST = [130, 20], STR = 48;                        // S3 state
+  const RUN = { x: 360, y: -240, w: 60, d: 60, h: 70 };  // CI runner
+  const JOB = (k) => ({ x: 375, y: -160 + k * 30, w: 30, d: 22, h: 14 });
+  const INF = { x: 320, y: -10, w: 150, d: 110 };       // prod 인프라 바닥
+  const R = {
+    aLock: [[A[0] + 30, A[1] - 10], [20, A[1] - 10], [20, LT.y + 20], [LT.x, LT.y + 20]],
+    bLock: [[B[0] + 30, B[1] - 10], [0, B[1] - 10], [0, LT.y + 42], [LT.x, LT.y + 42]],
+    aS3: [[A[0] + 30, A[1] + 8], [50, A[1] + 8], [50, 8], [ST[0] - STR + 2, 8]],
+    bS3: [[B[0] + 30, B[1]], [50, B[1]], [50, 32], [ST[0] - STR + 2, 32]],
+    apply: [[ST[0] + STR, 20], [INF.x, 20]],
+    ciLock: [[RUN.x, RUN.y + 40], [LT.x + LT.w, RUN.y + 40]],
+    ciS3: [[RUN.x + 30, RUN.y + RUN.d], [RUN.x + 30, -60], [ST[0], -60], [ST[0], ST[1] - STR + 2]],
+    queue: [[RUN.x + 30, JOB(3).y + 22], [RUN.x + 30, RUN.y + RUN.d]],
+  };
+
+  const PEOPLE = ['alice', 'bob', 'links'];
+  const CORE = [...PEOPLE, 'lockTbl', 'state', 'infra'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Terraform', topicId: 'terraform', part: 'Part Ⅲ. State 관리', id: 'III-2-2', kick: 'Part Ⅲ. State 관리 · 챕터 4 / 4',
+      title: '충돌과 lock 복구', sub: '두 사람이 같은 state에 apply하면, 그리고 잠근 사람이 사라지면 어떻게 되나.',
+      chips: ['실무'], back: '../index.html', old: '../part3/III-2-2.html', next: './IV-1-1.html',
+    },
+    hud: [
+      { k: 'holder', label: '잠금 보유자', tone: (v) => (v && v !== '없음' ? 'bad' : '') },
+      { k: 'alice', label: 'Alice', tone: (v) => (v === '응답 없음' ? 'bad' : '') },
+      { k: 'bob', label: 'Bob', tone: (v) => (v === '거절됨' || v === '막힘' ? 'bad' : v === '진행' ? 'good' : '') },
+    ],
+    init: { holder: '없음', alice: '대기', bob: '대기' },
+    viewBox: [-290, -195, 960, 500],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '사람 · 요청'], ['#d9ccf4', '잠금 테이블'], ['#a3e1d5', 'state 쓰기'], ['#f8bdbd', '충돌 · 잠김']],
+    code: CODE,
+    learn: [['동시 apply가 state를 덮어쓰는 이유', 1], ['조건부 쓰기로 한 명만 잡는 잠금', 3], ['stale lock과 force-unlock 절차', 5], ['CI · Atlantis로 충돌을 막는 구조', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const g = (id, par) => node(id, el('g', { class: 'n' }, par || L.node));
+
+      const lk = g('links', L.link);
+      link(lk, R.aLock, 'soft'); link(lk, R.bLock, 'soft'); link(lk, R.aS3); link(lk, R.bS3); link(lk, R.apply);
+      const cil = g('ciLinks', L.link);
+      link(cil, R.ciLock); link(cil, R.ciS3); link(cil, R.queue, 'dash');
+
+      // 사람
+      const person = (id, [x, y], name) => {
+        const p = g(id);
+        pawn(p, { x, y });
+        box(p, { x: x + 14, y: y - 13, w: 30, d: 24, h: 5, tone: 'dark' });
+        label(p, { at: [x, y, 0], text: name, dx: -34, dy: 10, cls: 'halo' });
+        return p;
+      };
+      person('alice', A, 'Alice'); person('bob', B, 'Bob');
+      const team = g('team');
+      pawn(team, { x: -100, y: 130 }); pawn(team, { x: -70, y: 150 });
+      label(team, { at: [-70, 150, 0], text: '팀원들', dx: 34, dy: 16, cls: 'halo' });
+
+      // 잠금 테이블 + LockID 항목
+      const lt = g('lockTbl');
+      box(lt, { ...LT, tone: 'db' });
+      faceText(lt, { at: [LT.x + 6, LT.y + LT.d, 12], face: 'left', text: 'tfstate-lock', size: 11, fit: LT.w - 12 });
+      const item = g('lockItem');
+      box(item, { x: LT.x + 18, y: LT.y + 14, w: 64, d: 32, h: 10, z: LT.h, tone: 'bad' });
+      faceText(item, { at: [LT.x + 24, LT.y + 36, LT.h + 10], face: 'top', text: 'a3f1-9c22…', size: 9.5, fit: 52 });
+
+      // S3 state
+      const st = g('state');
+      cyl(st, { x: ST[0], y: ST[1], r: STR, h: 60, tone: 'cache', bands: [0.5] });
+      label(st, { at: [ST[0], ST[1] + STR, 0], text: 'S3 · prod/terraform.tfstate', dx: -50, dy: 26, cls: 'halo' });
+
+      // prod 인프라: 바닥 + 서버 셋(하나는 반쯤 적용)
+      const inf = g('infra');
+      box(inf, { ...INF, h: 5, tone: ['#f1f5fb', '#e1e8f2', '#d3dcea'], noShadow: true });
+      server(inf, { x: 340, y: 4, w: 36, d: 36, h: 46, z: 5, tone: 'app' });
+      server(inf, { x: 400, y: 4, w: 36, d: 36, h: 46, z: 5, tone: 'app' });
+      label(inf, { at: [INF.x + INF.w, INF.y + INF.d, 5], text: 'prod 인프라', dx: 10, dy: 22, cls: 'halo' });
+      const half = node('half', server(L.node, { x: 370, y: 56, w: 36, d: 36, h: 46, z: 5, tone: 'app' }));
+      dashed(half, true);
+
+      // CI runner + 잡 줄 + Atlantis PR
+      const ci = g('ci');
+      server(ci, { ...RUN, tone: 'app' });
+      label(ci, { at: [RUN.x + RUN.w, RUN.y, RUN.h], text: 'CI runner', dx: 40, dy: -10, cls: 'halo' });
+      const jobs = g('jobs');
+      [0, 1, 2, 3].forEach((k) => box(jobs, { ...JOB(k), tone: k ? 'mute' : 'user' }));
+      const pr = g('pr');
+      panel(pr, { x: 470, y: -110, z: 0, w: 110, h: 64, plane: 'xz', tone: 'mute' });
+      faceText(pr, { at: [478, -110, 44], face: 'left', text: 'PR #42', size: 12, fit: 94 });
+      faceText(pr, { at: [478, -110, 26], face: 'left', text: 'atlantis plan ✓', size: 10, fit: 94 });
+      faceText(pr, { at: [478, -110, 10], face: 'left', text: 'atlantis apply', size: 10, fit: 94 });
+
+      spot('people', [-150, 0], 100); spot('lock', [LT.x + 50, LT.y + 30], 64); spot('state', ST, 70); spot('infra', [INF.x + 75, INF.y + 55], 100); spot('ci', [RUN.x + 30, RUN.y + 60], 90);
+
+      // 꼬리표
+      tag('tA', { at: [A[0] + 30, A[1] - 13, 5], text: 'apply alice.tfplan · T+0.00s', dx: 70, dy: -50, tone: 'mono' });
+      tag('tB', { at: [B[0] + 30, B[1] + 11, 5], text: 'apply bob.tfplan · T+0.01s', dx: 30, dy: 70, tone: 'mono' });
+      tag('lost', { at: [ST[0], ST[1], 60], text: 'Alice의 변경이 state에서 사라짐', dx: 120, dy: -50, tone: 'bad' });
+      tag('lockT', { at: [LT.x + LT.w, LT.y, LT.h], text: 'PutItem · 비어 있을 때만', dx: 120, dy: -16, tone: 'mono' });
+      tag('lockfile', { at: [LT.x, LT.y + LT.d, 20], text: 'use_lockfile도 같은 원리', dx: -100, dy: -40, tone: 'brand' });
+      tag('held', { at: [LT.x + 50, LT.y + 30, LT.h + 10], text: 'Who: alice@team', dx: 30, dy: -64, tone: 'bad mono' });
+      tag('err', { at: [B[0], B[1], 22], text: 'Error acquiring the state lock', dx: 70, dy: 80, tone: 'bad mono' });
+      tag('wait', { at: [B[0], B[1], 22], text: '-lock-timeout=5m · 다시 시도', dx: 70, dy: 80, tone: 'brand mono' });
+      tag('crash', { at: [A[0], A[1], 22], text: '노트북이 멈췄다', dx: -60, dy: -36, hand: true, tone: 'bad' });
+      tag('zombie', { at: [LT.x + 50, LT.y + 30, LT.h + 10], text: 'TTL 없음 · 안 풀린다', dx: 30, dy: -64, tone: 'bad' });
+      tag('teamErr', { at: [-85, 140, 22], text: '모두 같은 lockId 에러', dx: 130, dy: 56, tone: 'bad' });
+      tag('noDel', { at: [LT.x + LT.w, LT.y, LT.h], text: '콘솔에서 항목 삭제 ✗', dx: 120, dy: -16, tone: 'bad' });
+      tag('noOver', { at: [ST[0] + STR, ST[1], 40], text: 'S3 state 덮어쓰기 ✗', dx: 110, dy: -40, tone: 'bad' });
+      tag('noLock', { at: [B[0], B[1], 22], text: '-lock=false ✗', dx: 70, dy: 80, tone: 'bad mono' });
+      tag('fu', { at: [B[0], B[1], 22], text: 'force-unlock a3f1-9c22-…', dx: 70, dy: 80, tone: 'mono' });
+      tag('ask', { at: [A[0], A[1], 22], text: '"apply 중이세요?" → "아니요"', dx: -40, dy: -36, tone: 'mute' });
+      tag('drift', { at: [370, 56, 51], text: '어디까지 적용됐는지 모름', dx: 100, dy: 50, tone: 'bad' });
+      tag('planT', { at: [ST[0] + STR, 20, 10], text: 'plan으로 먼저 확인', dx: 60, dy: 90, tone: 'brand' });
+      tag('conc', { at: [RUN.x, RUN.y + RUN.d, 30], text: 'concurrency: prod-apply', dx: -120, dy: -30, tone: 'brand mono' });
+      tag('iamT', { at: [ST[0], ST[1] - STR, 60], text: 'state 쓰기 · 잠금 → CI role만', dx: -40, dy: -84, tone: 'mono' });
+      tag('humanPlan', { at: [A[0], A[1], 22], text: '사람은 plan까지만', dx: -60, dy: -36, tone: 'mute' });
+      tag('prT', { at: [470, -110, 0], text: 'PR 단위 lock · 기록이 남는다', dx: 50, dy: 56, tone: 'brand' });
+
+      Object.assign(FLOW, {
+        ciLock: { path: R.ciLock, rate: 0.5, speed: 170, tone: 'user' },
+        ciS3: { path: R.ciS3, rate: 0.5, speed: 190, tone: 'cache' },
+        queue: { path: R.queue, rate: 0.6, speed: 90, tone: 'user' },
+        apply: { path: R.apply, rate: 0.6, speed: 160, tone: 'app' },
+        aRead: { path: R.aS3, rate: 0.5, speed: 190, tone: 'user', back: true, backTone: 'cache' },
+      });
+      return {};
+    },
+
+    steps: [
+      { g: '문제', nm: '동시 apply', title: '두 사람이 같은 순간 apply한다',
+        body: ['Alice와 Bob이 같은 prod 폴더에서 각자 plan을 뜨고 apply를 겁니다. Alice는 T+0.00초, Bob은 0.01초 뒤입니다.', '둘 다 <b>같은 backend의 같은 key</b>를 바라봅니다. 두 apply가 동시에 살아 있습니다. 혼자 apply할 때는 아무 문제가 없던 일입니다.'],
+        code: ['concurrent.sh', 4, 12, [6, 7, 11, 12]],
+        v: { holder: '없음', alice: 'apply 중', bob: 'apply 중' }, show: CORE, tags: ['tA', 'tB'], spot: 'people', flows: [],
+        board: { h: '같은 순간', l: 'Alice  T+0.00s  apply alice.tfplan\nBob    T+0.01s  apply bob.tfplan' } },
+      { g: '문제', nm: 'lost update', title: '잠금이 없으면 나중 쓰기가 앞을 덮는다',
+        body: ['잠금이 없다면 둘이 같은 버전의 terraform.tfstate를 각자 읽어 갑니다. Alice가 먼저 쓰고 Bob이 나중에 쓰면 Alice의 변경은 state에서 사라집니다.', 'Alice가 만든 리소스는 클라우드에 있는데 장부에는 없는 drift가 됩니다. 이 lost update는 <b>에러 없이 조용히</b> 일어나서 더 위험합니다.'],
+        call: ['핵심', '잠금이 없으면 늦게 쓴 사람이 먼저 쓴 사람의 변경을 덮어씁니다. 그래서 백엔드 잠금이 필요합니다.'],
+        code: ['concurrent.sh', 14, 22, [15, 16, 17, 18, 19]],
+        v: { holder: '없음', alice: 'apply 중', bob: 'apply 중' }, show: CORE, tags: [], spot: 'state', flows: [],
+        board: { h: '잠금이 없을 때', l: '1) Alice 읽기\n2) Bob 읽기  (같은 버전)\n3) Alice 쓰기\n4) Bob 쓰기  <span class="bad">→ 덮어쓰기</span>' },
+        run: async (api) => {
+          await api.wait(600);
+          api.shoot({ path: R.aS3, tone: 'user', speed: 280 });
+          await api.shoot({ path: R.bS3, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          await api.shoot({ path: R.aS3, tone: 'cache', speed: 300 }); if (!api.alive()) return;
+          api.burst([ST[0], ST[1], 60], 'ok');
+          await api.wait(300); if (!api.alive()) return;
+          await api.shoot({ path: R.bS3, tone: 'bad', speed: 300 }); if (!api.alive()) return;
+          api.burst([ST[0], ST[1], 60]); api.show('lost');
+        } },
+      { g: '해법', nm: '잠금 테이블', title: 'backend 한 줄로 잠금 저장소를 정한다',
+        body: ['S3는 state 파일을, dynamodb_table에 적은 테이블은 잠금 정보를 맡습니다. 잠금 저장소는 backend 블록 한 줄로 정해집니다.', '이 DynamoDB 방식은 Terraform 1.11부터 <b>deprecated</b>입니다. 새 구성은 use_lockfile = true로 S3에 잠금 파일을 두는데, 비어 있을 때만 쓰기가 성공하는 조건부 쓰기라는 원리는 같습니다.'],
+        code: ['lock-flow.md', 3, 14, [7, 8, 10]],
+        v: { holder: '없음', alice: '대기', bob: '대기' }, show: CORE, tags: ['lockT', 'lockfile'], spot: 'lock', flows: [],
+        board: { h: 'backend "s3"', l: 'bucket          team-tfstate\nkey             prod/terraform.tfstate\ndynamodb_table  tfstate-lock' } },
+      { g: '원리', nm: '한 명만 통과', title: '조건부 쓰기는 정확히 한 명만 통과시킨다',
+        body: ['apply가 시작되면 Terraform은 UUID로 lockId를 만들고, 키가 비어 있을 때만 성공하는 PutItem을 던집니다. 조건부 쓰기는 원자적이라 <b>한 명만</b> 성공합니다.', 'Alice가 잡고, Bob은 Error acquiring the state lock을 받고 그 자리에서 끝납니다. Alice의 apply가 끝나면 DeleteItem으로 본인이 잠금을 풉니다.'],
+        code: ['lock-flow.md', 16, 21, [17, 18, 19, 20, 21]],
+        v: { holder: '없음', alice: '대기', bob: '대기' }, show: CORE, tags: [], spot: 'lock', flows: [],
+        board: { h: 'apply 때', l: '1) lockId = UUID\n2) PutItem (비어 있을 때만)\n   <span class="ok">성공</span> → 잠금 · 작업\n   <span class="bad">실패</span> → 에러 · 종료\n3) DeleteItem → 해제' },
+        run: async (api) => {
+          await api.wait(500);
+          api.set({ alice: 'apply 중', bob: 'apply 중' }, 10);
+          api.shoot({ path: R.aLock, tone: 'user', speed: 300 });
+          await api.wait(250); if (!api.alive()) return;
+          await api.shoot({ path: R.bLock, tone: 'user', speed: 300 }); if (!api.alive()) return;
+          api.node('lockItem', true); api.set({ holder: 'alice', bob: '거절됨' }, 10); api.show('held');
+          api.burst([LT.x, LT.y + 42, 20]); api.show('err');
+          await api.shoot({ path: R.aS3, tone: 'cache', speed: 300 }); if (!api.alive()) return;
+          await api.shoot({ path: R.apply, tone: 'app', speed: 300 }); if (!api.alive()) return;
+          api.node('lockItem', false); api.hide('held'); api.set({ holder: '없음', alice: '완료' }, 10);
+          api.burst([LT.x + 50, LT.y + 30, LT.h], 'ok');
+        } },
+      { g: '원리', nm: '에러와 대기', title: '에러에는 누가 언제 잡았는지 찍힌다',
+        body: ['Bob이 본 거절 메시지에는 lockId, state 경로, 작업 종류(OperationTypeApply), 보유자, 생성 시각이 그대로 나옵니다. 이 <b>LOCK_ID</b>가 나중 복구의 열쇠가 됩니다.', '기본값 -lock-timeout=0s는 기다리지 않고 바로 거절합니다. -lock-timeout=5m처럼 주면 그 시간 동안 잠금을 다시 시도하고, Alice가 풀면 이어서 진행합니다.'],
+        code: ['lock-flow.md', 23, 37, [28, 30, 31, 32, 36, 37]],
+        v: { holder: 'alice', alice: 'apply 중', bob: '기다림' }, show: [...CORE, 'lockItem'], tags: ['held', 'wait'], spot: 'lock', flows: [],
+        board: { h: 'Lock Info', l: 'ID:         a3f1-9c22-…\nPath:       team-tfstate/prod/…\nOperation:  OperationTypeApply\nWho:        alice@team' },
+        run: async (api) => {
+          await api.wait(1800);
+          await api.shoot({ path: R.aS3, tone: 'cache', speed: 300 }); if (!api.alive()) return;
+          api.node('lockItem', false); api.hide('held'); api.set({ holder: '없음', alice: '완료' }, 10);
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.bLock, tone: 'user', speed: 300 }); if (!api.alive()) return;
+          api.node('lockItem', true); api.say('held', 'Who: bob', 'bad'); api.show('held'); api.set({ holder: 'bob', bob: '진행' }, 10);
+        } },
+      { g: '문제', nm: 'stale lock', title: '잠근 사람이 사라지면 잠금이 남는다',
+        body: ['Alice의 apply가 한창일 때 노트북이 멈췄습니다. 배터리 방전, VPN 끊김, Ctrl+C 두 번, CI 잡 취소, OOM으로 kill -9. 정리 코드가 돌 틈 없이 프로세스가 사라집니다.', '정상이라면 apply 끝에 DeleteItem으로 잠금을 풀어야 하는데, 그 마지막 단계가 실행되지 않았습니다. <b>stale lock</b>이 남습니다.'],
+        code: ['stale-lock.md', 3, 11, [7, 8, 9, 10, 11]],
+        v: { holder: 'alice', alice: '응답 없음', bob: '대기' }, show: [...CORE, 'lockItem', 'half'], dim: ['alice'], tags: ['crash', 'held'], spot: 'people', flows: [],
+        board: { h: '언제 생기나', l: '노트북 종료     배터리 · OS 크래시\n네트워크 단절   VPN · 와이파이\nCtrl+C 두 번    정리 전에 죽음\nCI 강제 종료    타임아웃 · 취소' } },
+      { g: '원리', nm: '좀비 락', title: '시간이 지나도 저절로 풀리지 않는다',
+        body: ['잠금 항목에는 TTL이 없습니다. Terraform은 끝났을 때 본인이 푸는 모델이라, 본인이 죽으면 잠금은 그대로 남습니다.', '이제 팀 전체가 막힙니다. 모두에게 <b>같은 lockId</b>의 에러가 뜨고, Created 시각이 30분 전이나 어제처럼 비현실적으로 오래됐다면 stale을 의심합니다.'],
+        call: ['핵심', '잠금은 자동으로 만료되지 않습니다. 프로세스가 죽으면 사람이 직접 풀어야 합니다.'],
+        code: ['stale-lock.md', 13, 23, [15, 16, 17, 21, 22]],
+        v: { holder: 'alice', alice: '응답 없음', bob: '막힘' }, show: [...CORE, 'lockItem', 'half', 'team'], dim: ['alice'], tags: ['zombie', 'teamErr'], spot: 'lock', flows: [],
+        board: { h: '위험 신호', l: '모두에게 같은 lockId 에러\nCreated가 30분 전 · 어제\n"lock 안 풀려요" 가 여러 번' } },
+      { g: '주의', nm: '하면 안 되는 복구', title: '우회하는 복구는 진짜 작업을 깨뜨린다',
+        body: ['DynamoDB 콘솔에서 잠금 항목을 직접 지우면 lockId 검증을 건너뜁니다. 실제로 작업 중이던 사람이 있었다면 그 사람과 충돌합니다.', 'S3의 state 파일을 손으로 덮어쓰거나 <b>-lock=false</b>로 잠금을 끄고 돌리는 것도 같습니다. 올바른 길은 하나, 보유자에게 확인한 뒤 terraform force-unlock을 쓰는 것입니다.'],
+        code: ['stale-lock.md', 25, 33, [27, 28, 29, 32, 33]],
+        v: { holder: 'alice', alice: '응답 없음', bob: '막힘' }, show: [...CORE, 'lockItem', 'half'], dim: ['alice'], tags: ['noDel', 'noOver', 'noLock'], spot: null, flows: [],
+        board: { h: '하지 않는다', l: '<span class="bad">✗</span> 콘솔에서 잠금 항목 삭제\n<span class="bad">✗</span> S3 state 손으로 덮어쓰기\n<span class="bad">✗</span> -lock=false 로 우회' } },
+      { g: '해법', nm: 'force-unlock', title: '확인하고, ID를 정확히 넣고, yes',
+        body: ['에러 메시지에서 LOCK_ID와 Who를 옮겨 적고, 그 사람에게 정말 apply 중인지 직접 묻습니다. 생략하면 안 되는 단계입니다. 아니라는 답을 받으면 terraform force-unlock "$LOCK_ID"를 실행합니다.', 'Terraform은 원격 state의 잠금을 지운다고 알리고 <b>yes</b>만 받습니다. ID가 다르면 does not match existing lock으로 거절됩니다. -force를 붙이면 묻지 않고 풀리니 스크립트에 넣지 않습니다.'],
+        code: ['force-unlock.sh', 4, 25, [6, 7, 10, 11, 17, 19, 22, 24, 25]],
+        v: { holder: 'alice', alice: '응답 없음', bob: '막힘' }, show: [...CORE, 'lockItem', 'half'], tags: ['ask', 'fu'], spot: 'lock', flows: [],
+        board: { h: '출력', l: 'Do you really want to force-unlock?\n  Only \'yes\' will be accepted.\nEnter a value: <span class="hi">yes</span>\n<span class="ok">successfully unlocked!</span>' },
+        run: async (api) => {
+          await api.wait(2200);
+          await api.shoot({ path: R.bLock, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          api.node('lockItem', false); api.burst([LT.x + 50, LT.y + 30, LT.h], 'ok'); api.set({ holder: '없음', bob: '대기' }, 10);
+        } },
+      { g: '결과', nm: 'drift 확인', title: '다시 apply하기 전에 plan부터',
+        body: ['Alice의 apply가 어디까지 적용됐는지는 아무도 모릅니다. 중단된 apply 뒤에는 state와 실제가 어긋나 있을 수 있습니다.', '그래서 force-unlock 다음에는 바로 apply하지 않고 <b>plan</b>으로 어긋난 리소스를 봅니다. 깨끗하면 apply를 다시 돌리고, 차이가 있으면 어떤 리소스가 어긋났는지 먼저 검토합니다.'],
+        call: ['핵심', 'force-unlock은 사람이 책임지는 비상 키입니다. 누가 진짜 작업 중인지 확인하는 것이 안전장치입니다.'],
+        code: ['force-unlock.sh', 27, 38, [28, 29, 30, 33, 37]],
+        v: { holder: '없음', alice: '응답 없음', bob: 'plan 확인' }, show: [...CORE, 'half'], dim: ['alice'], tags: ['drift', 'planT'], spot: 'infra', flows: ['apply'],
+        board: { h: '복구 뒤 순서', l: '1) terraform plan\n2) 깨끗함 → apply 재시작\n3) 차이 있음 → 리소스 검토' } },
+      { g: '해법', nm: 'CI에서만', title: 'apply는 CI 한 곳에서만',
+        body: ['사람은 plan까지만 하고, apply는 main에 merge될 때 CI가 합니다. GitHub Actions의 concurrency group이 같은 잡은 한 번에 하나만 돌리고 나머지는 큐에서 기다리게 합니다.', '규칙은 문서가 아니라 <b>IAM</b>으로 강제합니다. state 쓰기와 잠금 쓰기를 CI role에만 줍니다. plan도 잠금을 잡으니 사람은 plan -lock=false로 읽기만 합니다. 사람이 apply하지 않으면 사람의 crash도 잠금을 남기지 않습니다.'],
+        code: ['prevent.md', 3, 31, [6, 7, 8, 16, 17, 18, 26, 30, 31]],
+        v: { holder: 'CI runner', alice: 'plan만', bob: 'plan만' }, show: [...CORE, 'ci', 'jobs', 'ciLinks'], tags: ['conc', 'iamT', 'humanPlan'], spot: 'ci', flows: ['ciLock', 'ciS3', 'queue', 'apply'],
+        board: { h: 'concurrency', l: 'group: prod-apply\ncancel-in-progress: false\n→ 같은 그룹 잡은 <span class="hi">한 번에 1개</span>' } },
+      { g: '정리', nm: 'Atlantis', title: 'PR이 작업 단위가 되면 충돌이 사라진다',
+        body: ['Atlantis를 쓰면 PR을 열 때 봇이 terraform plan 결과를 댓글로 남기고, 리뷰어가 승인한 뒤 atlantis apply 댓글로 적용합니다. 잠금이 PR 단위로 잡혀 동시 apply가 불가능하고, 누가 언제 무엇을 적용했는지 PR에 남습니다.', '작은 팀은 Actions와 concurrency로 충분하고, 큰 팀이나 stack이 많으면 Atlantis나 HCP Terraform을 씁니다. 어느 쪽이든 핵심은 <b>로컬 apply 금지</b>입니다.'],
+        call: ['정리', '복구 절차를 외우는 것보다 충돌이 나지 않는 구조를 만드는 편이 훨씬 낫습니다.'],
+        code: ['prevent.md', 33, 48, [35, 36, 37, 38, 46, 47, 48]],
+        v: { holder: 'Atlantis', alice: 'PR', bob: 'PR' }, show: [...CORE, 'ci', 'ciLinks', 'pr'], tags: ['prT'], spot: 'ci', flows: ['ciLock', 'ciS3', 'apply'],
+        board: { h: '공통 효과', l: '노트북 crash    잠금 영향 없음\n동시 apply      큐로 순서대로\nforce-unlock    거의 쓸 일 없음' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

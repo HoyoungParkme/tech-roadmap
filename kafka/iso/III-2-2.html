@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rebalance 폭풍과 해결 · Apache Kafka</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Kafka III-2-2. Rebalance 폭풍과 해결 — 파티션 P0~P5 한 줄과 컨슈머 C1~C3. 파티션 색 = 주인 컨슈머 색, 점선 = 주인 없음(정지) */
+(() => {
+  const { el, box, server, link, faceText, dashed, paint } = ISO;
+
+  // 기존 챕터의 코드 (kafka/part3/III-2-2.html 에서. cooperative.py 10줄, 54줄은 사실을 바로잡음)
+  const CODE = {
+    'rebalance.md': ["# Step 1. Consumer Group Rebalance 발생 조건","","## Rebalance가 시작되는 5가지 이벤트","","1. 새 Consumer가 그룹에 합류 (subscribe + poll)","2. 기존 Consumer가 정상 종료 (close)","3. 기존 Consumer가 비정상 종료 (kill, crash, OOM)","4. session.timeout.ms 안에 heartbeat가 없음 → 이탈로 간주","5. Topic 메타데이터 변경 (파티션 수 증가, subscribe pattern 매치 변화)","","## 동작 흐름","","  Consumer (C3)              GroupCoordinator (broker)","       │                              │","       │ ── JoinGroup ──────────────▶ │","       │                              │ ◀── 다른 모든 Consumer JoinGroup 대기","       │ ◀── (leader 선출 / 멤버 목록) │","       │                              │","       │ ── SyncGroup (assignment) ─▶ │","       │ ◀── 새 파티션 할당 받음     │","       │                              │","       └── 처리 재개                  │","","## 왜 자주 발생하는가? (현실)","","- 배포 (rolling restart) → Consumer가 순차 재시작 → 매번 rebalance","- Auto-scaling → 트래픽 따라 Consumer 증감 → 매번 rebalance","- GC pause / 네트워크 끊김 → heartbeat 누락 → rebalance","- Consumer가 100개인 그룹은 1개 재시작에도 100개가 영향받음","","## 핵심 질문","","→ rebalance 중 다른 99개 Consumer는 무엇을 하고 있나?","→ 답은 Step 2 에서."],
+    'stw.md': ["# Step 2. Stop-The-World — eager rebalance의 비용","","## 시간선 (Consumer 100개 그룹, rebalance 1회)","","  t = 0.0s   C3 JoinGroup 요청 → rebalance 시작","  t = 0.1s   ┌─ C1 ~ C100 모두 파티션 반납 (revoke)","             │  처리 중이던 record 도 commit 못 하고 멈춤","             │","  t = 0.2s   │  GroupCoordinator: 모든 멤버의 JoinGroup 대기","             │  Consumer 100개의 RTT + 처리 큐 = 약 2~5초","             │","  t = 3.0s   │  Leader Consumer가 새 assignment 계산","             │  GroupCoordinator → SyncGroup 응답 (100개에 분배)","             │","  t = 4.5s   └─ 각 Consumer가 새 파티션 받아 처리 재개","","  → 약 4.5초간 메시지 0건 소비 — Stop-The-World","","## 그동안 무슨 일이?","","  Producer는 계속 메시지를 보낸다 (TPS 10,000)","  → 4.5초 × 10,000 = 45,000건의 lag 폭증","  → 실시간 알림? 결제 처리? 모두 4.5초 지연","","## 더 심각한 합병증","","  1. 처리 중이던 record 미커밋 → rebalance 후 재처리 (중복)","  2. 파티션 소유자가 바뀜 → 캐시/상태 무효화","  3. 100개 Consumer가 동시에 새 파티션 fetch → broker 부하 spike","  4. rebalance 중 또 timeout → \"rebalance 폭풍\" 무한루프","","## 핵심","","  → 작은 그룹은 무시할 만하다","  → 큰 그룹(50개+)은 운영 사고로 직결","  → 해결 도구는 3가지: timeout 튜닝 / static / cooperative"],
+    'timeout-tune.py': ["\"\"\"","III-2-2 Step 3 — session.timeout / heartbeat.interval 튜닝","","경로: kafka/consumer/timeout_tune.py","목적: 헛 rebalance(GC pause, 네트워크 떨림으로 인한)를 줄인다","\"\"\"","from kafka import KafkaConsumer","","# ── 기본값(불안정)과 튜닝값 비교 ─────────────────","","# 옛 기본값(Kafka 2.x 까지): session 10s / heartbeat 3s","# → 10초간 heartbeat 못 받으면 죽었다고 판단","# → 긴 GC·네트워크 끊김이 10초를 넘으면 바로 rebalance (3.0+ 기본은 45s)","","consumer = KafkaConsumer(","    \"orders\",","    bootstrap_servers=\"broker:9092\",","    group_id=\"order-processor\",","","    # ── 핵심 3종 세트 ─────────────────────────","    # (1) 죽음 판정 시간: 길게 → GC pause 견딤","    session_timeout_ms=30_000,","","    # (2) heartbeat 주기: session 의 1/3 권장","    heartbeat_interval_ms=10_000,","","    # (3) poll 사이 최대 간격: 메시지 처리 최대 허용시간","    #     처리 로직이 5분 넘으면 그룹에서 탈락","    max_poll_interval_ms=300_000,","","    # ── 부가: 한 번에 가져올 record 수 ──────","    # 너무 많으면 처리 시간 길어져서 max_poll_interval 초과 위험","    max_poll_records=100,","","    # ── 권장: auto commit 끄고 수동 커밋 ───","    enable_auto_commit=False,",")","","for record in consumer:","    process_order(record.value)","    consumer.commit()","","# ── 튜닝 룰 ─────────────────────────────────────","#","#   heartbeat.interval.ms <= session.timeout.ms / 3","#   session.timeout.ms    < max.poll.interval.ms","#","#   너무 짧게 = 헛 rebalance (멀쩡한 Consumer 죽임)","#   너무 길게 = 진짜 죽었을 때 감지 지연","#","# ── 운영 출발점 (참고) ─────────────────────────","#","#   session.timeout.ms      = 30_000   (30s)","#   heartbeat.interval.ms   = 10_000   (10s)","#   max.poll.interval.ms    = 300_000  (5min)","#   max.poll.records        = 100      (처리시간 짧으면 더 크게)","#","# → 이걸로도 \"배포 시 rebalance\"는 못 막는다 (Step 4)"],
+    'static-member.py': ["\"\"\"","III-2-2 Step 4 — Static Membership (group.instance.id)","","경로: kafka/consumer/static_member.py","목적: pod 재시작/배포로 인한 rebalance 폭풍 제거","필요: Kafka 2.3+ (KIP-345)","\"\"\"","import os","from kafka import KafkaConsumer","","# ── 핵심: pod 마다 고유한 group_instance_id ──────","#","#   Kubernetes StatefulSet 의 pod 이름이 안성맞춤:","#     order-processor-0, order-processor-1, order-processor-2","#   환경변수로 주입:","#     env:","#       - name: POD_NAME","#         valueFrom:","#           fieldRef:","#             fieldPath: metadata.name","","pod_name = os.environ[\"POD_NAME\"]  # e.g. order-processor-1","","consumer = KafkaConsumer(","    \"orders\",","    bootstrap_servers=\"broker:9092\",","    group_id=\"order-processor\",","","    # ── ★ 결정타: 정적 멤버십 ────────────────","    group_instance_id=pod_name,","","    # ── Step 3 의 튜닝값도 함께 ──────────────","    session_timeout_ms=30_000,","    heartbeat_interval_ms=10_000,","    max_poll_interval_ms=300_000,",")","","for record in consumer:","    process_order(record.value)","    consumer.commit()","","# ── 동작 차이 ──────────────────────────────────","#","# [동적 멤버십(기본)]","#   pod-1 재시작 → 그룹 이탈 감지 → rebalance ▶ 시작","#   pod-1 복귀  → \"새 멤버\" 로 인식 → rebalance ▶ 시작","#   = rebalance 2회, 모든 Consumer 정지 2회","#","# [정적 멤버십]","#   pod-1 재시작 → group.instance.id \"pod-1\" 자리 예약","#   pod-1 복귀  → 같은 ID → 기존 파티션 재할당, rebalance 없음","#   = rebalance 0회","#","# ── 주의사항 ───────────────────────────────────","#","# 1) session.timeout.ms 보다 빨리 돌아와야 함","#    (보통 pod 재시작은 5~15초, session 30초면 안전)","# 2) 영구 종료 시는 명시적 leaveGroup 호출 또는 timeout 대기","# 3) Auto-scaling 으로 새 Consumer가 늘면 그때는 rebalance 발생","#    → Step 5 (cooperative) 가 필요한 이유"],
+    'cooperative.py': ["\"\"\"","III-2-2 Step 5 — Cooperative Sticky Assignor","","경로: kafka/consumer/cooperative.py","목적: rebalance 비용을 최소화 (StopTheWorld 제거)","필요: Kafka 2.4+ (KIP-429)","\"\"\"","import os","from confluent_kafka import Consumer","# kafka-python 도 3.x 부터 cooperative-sticky 를 지원하지만 여기서는 librdkafka 를 쓴다","","# Java client 에서는:","#   partition.assignment.strategy =","#     org.apache.kafka.clients.consumer.CooperativeStickyAssignor","","pod_name = os.environ[\"POD_NAME\"]","","consumer = Consumer({","    \"bootstrap.servers\": \"broker:9092\",","    \"group.id\": \"order-processor\",","    \"enable.auto.commit\": False,","","    # ── ★ Step 4: 정적 멤버십 ───────────────","    \"group.instance.id\": pod_name,","","    # ── ★ Step 5: cooperative sticky ────────","    #   영향받는 파티션만 revoke → 점진적 rebalance","    \"partition.assignment.strategy\": \"cooperative-sticky\",","","    # ── Step 3: 타임아웃 튜닝 ───────────────","    \"session.timeout.ms\": 30000,","    \"heartbeat.interval.ms\": 10000,","    \"max.poll.interval.ms\": 300000,","})","consumer.subscribe([\"orders\"])","# ── 2단계 rebalance 흐름 (cooperative) ─────────","#","# [1단계] revoke only","#   GroupCoordinator: \"C1 은 P2, C2 는 P5 만 내놔, 나머지는 그대로\"","#   C1 → P2, C2 → P5 revoke (처리 중 record commit 후 반납)","#   P0·P1·P3·P4 → 영향 없음, 계속 처리","#","# [2단계] assign","#   GroupCoordinator → C3 에게 P2, P5 할당","#   C3 → P2, P5 fetch 시작","#","# = 주인이 바뀐 파티션은 P2, P5 둘 (eager+range 면 P2, P4, P5 셋)","# = lag 폭증 없음, 처리는 계속","","# ── eager vs cooperative 한눈에 ────────────────","#","#                  eager (기본)      cooperative","# 처리 정지 범위    그룹 전체          영향받는 컨슈머만","# 멈추는 시간      전원이 수 초        옮기는 파티션만 잠깐","# 100개 그룹 영향   100개 정지        1~2개만 잠시 정지","#","# ── 마지막 점검 ────────────────────────────────","# 1) Java client: CooperativeStickyAssignor 우선 권장","# 2) Streams: 기본이 이미 cooperative (Kafka 2.4+)","# 3) 모든 Consumer 가 같은 assignor 를 써야 함","#    (rolling 변경 시 한 단계씩 호환 모드 필요)","","# → Step 3 + 4 + 5 = rebalance 폭풍 종결 패키지 ✨"],
+  };
+
+  // 세계 좌표: 브로커 판(x 0~80)에 P0(앞 왼쪽)~P5(뒤 오른쪽)가 -y 로 한 줄. 컨슈머는 +x 쪽(x 250), 코디네이터·프로듀서는 판 왼쪽 뒤. 설명 카드는 왼쪽 아래
+  const PY = (i) => -20 - i * 52;                // 파티션 i 상자의 앞변(y 큰 쪽)
+  const YC = (i) => PY(i) - 18;                  // 파티션 i 가운데
+  const CX = 250, CY = { 1: -46, 2: -274, 3: -160, 7: 46 }, CW = 44; // 컨슈머 상자 왼쪽 변 x, 가운데 y
+  const CO = [-125, -235];                       // 코디네이터 가운데
+  const PINK = ['#fbe3ef', '#f6c3de', '#e8a2c6'], ORANGE = ['#ffe0cf', '#f9b98f', '#ee9a68'];
+  const TONE = { 1: 'cache', 2: PINK, 3: ORANGE };
+  const fid = (i, j) => `f${i}${j}`;
+  const flowsOf = (own, skip = '') => [...own].map((ch, i) => ('123'.includes(ch) && !skip.includes(ch) ? fid(i, ch) : null)).filter(Boolean);
+  const JOIN = (j) => [[CX + 25, CY[j], 50], [CX + 25, CY[j], 90], [CO[0], CO[1], 90], [CO[0], CO[1], 46]];
+  const SYNC = (j) => [...JOIN(j)].reverse();
+  const HB = (j) => [[CX + 25, CY[j], 50], [CO[0], CO[1], 70], [CO[0], CO[1], 46]];
+
+  // 수치 묶음 (own: P0~P5 주인 '1'·'2'·'3', '-' 는 주인 없음. cs: C1~C3 멈춤 여부)
+  const S0 = { own: '111222', cs: '000', lag: 500, moved: 0, stop: 0, rebal: 0 };
+  const E3 = { ...S0, own: '112233', moved: 3, rebal: 1 };
+  const BASE = ['broker', 'prod', 'coord', 'pLk', 'c1', 'c2'];
+  const ALL3 = [...BASE, 'c3'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Apache Kafka', topicId: 'kafka', part: 'Part Ⅲ. 보장과 운영', id: 'III-2-2', kick: 'Part Ⅲ. 보장과 운영 · 챕터 4 / 4',
+      title: 'Rebalance 폭풍과 해결', sub: '컨슈머 하나가 오가도 그룹 전체가 멈추는 문제를 timeout·static·cooperative로 줄인다.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-2-2.html', next: './IV-1-1.html',
+    },
+    hud: [
+      { k: 'lag', label: 'lag (예시)', fmt: 'int', tone: (v) => (v >= 10000 ? 'bad' : '') },
+      { k: 'stop', label: '멈춘 컨슈머', fmt: 'int', tone: (v) => (v > 0.5 ? 'bad' : '') },
+      { k: 'moved', label: '주인 바뀐 파티션', fmt: 'int' },
+      { k: 'rebal', label: 'rebalance', fmt: 'int' },
+    ],
+    init: S0,
+    viewBox: [-320, -272, 960, 460],
+    boardPos: 'bl',
+    legend: [['#a3e1d5', 'C1이 가진 파티션'], ['#f6c3de', 'C2'], ['#f9b98f', 'C3'], ['#fde0a8', '메시지'], ['#2c313b', '브로커 · 코디네이터']],
+    code: CODE,
+    learn: [['rebalance가 일어나는 때와 순서', 1], ['eager rebalance의 Stop-The-World', 4], ['timeout 튜닝과 static membership', 8], ['cooperative sticky와 새 컨슈머 프로토콜', 11]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const pLk = node('pLk', el('g', { class: 'n' }, L.link)); link(pLk, [[-120, -55], [0, -55]]);
+      // 배정 선: 파티션 i ↔ 컨슈머 j (그리기 단계에서 켜고 끈다)
+      const wires = {};
+      for (let i = 0; i < 6; i++) for (const j of [1, 2, 3]) {
+        const g = el('g', {}, L.link); link(g, [[58, YC(i)], [CX, CY[j]]]); g.style.display = 'none'; wires[fid(i, j)] = g;
+        FLOW[fid(i, j)] = { path: [[58, YC(i)], [CX, CY[j]]], rate: 0.7, speed: 170, tone: 'user' };
+      }
+
+      spot('parts', [40, -150], 170); spot('coord', CO, 50); spot('c2', [CX + 25, CY[2]], 50); spot('c3', [CX + 25, CY[3]], 50); spot('cons', [CX + 25, -120], 130); spot('c7', [CX + 25, CY[7]], 46);
+
+      // 노드 (뒤 → 앞)
+      node('coord', server(L.node, { x: CO[0] - 25, y: CO[1] - 25, w: 50, d: 50, h: 46, tone: 'dark' }));
+      const broker = node('broker', el('g', { class: 'n' }, L.node));
+      box(broker, { x: 0, y: -300, w: 80, d: 310, h: 10, tone: 'dark' });
+      const parts = [5, 4, 3, 2, 1, 0].map((i) => {
+        const b = box(broker, { x: 22, y: PY(i) - 36, w: 36, d: 36, h: 28, z: 10, tone: 'cache', noShadow: true });
+        faceText(b, { at: [58, PY(i) - 8, 12], face: 'right', text: 'P' + i, size: 13, cls: 'mono' });
+        return [i, b];
+      }).sort((a, b) => a[0] - b[0]).map(([, b]) => b);
+      node('prod', server(L.node, { x: -170, y: -80, w: 50, d: 50, h: 50, tone: 'app' }));
+      const cons = {};
+      for (const j of [2, 3, 1]) {
+        cons[j] = node('c' + j, server(L.node, { x: CX, y: CY[j] - CW / 2, w: CW, d: CW, h: CW, tone: TONE[j] }));
+        faceText(cons[j], { at: [CX + 6, CY[j] + CW / 2, 12], face: 'left', text: 'C' + j, size: 14, cls: 'mono' });
+      }
+      const c7 = node('c7', server(L.node, { x: CX, y: CY[7] - CW / 2, w: CW, d: CW, h: CW, tone: 'mute', dash: true }));
+      faceText(c7, { at: [CX + 6, CY[7] + CW / 2, 12], face: 'left', text: 'C7', size: 14, cls: 'mono' });
+
+      // 꼬리표
+      tag('coordT', { at: [CO[0], CO[1] - 25, 46], text: 'GroupCoordinator', dx: 90, dy: -14 });
+      tag('prodT', { at: [-170, -30, 25], text: 'Producer', dx: -50, dy: 20 });
+      tag('joinT', { at: [CX + 50, CY[3], 50], text: 'C3 JoinGroup', dx: 80, dy: -10, tone: 'mono' });
+      tag('syncT', { at: [CO[0], CO[1] + 25, 20], text: 'SyncGroup → 새 배정', dx: 60, dy: 50, tone: 'brand mono' });
+      tag('movedT', { at: [40, YC(4), 38], text: '주인 바뀜 P2 · P4 · P5', dx: 90, dy: -70, hand: true, tone: 'bad' });
+      tag('idleT', { at: [CX + 50, CY[7], 30], text: '파티션 6개 < 컨슈머 7개 → 놀고 있음', dx: 60, dy: 30, tone: 'mute' });
+      tag('stwT', { at: [CX + CW, CY[1], 44], text: '전원 정지', dx: 90, dy: 0, hand: true, tone: 'bad' });
+      tag('lagT', { at: [-145, -55, 50], text: '프로듀서는 계속 보냄', dx: -20, dy: -50, tone: 'bad' });
+      tag('dupT', { at: [40, YC(2), 38], text: '미커밋 → 다시 처리', dx: -110, dy: -50, hand: true, tone: 'bad' });
+      tag('hbT', { at: [CX + 50, CY[1], 50], text: 'heartbeat 10s · session 30s', dx: 90, dy: 10, tone: 'mono' });
+      tag('gcT', { at: [CX + 50, CY[2], 50], text: 'GC 8초 → 30초 안이라 유지', dx: -40, dy: -70, hand: true, tone: 'brand' });
+      tag('pollT', { at: [CX + 50, CY[1], 50], text: 'max.poll.records 100 · 5분 안에 poll', dx: 90, dy: 10, tone: 'mono' });
+      tag('staticT', { at: [CX + 50, CY[2], 50], text: 'group.instance.id=order-processor-1', dx: -80, dy: -70, tone: 'mono' });
+      tag('keepT', { at: [40, YC(3), 38], text: '자리 예약 · rebalance 없음', dx: 120, dy: -60, hand: true, tone: 'brand' });
+      tag('coop1T', { at: [40, YC(5), 38], text: '1단계: P2 · P5만 내놓기', dx: 100, dy: -60, tone: 'bad' });
+      tag('coop2T', { at: [CX + 50, CY[3], 50], text: '2단계: C3에 P2 · P5', dx: 80, dy: -10, tone: 'brand' });
+      tag('keepFlowT', { at: [40, YC(0), 38], text: 'P0 · P1 · P3 · P4 계속 처리', dx: 30, dy: 80, hand: true, tone: 'brand' });
+      tag('kipT', { at: [CO[0], CO[1] + 25, 20], text: 'group.protocol=consumer (4.0+)', dx: 80, dy: 50, tone: 'brand mono' });
+
+      // 매 프레임: 주인 문자열 → 파티션 색 · 배정 선, 멈춤 → 컨슈머 색
+      let last = '';
+      return {
+        draw(v) {
+          const key = v.own + '|' + v.cs;
+          if (key === last) return; last = key;
+          for (let i = 0; i < 6; i++) {
+            const ch = v.own[i];
+            if (ch === '-') dashed(parts[i], true); else dashed(parts[i], false, TONE[ch]);
+            for (const j of [1, 2, 3]) wires[fid(i, j)].style.display = ch === String(j) ? '' : 'none';
+          }
+          for (const j of [1, 2, 3]) paint(cons[j], v.cs[j - 1] === '1' ? 'mute' : TONE[j]);
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '언제 일어나나', title: '컨슈머가 오가면 파티션을 다시 나눈다',
+        body: ['컨슈머 그룹은 파티션을 컨슈머끼리 나눠 가집니다. 지금은 C1이 P0~P2, C2가 P3~P5를 맡고 있습니다.', '새 컨슈머가 들어오거나, 기존 컨슈머가 종료되거나 죽거나, session.timeout.ms 안에 heartbeat가 끊기거나, 파티션 수가 바뀌면 <b>rebalance</b>로 다시 나눕니다. poll 간격이 max.poll.interval.ms를 넘어도 그룹에서 빠집니다.'],
+        code: ['rebalance.md', 1, 9, [5, 6, 7, 8, 9]],
+        v: S0, show: BASE, tags: ['coordT', 'prodT'], spot: 'parts', flows: flowsOf(S0.own),
+        board: { h: 'rebalance가 시작되는 때', l: '1. 새 컨슈머 합류\n2. 정상 종료 (close)\n3. 비정상 종료 (crash · OOM)\n4. heartbeat 끊김\n5. 파티션 수 변경' } },
+      { g: '원리', nm: 'Join · Sync', title: 'C3가 들어오면 모두 다시 줄을 선다',
+        body: ['C3가 코디네이터에 JoinGroup을 보내면 rebalance가 시작됩니다. 기본 eager 방식에서는 <b>모든 컨슈머가 가진 파티션을 전부 내려놓고</b> 다시 JoinGroup을 보냅니다.', '리더 컨슈머가 새 배정을 계산해 SyncGroup으로 나눠 줍니다. range 배정으로 6개를 셋이 나누면 C1 P0·P1, C2 P2·P3, C3 P4·P5가 되고, 주인이 바뀐 파티션은 P2·P4·P5 셋입니다.'],
+        code: ['rebalance.md', 11, 22, [15, 16, 17, 19, 20, 22]],
+        v: S0, show: BASE, tags: ['coordT'], spot: 'cons', flows: flowsOf(S0.own),
+        board: { h: 'eager + range', l: '전   C1 P0 P1 P2 · C2 P3 P4 P5\n후   C1 P0 P1 · C2 P2 P3 · C3 P4 P5\n→ <span class="bad">주인 바뀜 3개</span>' },
+        run: async (api) => {
+          await api.wait(400); api.node('c3', true); api.show('joinT');
+          await api.shoot({ path: JOIN(3), tone: 'mute', speed: 420, front: true }); if (!api.alive()) return;
+          flowsOf(S0.own).forEach((f) => api.flow(f, false));
+          api.set({ own: '------', cs: '111', stop: 3 });
+          await api.wait(900); if (!api.alive()) return;
+          api.hide('joinT'); api.show('syncT');
+          [1, 2, 3].forEach((j) => api.shoot({ path: SYNC(j), tone: 'ok', speed: 420, front: true }));
+          await api.wait(1500); if (!api.alive()) return;
+          api.set({ own: E3.own, cs: '000', stop: 0, moved: 3, rebal: 1 });
+          flowsOf(E3.own).forEach((f) => api.flow(f, true));
+          api.show('movedT');
+        } },
+      { g: '주의', nm: '현실', title: 'rebalance는 생각보다 자주 일어난다',
+        body: ['배포로 컨슈머를 하나씩 재시작하면 매번 rebalance가 납니다. 오토스케일로 컨슈머 수가 바뀔 때도, GC pause나 네트워크 끊김으로 heartbeat가 빠질 때도 그렇습니다.', '컨슈머 100개인 그룹은 하나만 재시작해도 100개가 다 영향을 받습니다. 컨슈머를 파티션 수보다 많이 띄우면 남는 컨슈머는 <b>배정을 못 받고 놉니다</b>.'],
+        code: ['rebalance.md', 24, 34, [26, 27, 28, 29, 33]],
+        v: E3, show: [...ALL3, 'c7'], tags: ['idleT', 'coordT'], spot: 'c7', flows: flowsOf(E3.own),
+        board: { h: '자주 일어나는 이유', l: '배포      재시작마다 1번씩\n오토스케일  늘 때·줄 때마다\nGC · 네트워크  heartbeat 누락' } },
+      { g: '문제', nm: 'Stop-The-World', title: 'rebalance 동안 그룹 전체가 멈춘다',
+        body: ['eager rebalance가 시작되면 모든 컨슈머가 파티션을 반납합니다. 코디네이터는 모든 멤버의 JoinGroup이 다시 올 때까지 기다리고, 리더가 배정을 계산한 뒤에야 처리가 재개됩니다.', '컨슈머 100개 그룹이라면 이 사이가 몇 초 걸립니다. 아래 시간선의 숫자는 예시입니다. 그동안 <b>소비는 0건</b>입니다.'],
+        code: ['stw.md', 1, 17, [5, 6, 7, 9, 10, 12, 15, 17]],
+        v: { ...E3, lag: 5000 }, show: ALL3, tags: ['stwT', 'lagT', 'coordT'], spot: 'cons', flows: flowsOf(E3.own),
+        board: { h: '시간선 (예시)', l: 't=0.0s   JoinGroup\nt=0.1s   전원 revoke\nt=0.2~3s JoinGroup 대기\nt=3.0s   배정 계산\nt=4.5s   처리 재개' },
+        run: async (api) => {
+          api.hide('stwT');
+          await api.wait(500);
+          flowsOf(E3.own).forEach((f) => api.flow(f, false));
+          api.set({ own: '------', cs: '111', stop: 3 }); api.show('stwT');
+          for (const lag of [15000, 30000, 45000]) {
+            await api.wait(1000); if (!api.alive()) return;
+            api.set({ lag });
+          }
+          [1, 2, 3].forEach((j) => api.shoot({ path: SYNC(j), tone: 'ok', speed: 460, front: true }));
+          await api.wait(1300); if (!api.alive()) return;
+          api.set({ own: E3.own, cs: '000', stop: 0 });
+          flowsOf(E3.own).forEach((f) => api.flow(f, true));
+        } },
+      { g: '결과', nm: 'lag 폭증', title: '4.5초 멈추면 lag가 45,000 늘어난다',
+        body: ['프로듀서는 rebalance와 상관없이 계속 보냅니다. 초당 10,000건이 들어오는 토픽이면 4.5초 동안 <b>45,000건</b>이 그대로 쌓입니다(예시).', '실시간 알림이나 결제 처리라면 그만큼 늦어집니다. 배포 한 번에 컨슈머마다 한 번씩 이 일이 반복됩니다.'],
+        code: ['stw.md', 19, 23, [21, 22, 23]],
+        v: { ...E3, lag: 45000 }, show: ALL3, tags: ['lagT', 'coordT'], spot: 'parts', flows: flowsOf(E3.own),
+        board: { h: '입력 10,000건/초일 때 (예시)', cmp: [['멈춘 시간', 0, 4.5, '초'], ['lag', 5000, 45000, '건']] } },
+      { g: '주의', nm: '합병증', title: '멈춤 말고도 따라오는 문제가 있다',
+        body: ['커밋하지 못한 record는 새 주인이 <b>다시 처리</b>해 중복이 생깁니다. 주인이 바뀐 파티션은 로컬 캐시나 상태를 다시 쌓아야 합니다.', '모든 컨슈머가 동시에 새 파티션을 fetch 하니 브로커 부하가 튀고, 그 사이 또 timeout이 나면 rebalance가 끝없이 이어지는 폭풍이 됩니다.'],
+        call: ['해결 도구 셋', 'timeout 튜닝, static membership, cooperative 배정. 작은 그룹은 넘어가도 되지만 50개가 넘으면 운영 사고로 이어집니다.'],
+        code: ['stw.md', 25, 36, [27, 28, 29, 30, 36]],
+        v: E3, show: ALL3, tags: ['dupT', 'coordT'], spot: 'parts', flows: flowsOf(E3.own),
+        board: { h: '합병증', l: '1. 미커밋 → 다시 처리 (중복)\n2. 주인 바뀜 → 캐시 무효\n3. 동시 fetch → 브로커 부하\n4. 또 timeout → 폭풍' },
+        run: async (api) => {
+          for (const i of [2, 4, 5]) {
+            await api.wait(600); if (!api.alive()) return;
+            api.burst([40, YC(i), 40], 'warn');
+          }
+        } },
+      { g: '해법', nm: 'timeout', title: '죽음 판정을 넉넉하게 잡는다',
+        body: ['session.timeout.ms는 heartbeat가 끊긴 컨슈머를 죽었다고 보는 시간입니다. Kafka 2.x까지 기본 10초였고 3.0부터 <b>45초</b>입니다. heartbeat.interval.ms 기본은 3초입니다.', '이 코드는 session 30초, heartbeat 10초를 씁니다. heartbeat는 session의 1/3 이하로 둡니다. GC로 8초 멈춰도 30초 안이라 그룹에 남습니다.'],
+        code: ['timeout-tune.py', 9, 25, [11, 13, 22, 25]],
+        v: E3, show: ALL3, tags: ['hbT', 'coordT'], spot: 'cons', flows: flowsOf(E3.own),
+        board: { h: '기본값 → 이 코드', l: 'session.timeout.ms    45s → 30s\nheartbeat.interval.ms  3s → 10s\n2.x 이전 session 기본  10s' },
+        run: async (api) => {
+          api.hide('gcT');
+          [1, 2, 3].forEach((j) => api.shoot({ path: HB(j), tone: 'ok', speed: 460, front: true }));
+          await api.wait(1200); if (!api.alive()) return;
+          flowsOf(E3.own, '13').forEach((f) => api.flow(f, false));
+          api.set({ cs: '010' }); api.show('gcT');
+          await api.wait(2000); if (!api.alive()) return;
+          api.set({ cs: '000' }); flowsOf(E3.own, '13').forEach((f) => api.flow(f, true));
+          [1, 2, 3].forEach((j) => api.shoot({ path: HB(j), tone: 'ok', speed: 460, front: true }));
+        } },
+      { g: '해법', nm: 'max.poll', title: 'poll 사이 시간도 지켜야 한다',
+        body: ['heartbeat는 따로 도는 스레드가 보내지만, 처리 코드가 poll을 <b>max.poll.interval.ms</b>(기본 5분) 안에 다시 부르지 않으면 컨슈머는 그룹에서 빠집니다.', 'max.poll.records(기본 500)를 100으로 줄이면 한 번에 처리할 양이 줄어 5분을 넘길 위험이 작아집니다. 너무 짧게 잡으면 멀쩡한 컨슈머를 죽이고, 너무 길게 잡으면 진짜 죽었을 때 늦게 알아챕니다.'],
+        code: ['timeout-tune.py', 27, 58, [29, 33, 45, 46, 48, 49]],
+        v: E3, show: ALL3, tags: ['pollT', 'coordT'], spot: 'cons', flows: flowsOf(E3.own),
+        board: { h: '튜닝 규칙', l: 'heartbeat ≤ session / 3\nsession < max.poll.interval\nmax.poll.records 500 → <span class="hi">100</span>' } },
+      { g: '해법', nm: 'static', title: '같은 이름으로 돌아오면 자리를 그대로 준다',
+        body: ['<b>group.instance.id</b>를 pod 이름처럼 고정된 값으로 주면 static membership이 됩니다(Kafka 2.3+, KIP-345). StatefulSet의 pod 이름이 잘 맞습니다.', 'C2 pod가 재시작돼도 코디네이터는 session.timeout.ms 동안 그 자리를 비워 둡니다. 같은 ID로 돌아오면 원래 파티션을 그대로 받고 rebalance는 일어나지 않습니다. 그동안 C2 몫의 파티션만 잠시 쌓입니다.'],
+        code: ['static-member.py', 11, 36, [13, 14, 22, 30]],
+        v: E3, show: ALL3, tags: ['staticT', 'keepT', 'coordT'], spot: 'c2', flows: flowsOf(E3.own),
+        board: { h: 'C2 pod 재시작', l: '이탈       자리 예약\n복귀       같은 ID → 같은 파티션\nrebalance  <span class="ok">0회</span>' },
+        run: async (api) => {
+          api.hide('keepT');
+          await api.wait(500);
+          flowsOf(E3.own, '13').forEach((f) => api.flow(f, false));
+          api.node('c2', false);
+          await api.wait(1800); if (!api.alive()) return;
+          api.node('c2', true); api.burst([CX + 25, CY[2], 50], 'ok'); api.show('keepT');
+          flowsOf(E3.own, '13').forEach((f) => api.flow(f, true));
+        } },
+      { g: '결과', nm: '2회 → 0회', title: '재시작 한 번에 rebalance 두 번이 사라진다',
+        body: ['동적 멤버십에서는 pod가 나갈 때 한 번, 새 멤버로 들어올 때 또 한 번, 그룹 전체가 두 번 멈춥니다. 정적 멤버십에서는 <b>0번</b>입니다.', '조건이 있습니다. session.timeout.ms보다 빨리 돌아와야 합니다. 아예 내릴 때는 leaveGroup을 부르거나 timeout을 기다려야 합니다. 오토스케일로 컨슈머가 새로 늘면 그때는 여전히 rebalance가 납니다.'],
+        code: ['static-member.py', 42, 60, [45, 46, 47, 50, 51, 52, 56, 58, 59]],
+        v: E3, show: ALL3, tags: ['coordT'], spot: 'cons', flows: flowsOf(E3.own),
+        board: { h: 'pod 재시작 1회', head: true, rows: [['', '동적', '정적'], ['나갈 때', 'rebalance', '자리 예약'], ['돌아올 때', 'rebalance', '그대로'], ['합계', '2회', '0회']] } },
+      { g: '해법', nm: 'cooperative', title: '옮길 파티션만 내려놓는다',
+        body: ['cooperative sticky 배정(Kafka 2.4+, KIP-429)은 rebalance를 두 단계로 나눕니다. 1단계에서는 <b>옮길 파티션만</b> 내려놓습니다. C1은 P2, C2는 P5만 내놓고 P0·P1·P3·P4는 계속 처리합니다.', '2단계에서 C3가 P2와 P5를 받습니다. 주인이 바뀐 파티션은 둘이고, 멈춘 컨슈머는 없습니다.'],
+        code: ['cooperative.py', 26, 48, [28, 38, 39, 40, 41, 43, 44, 47]],
+        v: S0, show: BASE, tags: ['coordT'], spot: 'parts', flows: flowsOf(S0.own),
+        board: { h: 'cooperative sticky', l: '1단계  C1 → P2 · C2 → P5 반납\n2단계  C3 ← P2 · P5\n→ <span class="ok">나머지 넷은 계속</span>' },
+        run: async (api) => {
+          await api.wait(400); api.node('c3', true);
+          await api.shoot({ path: JOIN(3), tone: 'mute', speed: 420, front: true }); if (!api.alive()) return;
+          api.flow(fid(2, 1), false); api.flow(fid(5, 2), false);
+          api.set({ own: '11-22-' }); api.show('coop1T'); api.show('keepFlowT');
+          await api.wait(1800); if (!api.alive()) return;
+          await api.shoot({ path: SYNC(3), tone: 'ok', speed: 420, front: true }); if (!api.alive()) return;
+          api.hide('coop1T'); api.show('coop2T');
+          api.set({ own: '113223', moved: 2, rebal: 1 });
+          api.flow(fid(2, 3), true); api.flow(fid(5, 3), true);
+        } },
+      { g: '정리', nm: 'eager vs coop', title: '멈추는 범위가 그룹 전체에서 파티션 몇 개로',
+        body: ['Java 컨슈머의 기본 배정은 [RangeAssignor, CooperativeStickyAssignor]라 실제로는 eager로 돕니다. 바꾸려면 모든 컨슈머가 같은 cooperative 배정기를 쓰도록 두 번에 나눠 rolling 합니다. Kafka Streams는 2.4부터 이미 cooperative입니다.', 'Kafka 4.0에서는 새 컨슈머 프로토콜(KIP-848)이 정식이 됐습니다. <b>group.protocol=consumer</b>로 켜면 브로커가 배정을 계산하고 처음부터 점진적으로 옮깁니다. 기본값은 아직 classic이고, 이때 session·heartbeat 시간은 브로커 설정(45초·5초)이 정합니다.'],
+        call: ['정리', 'timeout 튜닝으로 헛 rebalance를 줄이고, static으로 재시작을 넘기고, cooperative로 멈추는 범위를 줄입니다.'],
+        code: ['cooperative.py', 50, 63, [52, 53, 54, 55, 58, 59, 60, 61]],
+        v: { ...S0, own: '113223', moved: 2, rebal: 1 }, show: ALL3, tags: ['kipT', 'coordT'], spot: 'cons', flows: flowsOf('113223'),
+        board: { h: 'eager vs cooperative', head: true, rows: [['', 'eager', 'cooperative'], ['멈추는 범위', '그룹 전체', '옮길 파티션'], ['멈추는 시간', '전원 수 초', '잠깐'], ['100개 그룹', '100개 정지', '1~2개']] } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

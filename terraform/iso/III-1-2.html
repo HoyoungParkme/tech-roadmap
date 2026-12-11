@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>remote state (S3 + DynamoDB) · Terraform</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Terraform III-1-2. remote state (S3 + DynamoDB)
+   장면: 왼쪽 위 Alice·Bob 노트북 → 가운데 S3 버킷(state) + 위쪽 잠금 테이블 → 오른쪽 아래 key 경로 칸들. 오른쪽 위에 HCP Terraform. */
+(() => {
+  const { P, el, box, server, cyl, pawn, link, label, faceText } = ISO;
+
+  // 기존 챕터의 코드 (terraform/part3/III-1-2.html). 고친 줄: backend.tf 13, s3-store.md 38·39·44, lock.md 9·57, encrypt.md 27·44, cloud.md 5·40·46
+  const CODE = {
+    'backend.tf': ['# III-1-2 — backend "s3" 표준 패턴 (S3 + DynamoDB)', '# 학습 목표: state를 로컬에서 원격(S3)으로 옮기고, DynamoDB로 락을 건다.', '', 'terraform {', '  required_version = ">= 1.6.0"', '', '  # ① backend 선언 — 한 번 init 하면 state가 S3로 이동', '  backend "s3" {', '    bucket         = "tf-state-prod-acme"          # 사전 생성 필수', '    key            = "network/terraform.tfstate"   # 환경/컴포넌트 분리', '    region         = "ap-northeast-2"', '', '    # ② DynamoDB lock 테이블 (1.11+ 에서 deprecated → 새 구성은 use_lockfile = true)', '    dynamodb_table = "tf-state-lock"               # PK: LockID (S)', '', '    # ③ 암호화 + 전송 보안', '    encrypt        = true                          # PUT 시 SSE-S3 강제', '    # kms_key_id   = "arn:aws:kms:...:key/abcd"    # KMS CMK 사용시', '  }', '', '  required_providers {', '    aws = {', '      source  = "hashicorp/aws"', '      version = "~> 5.0"', '    }', '  }', '}', '', 'provider "aws" {', '  region = "ap-northeast-2"', '}', '', '# ----------------------------------------------------------------', '# 사전 준비: S3 버킷 + DynamoDB 테이블을 별도 stack 으로 먼저 만든다', '# (chicken-and-egg 문제 — backend 자신을 backend 안에 둘 수는 없다)', '# ----------------------------------------------------------------', 'resource "aws_s3_bucket" "state" {', '  bucket = "tf-state-prod-acme"', '}', '', 'resource "aws_s3_bucket_versioning" "state" {', '  bucket = aws_s3_bucket.state.id', '  versioning_configuration { status = "Enabled" }', '}', '', 'resource "aws_s3_bucket_server_side_encryption_configuration" "state" {', '  bucket = aws_s3_bucket.state.id', '  rule {', '    apply_server_side_encryption_by_default {', '      sse_algorithm = "AES256"', '    }', '  }', '}', '', 'resource "aws_dynamodb_table" "lock" {', '  name         = "tf-state-lock"', '  billing_mode = "PAY_PER_REQUEST"', '  hash_key     = "LockID"', '  attribute {', '    name = "LockID"', '    type = "S"', '  }', '}', '', '# 첫 init: terraform init -migrate-state', '# → 로컬 tfstate 를 자동으로 S3 로 업로드한다'],
+    's3-store.md': ['# Step 2. state 파일 S3에 저장하기', '', '## 왜 S3 인가', '- 99.999999999% 내구성 (11 nines)', '- 다중 AZ 자동 복제', '- IAM 으로 세밀한 권한 제어', '- 버전 관리 / 암호화 / 액세스 로깅 기본 지원', '', '## key 경로 설계', '```', 's3://tf-state-prod-acme/', '├── prod/', '│   ├── network/terraform.tfstate', '│   ├── compute/terraform.tfstate', '│   └── data/terraform.tfstate', '├── stage/', '│   └── ... (동일 구조)', '└── dev/', '    └── ...', '```', '', '## 처음 마이그레이션', '```bash', '# 1. backend "s3" 블록 추가', '# 2. init 으로 상태 이전', 'terraform init -migrate-state', '', '# 출력 예시', '# Initializing the backend...', '# Do you want to copy existing state to the new backend?', '#   Enter "yes" to copy and "no" to start with an empty state.', '# yes', '# Successfully configured the backend "s3"!', '```', '', '## 권한 — 최소 IAM 정책', '- `s3:ListBucket` on bucket', '- `s3:GetObject`, `s3:PutObject` on `arn:.../key` (DeleteObject 는 잠금 파일·workspace 용)', '- `dynamodb:DescribeTable`, `GetItem`, `PutItem`, `DeleteItem` on lock table', '', '## 주의사항', '- 버킷은 backend 가 다루지 않는 별도 stack(부트스트랩)에서 생성', '- 버킷명은 글로벌 유니크 — 회사명/환경 접두사 추천', '- 절대 public access 허용 금지 (`aws_s3_bucket_public_access_block` 으로 차단)'],
+    'lock.md': ['# Step 3. DynamoDB lock — 동시 apply 방지', '', '## 왜 락이 필요한가', 'state 파일은 단일 JSON. 두 사람이 동시에 쓰면 마지막 PUT 만 살아남고', '앞 변경분은 사라진다(lost update). 실제 인프라와 state 가 어긋난다.', '', '## Terraform 의 락 메커니즘', '```', '1) apply 시작 (plan 등 state 를 다루는 명령도 기본으로 잠근다)', '   → DynamoDB.PutItem (LockID, conditional: attribute_not_exists)', '   → 성공: 락 획득. plan 진행', '   → 실패: ConditionalCheckFailedException → 즉시 에러', '', '2) apply 종료(성공/실패 무관)', '   → DynamoDB.DeleteItem (LockID)', '   → 락 해제', '```', '', '## 락 정보 형태', '```json', '{', '  "ID": "9c2f1f2a-...",         // 락 UUID', '  "Operation": "OperationTypeApply",', '  "Info": "",', '  "Who": "alice@laptop-01",     // 누가', '  "Version": "1.6.6",', '  "Created": "2026-05-19T10:11:12Z",  // 언제', '  "Path": "tf-state-prod-acme/network/terraform.tfstate"', '}', '```', '', '## 충돌 시 출력', '```', 'Error: Error acquiring the state lock', '  Lock Info:', '    ID:        9c2f1f2a-...', '    Path:      tf-state-prod-acme/network/terraform.tfstate', '    Who:       alice@laptop-01', '    Created:   2026-05-19 10:11:12 UTC', '  Terraform acquires a state lock to protect the state ...', '```', '', '## 비상 해제 (긴급시만)', '```bash', '# 락 보유자 PC가 죽어서 영구 락이 걸린 경우만', 'terraform force-unlock 9c2f1f2a-...', '```', '- 평소엔 절대 쓰지 말 것. 실제로 다른 사람 작업 중이면 state 손상.', '', '## 최신 방식: S3 자체 잠금 (use_lockfile)', '```hcl', 'backend "s3" {', '  ...', '  use_lockfile = true   # state 옆에 <key>.tflock 파일로 잠근다', '}', '```', '- 1.10 실험 → 1.11 정식. 같은 1.11 에서 dynamodb_table 잠금은 deprecated (이후 마이너 버전에서 제거 예정)', '- 잠금 파일에 s3:GetObject / PutObject / DeleteObject 권한이 필요'],
+    'encrypt.md': ['# Step 4. 암호화(SSE) + 버전 관리 — state는 비밀번호 덩어리', '', '## state 안에 무엇이 들어있나', '- RDS master_password (평문)', '- aws_iam_access_key 의 secret', '- TLS 인증서 private_key', '- 외부 API token, secrets manager 값', '', '→ **state 파일이 새면 인프라 전체가 털린다.**', '', '## 3종 보호장치', '', '### 1) Server-Side Encryption (SSE)', '- `encrypt = true` → PUT 시 자동 SSE-S3 (AES-256)', '- 더 강하게: `kms_key_id` 로 KMS CMK 사용', '  - 장점: 키 접근 감사 로그, IAM 으로 사용자별 키 권한 제어', '  - 단점: KMS 호출 비용 (소액)', '', '### 2) Versioning', '```hcl', 'resource "aws_s3_bucket_versioning" "state" {', '  bucket = aws_s3_bucket.state.id', '  versioning_configuration { status = "Enabled" }', '}', '```', '- 잘못된 apply 로 state 가 손상되면 직전 버전 복구', '- MFA Delete 까지 켜면 MFA 없이는 버전 영구 삭제 불가 (루트 계정이 설정)', '', '### 3) SSL Only', '```json', '{', '  "Effect": "Deny",', '  "Principal": "*",', '  "Action": "s3:*",', '  "Resource": "arn:aws:s3:::tf-state-prod-acme/*",', '  "Condition": { "Bool": { "aws:SecureTransport": "false" } }', '}', '```', '- HTTP 평문 전송 시도 즉시 거부', '', '## 운영 체크리스트', '- [x] `encrypt = true` (backend block)', '- [x] versioning Enabled', '- [x] public access block (aws_s3_bucket_public_access_block)', '- [x] SSL-only 버킷 정책', '- [x] CloudTrail data event 로 GetObject 추적', '- [ ] (선택) KMS CMK 로 변경'],
+    'cloud.md': ['# Step 5. Terraform Cloud / Atlas 대안', '', '## Terraform Cloud (= HCP Terraform)', '- HashiCorp 가 제공하는 매니지드 SaaS', '- "Atlas" 는 HashiCorp 의 옛 상용 제품 이름, Terraform Cloud 는 2024년 HCP Terraform 으로 개명', '- 요금: 관리하는 리소스 수 기준 (최신 가격표 확인)', '', '## 무엇이 자동으로 되는가', '| 기능        | S3+DynamoDB 직접  | Terraform Cloud |', '|:--          |:--                |:--              |', '| state 저장  | 직접 구성         | 자동            |', '| state 락    | DynamoDB 설정     | 자동            |', '| 암호화      | encrypt=true      | 자동            |', '| 버전관리    | S3 versioning     | 자동 (run마다)  |', '| 실행 환경   | 로컬/CI 직접      | 클라우드 runner |', '| 변수 관리   | env / tfvars      | GUI / API       |', '| RBAC        | IAM 직접          | 팀/조직 단위    |', '| OIDC        | 직접 구성         | 내장            |', '', '## 설정 예시', '```hcl', 'terraform {', '  cloud {', '    organization = "acme"', '    workspaces {', '      name = "prod-network"', '    }', '  }', '}', '```', '', '```bash', 'terraform login        # 브라우저로 인증', 'terraform init         # 워크스페이스에 연결', 'terraform apply        # plan/apply 가 Cloud runner 에서 실행', '```', '', '## 단점 / 주의', '- vendor lock-in — backend 전환 비용 발생', '- 사설망 안의 리소스를 다루려면 HCP Terraform agent 필요', '- 대규모 동시 plan 은 유료 tier 필요', '', '## 그 외 대안', '- GitLab managed Terraform state (간단, 무료)', '- Spacelift, Env0, Scalr — 멀티 IaC 매니지먼트', '- self-hosted: S3 backend + Atlantis(PR 자동화)'],
+  };
+
+  // 세계 좌표
+  const A = [-140, -60], B = [-140, 70];          // Alice, Bob
+  const BK = [130, 0], BKR = 60;                   // S3 버킷
+  const LT = { x: 110, y: -210, w: 100, d: 60, h: 36 }; // DynamoDB 잠금 테이블
+  const LTC = [LT.x + LT.w / 2, LT.y + LT.d / 2];
+  const TX = 260, TW = 190, TD = 34, TY = (k) => -40 + k * 42; // key 경로 칸
+  const KEYS = ['prod/network', 'prod/compute', 'prod/data', 'stage/…', 'dev/…'];
+  const HCP = { x: 220, y: -380, w: 130, d: 100 };
+  const R = {
+    aS3: [[A[0] + 30, A[1]], [40, A[1]], [40, -22], [BK[0] - BKR + 4, -22]],
+    bS3: [[B[0] + 30, B[1]], [40, B[1]], [40, 22], [BK[0] - BKR + 4, 22]],
+    aLock: [[A[0] + 30, A[1] - 10], [10, A[1] - 10], [10, LTC[1] - 8], [LT.x, LTC[1] - 8]],
+    bLock: [[B[0] + 30, B[1] - 10], [-10, B[1] - 10], [-10, LTC[1] + 8], [LT.x, LTC[1] + 8]],
+    migrate: [[A[0] + 52, A[1] + 12], [60, A[1] + 12], [60, -10], [BK[0] - BKR + 4, -10]],
+    toKey: [[BK[0] + BKR, TY(0) + 17], [TX, TY(0) + 17]],
+    aHcp: [[A[0] + 30, A[1] - 20], [HCP.x + 65, A[1] - 20], [HCP.x + 65, HCP.y + HCP.d]],
+  };
+
+  const BASE = ['alice', 'bob'];
+  const S3 = [...BASE, 'bucket', 's3Links'];
+  const KEYED = [...S3, 'keys', 'keyLink'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Terraform', topicId: 'terraform', part: 'Part Ⅲ. State 관리', id: 'III-1-2', kick: 'Part Ⅲ. State 관리 · 챕터 2 / 4',
+      title: 'remote state (S3 + DynamoDB)', sub: 'state를 S3로 옮기고, 동시에 쓰지 못하게 잠그고, 암호화와 버전으로 지킨다.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-1-2.html', next: './III-2-1.html',
+    },
+    hud: [
+      { k: 'where', label: 'state 위치' },
+      { k: 'holder', label: '잠금 보유자', tone: (v) => (v && v !== '없음' ? 'bad' : '') },
+      { k: 'how', label: '잠금 방식', tone: (v) => (v === '없음' ? 'bad' : '') },
+    ],
+    init: { where: 'Alice 노트북', holder: null, how: '없음' },
+    viewBox: [-280, -175, 940, 500],
+    boardPos: 'bl',
+    legend: [['#a3e1d5', 'state 파일'], ['#d9ccf4', '잠금 테이블 · HCP'], ['#fde0a8', '사람 · 쓰기 요청'], ['#f8bdbd', '충돌 · 잠김']],
+    code: CODE,
+    learn: [['backend "s3"로 state를 옮기는 법', 1], ['key 경로 설계와 최소 권한', 3], ['동시 apply를 막는 잠금 (DynamoDB → S3 잠금 파일)', 5], ['암호화 · 버전 관리 · 매니지드 대안', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const g = (id, par) => node(id, el('g', { class: 'n' }, par || L.node));
+      const padlock = (par, x, y, z) => {
+        const lk = el('g', {}, par);
+        box(lk, { x: x - 7, y: y - 5, w: 14, d: 10, h: 11, z, tone: 'user', noShadow: true });
+        const [sx, sy] = P(x, y, z + 11);
+        el('path', { d: `M${(sx - 5).toFixed(1)},${(sy - 2).toFixed(1)} v-5 a5,5 0 0 1 10,0 v5`, fill: 'none', stroke: '#9a7420', 'stroke-width': 2.4, 'stroke-linecap': 'round' }, lk);
+        return lk;
+      };
+
+      // 연결선
+      const s3l = g('s3Links', L.link);
+      link(s3l, R.aS3); link(s3l, R.bS3);
+      const lkl = g('lockLinks', L.link);
+      link(lkl, R.aLock, 'soft'); link(lkl, R.bLock, 'soft');
+      link(g('keyLink', L.link), R.toKey, 'dash');
+      link(g('hcpLink', L.link), R.aHcp, 'dash');
+
+      // 사람과 노트북
+      const person = (id, [x, y], name) => {
+        const p = g(id);
+        pawn(p, { x, y });
+        box(p, { x: x + 14, y: y - 13, w: 30, d: 24, h: 5, tone: 'dark' });
+        label(p, { at: [x, y, 0], text: name, dx: -34, dy: 10, cls: 'halo' });
+        return p;
+      };
+      person('alice', A, 'Alice'); person('bob', B, 'Bob');
+      const la = g('localA');
+      box(la, { x: A[0] + 50, y: A[1] - 4, w: 34, d: 26, h: 10, tone: 'cache' });
+
+      // S3 버킷 + 자물쇠(SSE) + 버전 겹
+      const bucket = g('bucket');
+      cyl(bucket, { x: BK[0], y: BK[1], r: BKR, h: 68, tone: 'cache', bands: [0.5] });
+      label(bucket, { at: [BK[0], BK[1] + BKR, 0], text: 'S3 · tf-state-prod-acme', dx: -60, dy: 26, cls: 'halo' });
+      padlock(g('sse'), BK[0], BK[1], 68);
+
+      // 잠금 테이블과 LockID 항목
+      const lt = g('lockTbl');
+      box(lt, { ...LT, tone: 'db' });
+      faceText(lt, { at: [LT.x + 6, LT.y + LT.d, 10], face: 'left', text: 'tf-state-lock', size: 10, fit: LT.w - 12 });
+      const item = g('lockItem');
+      box(item, { x: LT.x + 18, y: LT.y + 14, w: 64, d: 32, h: 10, z: LT.h, tone: 'bad' });
+      faceText(item, { at: [LT.x + 24, LT.y + 36, LT.h + 10], face: 'top', text: 'LockID', size: 10, fit: 52 });
+
+      // key 경로 칸들
+      const keys = g('keys');
+      KEYS.forEach((k, i) => {
+        box(keys, { x: TX, y: TY(i), w: TW, d: TD, h: 9, tone: i === 0 ? 'cache' : 'mute' });
+        faceText(keys, { at: [TX + 8, TY(i) + 23, 9], face: 'top', text: k + '/terraform.tfstate', size: 10.5, fit: TW - 16 });
+      });
+      // 잠금 파일 · 버전 겹
+      const tfl = g('tflock');
+      box(tfl, { x: TX + TW + 8, y: TY(0), w: 44, d: TD, h: 9, tone: 'bad' });
+      faceText(tfl, { at: [TX + TW + 13, TY(0) + 23, 9], face: 'top', text: '.tflock', size: 9.5, fit: 34 });
+      const vers = g('vers');
+      [1, 2].forEach((k) => box(vers, { x: TX - k * 12, y: TY(0) - k * 12, w: TW, d: TD, h: 8, z: 0, tone: 'mute', noShadow: true }));
+      vers.parentNode.insertBefore(vers, keys); // 버전 겹은 key 칸 뒤에
+
+      // HCP Terraform
+      const hcp = g('hcp');
+      box(hcp, { ...HCP, h: 8, tone: 'db' });
+      server(hcp, { x: HCP.x + 40, y: HCP.y + 30, w: 46, d: 46, h: 52, z: 8, tone: 'app' });
+      label(hcp, { at: [HCP.x, HCP.y + HCP.d, 8], text: 'HCP Terraform · runner', dx: -50, dy: 22, cls: 'halo' });
+
+      // 고리
+      spot('alice', A, 50); spot('bucket', BK, 84); spot('keys', [TX + 95, TY(2) + 17], 130); spot('lock', LTC, 60); spot('hcp', [HCP.x + 65, HCP.y + 55], 80);
+
+      // 꼬리표
+      tag('localT', { at: [A[0] + 84, A[1] - 4, 10], text: 'terraform.tfstate (로컬)', dx: 60, dy: -50, tone: 'mono' });
+      tag('bobQ', { at: [B[0], B[1], 22], text: '내 폴더엔 state가 없는데?', dx: 40, dy: 70, hand: true, tone: 'bad' });
+      tag('bkName', { at: [BK[0] + BKR, BK[1], 40], text: 'key = network/terraform.tfstate', dx: 120, dy: -60, tone: 'mono' });
+      tag('egg', { at: [BK[0], BK[1] + BKR, 10], text: '버킷은 먼저, 따로 만든다', dx: 90, dy: 70, hand: true });
+      tag('yes', { at: [A[0] + 84, A[1] - 4, 10], text: 'copy existing state? → yes', dx: 70, dy: -54, tone: 'brand mono' });
+      tag('blast', { at: [TX + TW, TY(4) + 28, 9], text: '하나가 깨져도 나머지는 무사', dx: 110, dy: -10, hand: true });
+      tag('durable', { at: [BK[0] + BKR, BK[1], 40], text: '11 nines · 여러 AZ', dx: 110, dy: -60, tone: 'brand' });
+      tag('iam', { at: [BK[0] + BKR, BK[1], 40], text: 'Get · Put on key', dx: 110, dy: -60, tone: 'mono' });
+      tag('iamL', { at: [LT.x + LT.w, LT.y, LT.h], text: 'DescribeTable · Get/Put/DeleteItem', dx: 120, dy: -20, tone: 'mono' });
+      tag('lost', { at: [BK[0], BK[1], 68], text: 'Alice의 변경이 사라짐', dx: 120, dy: -50, tone: 'bad' });
+      tag('lockT', { at: [LT.x + LT.w, LT.y, LT.h], text: 'PutItem · attribute_not_exists', dx: 120, dy: -20, tone: 'mono' });
+      tag('held', { at: [LT.x + 40, LT.y + 25, LT.h + 10], text: 'Who: alice@laptop-01', dx: -20, dy: -60, tone: 'bad mono' });
+      tag('err', { at: [B[0], B[1], 22], text: 'Error acquiring the state lock', dx: 60, dy: 80, tone: 'bad mono' });
+      tag('stuck', { at: [LT.x + 40, LT.y + 25, LT.h + 10], text: '보유자가 죽어 남은 락', dx: -20, dy: -60, tone: 'bad' });
+      tag('fu', { at: [B[0], B[1], 22], text: 'terraform force-unlock <ID>', dx: 60, dy: 80, tone: 'mono' });
+      tag('tfl', { at: [TX + TW + 42, TY(0), 9], text: '<key>.tflock · 조건부 쓰기', dx: 90, dy: -40, tone: 'brand mono' });
+      tag('depr', { at: [LT.x + LT.w, LT.y, LT.h], text: 'dynamodb_table · deprecated', dx: 120, dy: -20, tone: 'mute' });
+      tag('enc', { at: [BK[0], BK[1], 80], text: 'encrypt = true · KMS 선택', dx: -60, dy: -60, tone: 'brand' });
+      tag('versT', { at: [TX - 20, TY(0) - 20, 8], text: 'versioning · 직전 버전 복구', dx: 70, dy: -60, tone: 'mono' });
+      tag('ssl', { at: [40, 22, 0], text: 'SecureTransport=false → Deny', dx: -60, dy: 70, tone: 'mono' });
+      tag('cloudB', { at: [HCP.x, HCP.y + 55, 8], text: 'cloud { organization · workspaces }', dx: -110, dy: -40, tone: 'mono' });
+      tag('agent', { at: [HCP.x + HCP.w, HCP.y + HCP.d, 8], text: '사설망은 agent 필요', dx: 20, dy: 80, tone: 'mute' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        aS3: { path: R.aS3, rate: 0.7, speed: 200, tone: 'user', back: true, backTone: 'cache' },
+        bS3: { path: R.bS3, rate: 0.6, speed: 200, tone: 'user', back: true, backTone: 'cache' },
+        toKey: { path: R.toKey, rate: 0.6, speed: 150, tone: 'cache' },
+        aHcp: { path: R.aHcp, rate: 0.7, speed: 220, tone: 'user', back: true, backTone: 'db' },
+      });
+      return {};
+    },
+
+    steps: [
+      { g: '문제', nm: '로컬 state', title: '정답지가 한 사람 노트북에만 있다',
+        body: ['terraform apply는 기본으로 현재 폴더에 terraform.tfstate를 만듭니다. 혼자 쓰면 편하지만 이 정답지는 <b>Alice의 노트북</b>에만 있습니다.', 'Bob은 Alice가 바꾼 state를 모른 채 apply하고, 리소스는 어긋납니다. 첫 단추는 state를 모두가 읽는 곳으로 옮기는 일입니다.'],
+        code: ['backend.tf', 1, 2, [1, 2]],
+        v: { where: 'Alice 노트북', holder: null, how: '없음' }, show: [...BASE, 'localA'], tags: ['localT', 'bobQ'], spot: 'alice', flows: [],
+        board: { h: 'state는 정답지', l: 'Alice  terraform.tfstate 있음\nBob    <span class="bad">없음</span>\n→ 서로 다른 정답지로 apply' } },
+      { g: '해법', nm: 'backend "s3"', title: 'backend "s3" 블록으로 저장 위치를 바꾼다',
+        body: ['terraform 블록 안에 backend "s3"를 열고 bucket, key, region을 적습니다. key는 버킷 안에서 state 파일이 놓일 경로입니다.', '버킷은 backend가 다루지 않는 별도 stack에서 <b>먼저</b> 만들어 둡니다. backend 자신을 그 backend 안에 둘 수는 없습니다(닭과 달걀 문제).'],
+        code: ['backend.tf', 4, 19, [8, 9, 10, 11]],
+        v: { where: 'Alice 노트북', holder: null, how: '없음' }, show: [...BASE, 'localA', 'bucket'], tags: ['bkName', 'egg'], spot: 'bucket', flows: [],
+        board: { h: 'backend "s3"', l: 'bucket  tf-state-prod-acme\nkey     network/terraform.tfstate\nregion  ap-northeast-2' } },
+      { g: '해법', nm: 'init 이전', title: 'init -migrate-state로 state를 옮긴다',
+        body: ['backend 블록을 넣고 terraform init -migrate-state를 돌리면 Terraform이 backend가 바뀐 것을 알아채고 기존 state를 복사할지 묻습니다.', 'yes를 입력하면 로컬 파일이 S3 key로 올라가고 backend 설정이 확정됩니다. 이제 Alice와 Bob 누가 apply해도 <b>같은 state</b>를 읽습니다.'],
+        call: ['핵심', '-migrate-state는 기존 state를 버리지 않고 옮겨 줍니다.'],
+        code: ['s3-store.md', 22, 34, [26, 30, 31, 33]],
+        v: { where: 'Alice 노트북', holder: null, how: '없음' }, show: [...BASE, 'localA', 'bucket'], tags: ['yes'], spot: 'bucket', flows: [],
+        board: { h: 'init -migrate-state 출력 (요약)', l: 'Initializing the backend...\ncopy existing state? <span class="hi">yes</span>\n<span class="ok">Successfully configured "s3"</span>' },
+        run: async (api) => {
+          await api.wait(1400);
+          await api.shoot({ path: R.migrate, tone: 'cache', speed: 260 }); if (!api.alive()) return;
+          api.burst([BK[0], BK[1], 68], 'ok'); api.node('localA', false); api.node('s3Links', true);
+          api.set({ where: 'S3 버킷' }, 10);
+          await api.wait(400); if (!api.alive()) return;
+          api.flow('aS3'); api.flow('bS3');
+        } },
+      { g: '원리', nm: 'S3와 key', title: '왜 S3이고, key는 어떻게 나누나',
+        body: ['S3를 고르는 이유는 값이 아니라 내구성과 권한 제어입니다. 99.999999999%(11 nines) 내구성과 여러 AZ 복제 덕에 state 분실이라는 사고 유형이 거의 사라집니다.', '버킷 하나 안에서 key를 <b>환경 + 컴포넌트</b>로 나눕니다. prod/network, prod/compute, prod/data처럼 쪼개 두면 하나가 깨져도 나머지는 무사합니다.'],
+        code: ['s3-store.md', 3, 20, [4, 5, 6, 13, 14, 15]],
+        v: { where: 'S3 버킷', holder: null, how: '없음' }, show: KEYED, tags: ['durable', 'blast'], spot: 'keys', flows: ['aS3', 'bS3', 'toKey'],
+        board: { h: 's3://tf-state-prod-acme/', l: 'prod/network/terraform.tfstate\nprod/compute/terraform.tfstate\nprod/data/terraform.tfstate\nstage/…  dev/…' } },
+      { g: '원리', nm: '최소 권한', title: 'state에 필요한 권한은 몇 개뿐',
+        body: ['버킷에 ListBucket, state key에 GetObject와 PutObject면 state를 읽고 씁니다. DynamoDB로 잠그면 그 테이블의 DescribeTable, GetItem, PutItem, DeleteItem이 더 필요합니다. 원본은 state key에도 DeleteObject를 넣었지만 공식 문서 기준 기본 workspace에는 필요 없습니다.', '버킷 이름은 전 세계에서 유일해야 하니 회사와 환경 접두사를 붙이고, <b>public access</b>는 반드시 막습니다.'],
+        code: ['s3-store.md', 36, 44, [37, 38, 39, 44]],
+        v: { where: 'S3 버킷', holder: null, how: 'DynamoDB' }, show: [...KEYED, 'lockTbl', 'lockLinks'], tags: ['iam', 'iamL'], spot: null, flows: ['aS3', 'bS3'],
+        board: { h: '최소 IAM', l: 's3:ListBucket   버킷\ns3:Get · PutObject  state key\ndynamodb:*Item  잠금 테이블' } },
+      { g: '문제', nm: 'lost update', title: '둘이 동시에 쓰면 나중 쓰기만 남는다',
+        body: ['state는 JSON 파일 하나입니다. 공유만 하고 잠그지 않으면, Alice와 Bob이 동시에 apply할 때 둘 다 같은 버전을 읽고 각자 고쳐 씁니다.', '마지막 PUT만 살아남고 앞선 변경은 <b>조용히 사라집니다</b>(lost update). 실제 인프라와 state가 어긋나는데 에러 하나 나지 않습니다.'],
+        call: ['주의', '공유 state는 잠금 없이는 로컬보다 오히려 위험합니다.'],
+        code: ['lock.md', 3, 5, [4, 5]],
+        v: { where: 'S3 버킷', holder: '없음', how: '없음' }, show: KEYED, tags: [], spot: 'bucket', flows: [],
+        board: { h: '잠금이 없으면', l: '1) Alice 읽기  serial 7\n2) Bob 읽기    serial 7\n3) Alice 쓰기\n4) Bob 쓰기  <span class="bad">→ Alice 것 덮음</span>' },
+        run: async (api) => {
+          await api.wait(700);
+          api.shoot({ path: R.aS3, tone: 'user', speed: 260 });
+          await api.shoot({ path: R.bS3, tone: 'user', speed: 240 }); if (!api.alive()) return;
+          api.burst([BK[0], BK[1], 68], 'warn');
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.bS3, tone: 'bad', speed: 260 }); if (!api.alive()) return;
+          api.burst([BK[0], BK[1], 68]); api.show('lost');
+        } },
+      { g: '해법', nm: 'DynamoDB 잠금', title: '조건부 PutItem 한 번으로 한 명만 통과',
+        body: ['backend에 dynamodb_table을 지정하면 Terraform은 state를 다루기 전에 잠금 테이블에 LockID 항목을 PutItem합니다. 조건은 attribute_not_exists, 항목이 없을 때만 성공합니다.', 'Alice가 먼저 잡으면 Bob은 ConditionalCheckFailedException으로 실패하고 <b>Error acquiring the state lock</b>과 함께 누가 언제 잡았는지 봅니다. Alice가 끝나면 성공이든 실패든 DeleteItem으로 풉니다.'],
+        code: ['lock.md', 7, 41, [10, 11, 12, 15, 34, 38]],
+        v: { where: 'S3 버킷', holder: '없음', how: 'DynamoDB' }, show: [...KEYED, 'lockTbl', 'lockLinks'], tags: ['lockT'], spot: 'lock', flows: [],
+        board: { h: 'Bob이 본 출력', l: '<span class="bad">Error acquiring the state lock</span>\n  Who:      alice@laptop-01\n  Created:  2026-05-19 10:11:12' },
+        run: async (api) => {
+          await api.wait(600);
+          await api.shoot({ path: R.aLock, tone: 'user', speed: 300 }); if (!api.alive()) return;
+          api.node('lockItem', true); api.set({ holder: 'alice' }, 10); api.show('held');
+          await api.shoot({ path: R.bLock, tone: 'bad', speed: 300 }); if (!api.alive()) return;
+          api.burst([LT.x, LTC[1], 20]); api.show('err');
+          await api.shoot({ path: R.aS3, tone: 'user', speed: 300 }); if (!api.alive()) return;
+          await api.wait(600); if (!api.alive()) return;
+          api.node('lockItem', false); api.set({ holder: '없음' }, 10); api.hide('held');
+          api.burst([LTC[0], LTC[1], 30], 'ok');
+        } },
+      { g: '주의', nm: 'force-unlock', title: '강제 해제는 최후 수단',
+        body: ['락을 잡은 사람의 PC가 apply 도중 죽으면 DeleteItem이 실행되지 않아 락이 그대로 남습니다. 이때만 terraform force-unlock에 락 ID를 넣어 강제로 풉니다.', '다른 사람이 실제로 작업 중인데 풀면 <b>state가 깨집니다</b>. 보유자 확인부터 재시작까지의 절차는 III-2-2에서 자세히 봅니다.'],
+        code: ['lock.md', 43, 48, [45, 46, 48]],
+        v: { where: 'S3 버킷', holder: 'alice (응답 없음)', how: 'DynamoDB' }, show: [...KEYED, 'lockTbl', 'lockLinks', 'lockItem'], dim: ['alice'], tags: ['stuck', 'fu'], spot: 'lock', flows: [],
+        board: { h: '쓸 때와 안 쓸 때', l: '보유자 PC가 죽음   <span class="ok">force-unlock</span>\n누가 작업 중      <span class="bad">절대 금지</span>' } },
+      { g: '해법', nm: 'S3 잠금 파일', title: '지금은 S3 잠금 파일로 잠근다',
+        body: ['S3 자체 잠금은 Terraform 1.10에서 실험으로 들어와 1.11에서 정식이 됐고, 같은 1.11에서 DynamoDB 관련 인자는 <b>deprecated</b>가 됐습니다. 이후 마이너 버전에서 제거될 예정입니다.', 'use_lockfile = true를 주면 state 옆에 &lt;key&gt;.tflock 파일을 조건부 쓰기로 만들어 잠급니다. 테이블이 필요 없고, 잠금 파일에 GetObject, PutObject, DeleteObject 권한만 주면 됩니다. 옮기는 동안에는 두 방식을 함께 켜 둘 수 있습니다.'],
+        call: ['핵심', '새로 만드는 backend라면 잠금 테이블 대신 S3 잠금 파일을 씁니다.'],
+        code: ['lock.md', 50, 58, [54, 57, 58]],
+        v: { where: 'S3 버킷', holder: '없음', how: 'S3 .tflock' }, show: [...KEYED, 'lockTbl', 'tflock'], dim: ['lockTbl'], tags: ['tfl', 'depr'], spot: 'keys', flows: ['aS3', 'bS3', 'toKey'],
+        board: { h: 'backend "s3"', l: 'use_lockfile = <span class="ok">true</span>\n잠금 파일 key\nnetwork/terraform.tfstate<span class="hi">.tflock</span>' } },
+      { g: '해법', nm: '암호화 · 버전', title: '암호화, 버전 관리, SSL 전용',
+        body: ['state에는 RDS 비밀번호, access key secret, 인증서 개인키가 평문으로 들어 있습니다. backend의 <b>encrypt = true</b>로 state와 잠금 파일을 서버 측 암호화하고, 더 강하게는 kms_key_id로 KMS 키를 씁니다.', '버킷 versioning을 켜면 잘못된 apply로 state가 깨져도 직전 버전으로 되돌립니다. 버킷 정책으로 aws:SecureTransport가 false인 요청을 Deny하면 평문 HTTP 전송도 막힙니다.'],
+        code: ['encrypt.md', 11, 39, [14, 15, 23, 26, 32, 36]],
+        v: { where: 'S3 버킷', holder: '없음', how: 'S3 .tflock' }, show: [...KEYED, 'tflock', 'sse', 'vers'], tags: ['enc', 'versT', 'ssl'], spot: 'bucket', flows: ['aS3', 'bS3'],
+        board: { h: '운영 체크리스트', l: '<span class="ok">✓</span> encrypt = true\n<span class="ok">✓</span> versioning Enabled\n<span class="ok">✓</span> public access 차단\n<span class="ok">✓</span> SSL-only 정책 · CloudTrail\n□ KMS 키 (선택)' } },
+      { g: '정리', nm: 'HCP Terraform', title: '직접 운영이 부담이면 HCP Terraform',
+        body: ['S3와 잠금을 직접 짜는 대신 HashiCorp가 운영하는 HCP Terraform(옛 Terraform Cloud)을 쓸 수 있습니다. cloud 블록에 조직과 워크스페이스를 적고 terraform login, init을 하면 state 저장, 잠금, 암호화, 버전 관리가 기본으로 붙고 plan과 apply는 원격 runner에서 돕니다.', '대신 vendor lock-in이 생기고, 사설망 리소스를 다루려면 agent가 필요합니다. GitLab managed state, Spacelift·env0·Scalr, 직접 운영하는 S3 backend + Atlantis도 선택지입니다.'],
+        call: ['정리', 'state는 원격에 두고 잠금, 암호화, 버전 관리를 함께 켭니다. 직접 할지 맡길지는 운영 여력으로 고릅니다.'],
+        code: ['cloud.md', 20, 46, [23, 24, 26, 33, 34, 35, 39, 40]],
+        v: { where: 'HCP Terraform', holder: '없음', how: 'HCP 내장' }, show: [...BASE, 'hcp', 'hcpLink'], tags: ['cloudB', 'agent'], spot: 'hcp', flows: ['aHcp'],
+        board: { h: '직접 vs HCP', l: 'state · 락 · 암호화   직접 구성 → <span class="ok">자동</span>\n실행 환경    로컬/CI → runner\nRBAC         IAM → 팀/조직' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
