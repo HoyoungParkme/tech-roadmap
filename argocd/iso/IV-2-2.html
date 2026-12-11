@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>보안 강화 — 감사·네트워크·이미지 · ArgoCD</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* ArgoCD IV-2-2. 보안 강화 — 감사·네트워크·이미지 */
+(() => {
+  const { el, box, server, cyl, pawn, link, faceText } = ISO;
+
+  // 기존 챕터의 코드 (argocd/part4/IV-2-2.html 에서 가져옴 · 틀린 줄만 그 자리에서 고침)
+  const CODE = {
+    'audit-logging.yaml': [
+      '# 1) ArgoCD 서버를 JSON 구조화 로그로 — 중앙 수집(Loki/ELK) 전제',
+      'apiVersion: v1',
+      'kind: ConfigMap',
+      'metadata:',
+      '  name: argocd-cmd-params-cm      # 컴포넌트 실행 파라미터',
+      '  namespace: argocd',
+      'data:',
+      '  server.log.format: json          # text 대신 json → 파싱 용이',
+      '  server.log.level: info           # debug 는 노이즈, 운영은 info',
+      '  controller.log.format: json      # 컨트롤러 sync 이벤트도 json',
+      '---',
+      '# 2) 누가 무엇을 했는지 이벤트로 조회 (사후 추적, 아래 출력은 예시)',
+      '# $ kubectl get events -n argocd --sort-by=.lastTimestamp',
+      '# LAST   TYPE     REASON              OBJECT                MESSAGE',
+      '# 2m     Normal   ResourceUpdated     application/web-app   Updated sync status: OutOfSync -> Synced',
+      '# 5m     Normal   OperationStarted    application/api-app   alice@acme.com initiated sync to HEAD (3f2a9c1)',
+      '# 9m     Warning  OperationCompleted  application/api-app   Sync operation to 3f2a9c1 failed: …',
+      '',
+      '# 3) ArgoCD 감사 이벤트만 필터 (initiated by = 실행 주체)',
+      '# $ kubectl get events -n argocd \\',
+      '#     --field-selector reason=OperationStarted -o json \\',
+      '#   | jq -r \'.items[] | .metadata.creationTimestamp+" "+.message\'',
+      '# → "alice@acme.com initiated sync to …" 처럼 SSO 계정이 맨 앞에 찍힌다',
+      '# → admin 공용 계정을 쓰면 여기가 전부 "admin" 으로만 보인다(추적 불가)',
+      '',
+      '# 4) Kubernetes API 서버 audit policy — Application 변경 기록',
+      'apiVersion: audit.k8s.io/v1',
+      'kind: Policy',
+      'rules:',
+      '  - level: RequestResponse            # 요청+응답 본문까지 기록',
+      '    verbs: ["create", "update", "patch", "delete"]',
+      '    resources:',
+      '      - group: "argoproj.io"',
+      '        resources: ["applications"]   # 누가 Application 을 바꿨나',
+      '  - level: Metadata                   # 나머지는 메타데이터만(용량 절약)',
+      '    resources:',
+      '      - group: ""',
+      '        resources: ["secrets"]        # 시크릿 접근 흔적',
+      '',
+      '# ── 보존 정책 ─────────────────────────',
+      '# - 로그 보존: 최소 90일 (사고 조사·컴플라이언스 기준)',
+      '# - 알림 연동: OperationCompleted+Warning → Slack 채널로 즉시 통보',
+      '# - 함정: 감사 미설정 → "언제부터 OutOfSync 였나" 를 영원히 모른다',
+    ],
+    'networkpolicy.yaml': [
+      '# 기본 원칙: default-deny 후 필요한 통신만 화이트리스트',
+      '# ── 0) 네임스페이스 전체 기본 차단 (인그레스) ──────',
+      'apiVersion: networking.k8s.io/v1',
+      'kind: NetworkPolicy',
+      'metadata:',
+      '  name: default-deny-ingress',
+      '  namespace: argocd',
+      'spec:',
+      '  podSelector: {}                   # argocd ns 의 모든 파드에 적용',
+      '  policyTypes: ["Ingress"]          # 들어오는 트래픽 전부 차단이 기본',
+      '---',
+      '# ── 1) redis: controller · server · repo-server 만 접근 허용 ─',
+      'apiVersion: networking.k8s.io/v1',
+      'kind: NetworkPolicy',
+      'metadata:',
+      '  name: argocd-redis-allow',
+      '  namespace: argocd',
+      'spec:',
+      '  podSelector:',
+      '    matchLabels:',
+      '      app.kubernetes.io/name: argocd-redis',
+      '  policyTypes: ["Ingress"]',
+      '  ingress:',
+      '    - from:',
+      '        - podSelector:',
+      '            matchLabels:',
+      '              app.kubernetes.io/name: argocd-application-controller',
+      '        - podSelector:',
+      '            matchLabels:',
+      '              app.kubernetes.io/name: argocd-server',
+      '        - podSelector:',
+      '            matchLabels:',
+      '              app.kubernetes.io/name: argocd-repo-server   # 매니페스트 캐시',
+      '      ports:',
+      '        - port: 6379              # 그 외 파드는 redis 6379 접근 불가',
+      '---',
+      '# ── 2) repo-server: Git 자격증명 취급 → 접근 최소화 ─',
+      'apiVersion: networking.k8s.io/v1',
+      'kind: NetworkPolicy',
+      'metadata:',
+      '  name: argocd-repo-server-allow',
+      '  namespace: argocd',
+      'spec:',
+      '  podSelector:',
+      '    matchLabels:',
+      '      app.kubernetes.io/name: argocd-repo-server',
+      '  policyTypes: ["Ingress"]',
+      '  ingress:',
+      '    - from:',
+      '        - podSelector:',
+      '            matchLabels:',
+      '              app.kubernetes.io/name: argocd-application-controller',
+      '        - podSelector:',
+      '            matchLabels:',
+      '              app.kubernetes.io/name: argocd-server',
+      '      ports:',
+      '        - port: 8081              # repo-server gRPC 만, 그 외 차단',
+      '',
+      '# ── 검증 ─────────────────────────────',
+      '# $ kubectl get networkpolicy -n argocd',
+      '# $ kubectl exec deploy/other-app -n argocd -- \\',
+      '#     nc -zv argocd-redis 6379   # → 차단되면 정책 정상 동작',
+      '#',
+      '# ── 함정 ─────────────────────────────',
+      '# 1. CNI 가 NetworkPolicy 를 지원해야 함(Calico/Cilium). flannel 기본은 무시',
+      '# 2. egress 도 잠그면 repo-server 의 Git(443) 이 막힐 수 있음 → 예외 필요',
+      '# 3. 네트워크 정책 부재 = 파드 하나 침해 시 전 컴포넌트로 횡이동(lateral)',
+    ],
+    'least-privilege-tls.yaml': [
+      '# ── 1) 컴포넌트별 최소 권한 ServiceAccount ─────────',
+      '# controller 는 배포용 권한, server 는 조회 위주로 분리',
+      'apiVersion: rbac.authorization.k8s.io/v1',
+      'kind: ClusterRole',
+      'metadata:',
+      '  name: argocd-controller-limited',
+      'rules:',
+      '  - apiGroups: ["apps", ""]',
+      '    resources: ["deployments", "services", "configmaps"]',
+      '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]',
+      '  # cluster-admin 통째 부여 금지 — 관리 대상 리소스만 나열',
+      '---',
+      'apiVersion: rbac.authorization.k8s.io/v1',
+      'kind: ClusterRoleBinding',
+      'metadata:',
+      '  name: argocd-controller-limited',
+      'roleRef:',
+      '  apiGroup: rbac.authorization.k8s.io',
+      '  kind: ClusterRole',
+      '  name: argocd-controller-limited',
+      'subjects:',
+      '  - kind: ServiceAccount',
+      '    name: argocd-application-controller   # 전용 SA',
+      '    namespace: argocd',
+      '---',
+      '# ── 2) argocd-server TLS 강제 (--insecure 금지) ────',
+      'apiVersion: v1',
+      'kind: ConfigMap',
+      'metadata:',
+      '  name: argocd-cmd-params-cm',
+      '  namespace: argocd',
+      'data:',
+      '  server.insecure: "false"          # 평문 HTTP 금지, TLS 강제',
+      '  server.disable.auth: "false"      # 인증 비활성 절대 금지',
+      '---',
+      '# ── 3) API 노출 최소화: 공개 LB 대신 내부 Ingress ──',
+      'apiVersion: networking.k8s.io/v1',
+      'kind: Ingress',
+      'metadata:',
+      '  name: argocd-server',
+      '  namespace: argocd',
+      '  annotations:',
+      '    nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"',
+      '    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"  # 사내망만',
+      'spec:',
+      '  ingressClassName: internal-nginx   # 인터넷 노출 아닌 내부 클래스',
+      '  tls:',
+      '    - hosts: ["argocd.internal.acme.com"]',
+      '      secretName: argocd-server-tls  # 사설 CA/사내 인증서',
+      '  rules:',
+      '    - host: argocd.internal.acme.com',
+      '      http:',
+      '        paths:',
+      '          - path: /',
+      '            pathType: Prefix',
+      '            backend:',
+      '              service:',
+      '                name: argocd-server',
+      '                port: { number: 443 }',
+      '',
+      '# ── 요약 ─────────────────────────────',
+      '# - 권한: 컴포넌트별 SA + 범위 좁힌 ClusterRole (cluster-admin 금지)',
+      '# - 전송: server.insecure=false → 항상 TLS',
+      '# - 노출: 공개 IP LoadBalancer 대신 사내망 Ingress + IP 화이트리스트',
+    ],
+    'supply-chain-verify.yaml': [
+      '# ── 1) ArgoCD: 서명된 Git 커밋만 허용 (AppProject) ──',
+      'apiVersion: argoproj.io/v1alpha1',
+      'kind: AppProject',
+      'metadata:',
+      '  name: production',
+      '  namespace: argocd',
+      'spec:',
+      '  description: 운영 — 서명 커밋만 배포',
+      '  sourceRepos:',
+      '    - https://github.com/acme/*',
+      '  destinations:',
+      '    - server: https://kubernetes.default.svc',
+      '      namespace: "*"',
+      '  # 서명 검증된 커밋만 sync (3.5+ 는 spec.sourceIntegrity 권장, 둘은 함께 못 씀)',
+      '  signatureKeys:',
+      '    - keyID: 4AEE18F83AFDEB23      # 팀 릴리스 GPG 키 ID',
+      '---',
+      '# ── 2) 신뢰할 GPG 공개키 등록 ─────────────',
+      'apiVersion: v1',
+      'kind: ConfigMap',
+      'metadata:',
+      '  name: argocd-gpg-keys-cm',
+      '  namespace: argocd',
+      'data:',
+      '  4AEE18F83AFDEB23: |',
+      '    -----BEGIN PGP PUBLIC KEY BLOCK-----',
+      '    mQINBF...팀 릴리스 서명용 공개키...',
+      '    -----END PGP PUBLIC KEY BLOCK-----',
+      '# → 서명 없는/모르는 키로 서명된 커밋은 sync 거부 (앱 condition 에 오류 표시)',
+      '---',
+      '# ── 3) 이미지 서명 검증: Kyverno + cosign (admission) ─',
+      'apiVersion: kyverno.io/v1',
+      'kind: ClusterPolicy',
+      'metadata:',
+      '  name: verify-image-signature',
+      'spec:',
+      '  validationFailureAction: Enforce   # 미서명 차단 (Kyverno 1.13+ 는 규칙별 failureAction 권장)',
+      '  rules:',
+      '    - name: check-cosign-signature',
+      '      match:',
+      '        any:',
+      '          - resources:',
+      '              kinds: ["Pod"]',
+      '      verifyImages:',
+      '        - imageReferences:',
+      '            - "registry.acme.com/*"',
+      '          attestors:',
+      '            - entries:',
+      '                - keys:',
+      '                    publicKeys: |',
+      '                      -----BEGIN PUBLIC KEY-----',
+      '                      MFkwE...cosign 공개키...',
+      '                      -----END PUBLIC KEY-----',
+      '',
+      '# ── 검증 흐름 ────────────────────────',
+      '# 1. 개발자가 GPG 서명 커밋 push → ArgoCD 서명 확인 후 sync',
+      '# 2. 이미지 빌드 시 cosign sign → 레지스트리에 서명 첨부',
+      '# 3. 파드 생성 시 Kyverno 가 cosign 서명 검증 → 통과만 실행',
+      '# 함정: 서명 강제 후 CI 파이프라인에 sign 단계 누락 → 전체 배포 실패',
+    ],
+    'harden-checklist.sh': [
+      '#!/usr/bin/env bash',
+      '# 프로덕션 ArgoCD 최종 하드닝 — 릴리스 전 실행',
+      'set -euo pipefail',
+      '',
+      '# ── 1) admin 계정 비활성화 (SSO 로만 로그인) ──────',
+      '# argocd-cm 에 admin.enabled: false 를 넣는다',
+      'kubectl -n argocd patch configmap argocd-cm --type merge \\',
+      '  -p \'{"data":{"admin.enabled":"false"}}\'',
+      '# 못 끄는 환경이면 최소한 초기 비밀번호를 교체한다',
+      'argocd account update-password',
+      '# 초기 admin 시크릿은 설치 후 즉시 삭제(더 이상 필요 없음)',
+      'kubectl -n argocd delete secret argocd-initial-admin-secret',
+      '',
+      '# ── 2) 취약점 스캔 — ArgoCD 이미지 + 배포 대상 ────',
+      '# ArgoCD 컴포넌트 이미지 스캔(HIGH/CRITICAL 만)',
+      'for tag in v3.6.0; do               # 예시 버전 · server/repo-server/controller 는 한 이미지',
+      '  trivy image --severity HIGH,CRITICAL \\',
+      '    quay.io/argoproj/argocd:${tag}',
+      'done',
+      '# 배포 대상 매니페스트의 오구성도 점검(CI 게이트에 포함)',
+      'trivy config ./k8s/overlays/prd    # 매니페스트 오구성 점검',
+      '',
+      '# ── 3) 버전 업데이트 — 오래된 버전은 CVE 표적 ─────',
+      'argocd version --short              # 현재 서버 버전 확인',
+      '# 릴리스 노트의 보안 픽스 확인 후 업그레이드 (v3.6.0 은 예시 버전)',
+      'kubectl apply -n argocd --server-side --force-conflicts \\',
+      '  -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.0/manifests/install.yaml',
+      '',
+      '# ── 4) 최종 점검 — 체크리스트 자동 확인 ──────────',
+      'echo "[ ] 감사 로그 수집 중인가"',
+      'kubectl -n argocd get cm argocd-cmd-params-cm -o jsonpath="{.data.server\\.log\\.format}"',
+      'echo "[ ] 네트워크 정책 존재하는가"',
+      'kubectl -n argocd get networkpolicy',
+      'echo "[ ] admin 비활성화됐는가"',
+      'kubectl -n argocd get cm argocd-cm -o jsonpath="{.data.admin\\.enabled}"',
+      'echo "[ ] 서명 검증 프로젝트가 있는가"',
+      'kubectl -n argocd get appproject production -o jsonpath="{.spec.signatureKeys}"',
+      '',
+      '# ── 운영 함정 요약 ───────────────────',
+      '# 1. admin 방치     → 공용 계정으로 추적 불가',
+      '# 2. API 공개 노출  → 무차별 대입의 표적',
+      '# 3. 네트워크 정책 X → 파드 하나 침해가 전체로 번짐',
+      '# 4. 감사 미설정    → 사고 시점·주체 재구성 불가',
+      '# 5. 오래된 버전    → 알려진 CVE 방치',
+      'echo "✅ 하드닝 체크리스트 완료 — 릴리스 승인 가능"',
+    ],
+  };
+
+  // 세계 좌표: 왼쪽 사용자 · Ingress 문 → argocd ns(server · repo-server · controller · redis) → 오른쪽 아래 prod ns
+  // 위쪽: Git(서명 커밋), 레지스트리(cosign 이미지), 중앙 로그(Loki)
+  const S = [180, 0], RS = [320, -90], CT = [320, 90], RD = [430, 0], RG = [445, -115];
+  const R = {
+    alice: [[-100, -20], [150, -20]],
+    attack: [[-100, 40], [34, 40]],
+    sToCt: [[180, 30], [180, 90], [292, 90]],
+    sToRs: [[180, -30], [180, -90], [292, -90]],
+    ctToRs: [[320, 62], [320, -62]],
+    sToRd: [[210, 0], [404, 0]],
+    rsToRd: [[348, -80], [415, -80], [415, -21]],
+    ctToRd: [[348, 80], [415, 80], [415, 21]],
+    rogue: [[445, -100], [445, -22]],
+    rogueHit: [[445, -100], [445, -55]],
+    deploy: [[348, 100], [548, 100]],
+    toPods: [[572, 100], [625, 100]],
+    git: [[320, -222], [320, -118]],
+    push: [[196, -250], [290, -250]],
+    image: [[600, -225], [600, 60], [560, 60], [560, 80]],
+    logS: [[200, -30], [200, -160], [620, -160], [620, -118]],
+    logC: [[348, 70], [520, 70], [520, -90], [592, -90]],
+  };
+
+  const BASE = ['nsArgo', 'server', 'repo', 'ctrl', 'redis', 'links'];
+  const FULL = [...BASE, 'alice', 'extLinks', 'loki', 'logLinks', 'nsProd', 'pods', 'deployLink', 'walls'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'ArgoCD', topicId: 'argocd', part: 'Part IV. 보안 — RBAC·SSO·Dex·Secret', id: 'IV-2-2',
+      kick: 'Part IV. 보안 — RBAC·SSO·Dex·Secret · 챕터 4 / 4',
+      title: '보안 강화 — 감사·네트워크·이미지', sub: '누가 했는지 남기고, 컴포넌트 사이를 잠그고, 서명된 것만 배포한다.',
+      chips: ['실무'], back: '../index.html', old: '../part4/IV-2-2.html', next: './V-1-1.html',
+    },
+    resetRun: true,
+    hud: [
+      { k: 'area', label: '지금 잠그는 곳' },
+      { k: 'done', label: '체크리스트', tone: (v) => (/5 \/ 5/.test(v) ? 'good' : '') },
+      { k: 'block', label: '막은 것', tone: (v) => (v && v !== '—' ? 'good' : '') },
+    ],
+    init: { area: '감사', done: '0 / 5', block: '—' },
+    viewBox: [-230, -150, 1080, 650],
+    boardPos: 'bl',
+    legend: [['#c2d5f7', 'Argo CD 컴포넌트'], ['#a3e1d5', 'redis · 캐시'], ['#c5e9b7', '허용 · 서명 통과'], ['#f8bdbd', '차단 · 위험'], ['#e6e6e1', '외부 저장소']],
+    code: CODE,
+    learn: [['감사 로그와 이벤트로 "누가 sync했나" 남기기', 3], ['NetworkPolicy로 redis · repo-server 잠그기', 6], ['최소 권한 · TLS · 내부 Ingress', 8], ['서명 커밋 · 서명 이미지와 admin 끄기', 12]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // 바닥: argocd ns, prod ns
+      const nsA = node('nsArgo', el('g', { class: 'n' }, L.floor));
+      box(nsA, { x: 120, y: -140, w: 360, d: 280, h: 4, tone: 'mute', noShadow: true });
+      faceText(nsA, { at: [130, 128, 4], face: 'top', text: 'ns: argocd', size: 13 });
+      const nsP = node('nsProd', el('g', { class: 'n' }, L.floor));
+      box(nsP, { x: 540, y: 40, w: 230, d: 130, h: 4, tone: 'app', noShadow: true });
+      faceText(nsP, { at: [600, 160, 4], face: 'top', text: 'ns: prod', size: 13 });
+
+      // 연결선
+      const lk = node('links', el('g', { class: 'n' }, L.link));
+      [R.sToCt, R.sToRs, R.ctToRs, R.sToRd, R.rsToRd, R.ctToRd].forEach((p) => link(lk, p, 'soft'));
+      link(node('extLinks', el('g', { class: 'n' }, L.link)), R.alice);
+      const dl = node('deployLink', el('g', { class: 'n' }, L.link));
+      link(dl, R.deploy); link(dl, R.toPods);
+      const gl = node('gitLink', el('g', { class: 'n' }, L.link));
+      link(gl, R.git); link(gl, R.push);
+      link(node('regLink', el('g', { class: 'n' }, L.link)), R.image, 'dash');
+      const ll = node('logLinks', el('g', { class: 'n' }, L.link));
+      link(ll, R.logS, 'dash'); link(ll, R.logC, 'dash');
+      link(node('rogueLink', el('g', { class: 'n' }, L.link)), R.rogue, 'dash');
+
+      spot('server', S, 52); spot('repo', RS, 46); spot('ctrl', CT, 46); spot('redis', RD, 40); spot('gate', [46, 0], 56);
+      spot('loki', [620, -90], 44); spot('git', [320, -250], 46); spot('kyv', [560, 100], 34); spot('rogue', RG, 30);
+
+      // NetworkPolicy 벽: redis · repo-server 둘레 점선
+      const walls = node('walls', el('g', { class: 'n' }, L.floor));
+      box(walls, { x: 398, y: -32, w: 64, d: 64, h: 56, z: 4, dash: true, noShadow: true, cls: 'ghost' });
+      box(walls, { x: 286, y: -124, w: 68, d: 68, h: 62, z: 4, dash: true, noShadow: true, cls: 'ghost' });
+
+      // 컴포넌트
+      node('server', server(L.node, { x: S[0] - 30, y: -30, w: 60, d: 60, h: 66, z: 4, tone: 'app' }));
+      node('repo', server(L.node, { x: RS[0] - 28, y: RS[1] - 28, w: 56, d: 56, h: 50, z: 4, tone: 'db' }));
+      node('ctrl', server(L.node, { x: CT[0] - 28, y: CT[1] - 28, w: 56, d: 56, h: 50, z: 4, tone: 'app' }));
+      node('redis', cyl(L.node, { x: RD[0], y: RD[1], r: 26, h: 44, z: 4, tone: 'cache', bands: [0.5] }));
+      node('rogue', box(L.node, { x: RG[0] - 15, y: RG[1] - 15, w: 30, d: 30, h: 34, z: 4, tone: 'mute' }));
+      node('admin', box(L.node, { x: S[0] - 70, y: 40, w: 30, d: 30, h: 8, z: 4, tone: 'bad', noShadow: true }));
+
+      // 바깥: 사용자 · 공격자 · Ingress 문
+      node('alice', pawn(L.node, { x: -110, y: -20 }));
+      node('attacker', pawn(L.node, { x: -110, y: 40, tone: 'bad' }));
+      const gate = node('gate', el('g', { class: 'n' }, L.node));
+      box(gate, { x: 40, y: -50, w: 12, d: 12, h: 56, tone: 'ok' });
+      box(gate, { x: 40, y: 38, w: 12, d: 12, h: 56, tone: 'ok' });
+      box(gate, { x: 40, y: -50, w: 12, d: 100, h: 8, z: 56, tone: 'ok' });
+
+      // 위쪽: Git, 개발자, 레지스트리, Loki
+      node('git', cyl(L.node, { x: 320, y: -250, r: 28, h: 46, tone: 'mute', bands: [0.5] }));
+      node('dev', pawn(L.node, { x: 180, y: -250 }));
+      node('badCommit', box(L.node, { x: 308, y: -262, w: 24, d: 24, h: 8, z: 46, tone: 'bad', noShadow: true }));
+      node('reg', box(L.node, { x: 575, y: -275, w: 50, d: 50, h: 40, tone: 'mute' }));
+      node('loki', cyl(L.node, { x: 620, y: -90, r: 28, h: 46, tone: 'mute', bands: [0.33, 0.66] }));
+
+      // prod ns: Kyverno 문지기 + 파드
+      node('kyv', box(L.node, { x: 548, y: 80, w: 24, d: 40, h: 34, z: 4, tone: 'ok' }));
+      const pods = node('pods', el('g', { class: 'n' }, L.node));
+      box(pods, { x: 625, y: 85, w: 30, d: 30, h: 36, z: 4, tone: 'app' });
+      box(pods, { x: 700, y: 85, w: 30, d: 30, h: 36, z: 4, tone: 'app' });
+
+      // 꼬리표
+      tag('server', { at: [S[0], -30, 70], text: 'argocd-server', dx: -40, dy: -46 });
+      tag('json', { at: [S[0], -30, 70], text: 'log.format: json', dx: -40, dy: -46, tone: 'mono' });
+      tag('loki', { at: [620, -90, 46], text: '중앙 로그 (Loki · ELK)', dx: 30, dy: -40 });
+      tag('keep', { at: [620, -62, 0], text: '보존 90일 · 실패 → Slack', dx: 40, dy: 50, tone: 'mute' });
+      tag('evt', { at: [CT[0] + 28, CT[1], 50], text: 'alice@acme.com initiated sync', dx: 70, dy: 70, tone: 'mono' });
+      tag('admin', { at: [S[0] - 55, 70, 12], text: 'admin 공용 계정 → 주체 불명', dx: -90, dy: 50, tone: 'bad' });
+      tag('apiAudit', { at: [CT[0], CT[1] + 28, 4], text: 'API audit · applications 변경', dx: -60, dy: 60, tone: 'mute' });
+      tag('repo', { at: [RS[0], RS[1] - 28, 54], text: 'repo-server · Git 자격증명', dx: -100, dy: -30 });
+      tag('redis', { at: [RD[0], RD[1] - 26, 48], text: 'redis · 6379', dx: 90, dy: 0 });
+      tag('rogue', { at: [RG[0], RG[1], 38], text: '침해된 파드', dx: 50, dy: -36, tone: 'bad' });
+      tag('deny', { at: [445, -60, 10], text: 'default-deny → 차단', dx: 90, dy: 30, hand: true, tone: 'bad' });
+      tag('rsPort', { at: [RS[0] + 28, RS[1], 30], text: 'repo-server ← server · controller :8081', dx: -60, dy: -90, tone: 'mono' });
+      tag('cni', { at: [480, 140, 4], text: 'CNI가 정책을 지켜야 의미 있음', dx: 20, dy: 50, tone: 'bad' });
+      tag('egress', { at: [320, -180, 4], text: 'egress 잠그면 Git 443 예외', dx: -150, dy: 10, tone: 'mute' });
+      tag('ctrl', { at: [CT[0], CT[1] + 28, 50], text: 'controller SA · 좁힌 ClusterRole', dx: -130, dy: 50 });
+      tag('gate', { at: [46, -50, 64], text: '내부 Ingress · TLS · 10.0.0.0/8', dx: -60, dy: -50 });
+      tag('attacker', { at: [-110, 40, 26], text: '인터넷 → 차단', dx: -40, dy: 50, tone: 'bad' });
+      tag('git', { at: [320, -250, 46], text: 'Git · GPG 서명 커밋', dx: 40, dy: -40 });
+      tag('unsigned', { at: [320, -180, 4], text: '서명 없는 커밋 → sync 거부', dx: 170, dy: 20, hand: true, tone: 'bad' });
+      tag('reg', { at: [600, -275, 40], text: 'registry · cosign 서명', dx: -70, dy: -40 });
+      tag('kyv', { at: [560, 120, 34], text: 'Kyverno · verifyImages', dx: -80, dy: 60, tone: 'brand' });
+      tag('noSig', { at: [600, 0, 4], text: '미서명 이미지 → 파드 거부', dx: 80, dy: 0, hand: true, tone: 'bad' });
+      tag('scan', { at: [S[0], -30, 70], text: 'trivy · HIGH/CRITICAL', dx: -40, dy: -46, tone: 'mono' });
+
+      Object.assign(FLOW, {
+        logs: { path: R.logS, rate: 0.6, speed: 170, tone: 'app' },
+        logsC: { path: R.logC, rate: 0.6, speed: 170, tone: 'app' },
+        sRd: { path: R.sToRd, rate: 0.6, speed: 150, tone: 'ok' },
+        rsRd: { path: R.rsToRd, rate: 0.5, speed: 150, tone: 'ok' },
+        ctRd: { path: R.ctToRd, rate: 0.5, speed: 150, tone: 'ok' },
+        sRs: { path: R.sToRs, rate: 0.5, speed: 150, tone: 'ok' },
+        ctRs: { path: R.ctToRs, rate: 0.5, speed: 150, tone: 'ok' },
+        deploy: { path: [...R.deploy, ...R.toPods], rate: 0.6, speed: 170, tone: 'app' },
+        user: { path: R.alice, rate: 0.6, speed: 170, tone: 'user' },
+        git: { path: [...R.push, ...R.git], rate: 0.5, speed: 150, tone: 'ok' },
+        image: { path: R.image, rate: 0.5, speed: 170, tone: 'ok' },
+      });
+      return {};
+    },
+
+    steps: [
+      { g: '감사', nm: 'JSON 로그', title: '누가 언제 무엇을 바꿨는지 남긴다',
+        body: ['사고가 나면 첫 질문은 "누가 언제 무엇을 바꿨나"입니다. Argo CD는 sync · 삭제 · 롤백을 Kubernetes 이벤트와 서버 로그로 남기므로, 이것을 모아 보존해야 거꾸로 추적할 수 있습니다.', '먼저 argocd-cmd-params-cm에서 server와 controller의 로그 포맷을 <b>json</b>으로 바꿉니다. 그래야 Loki나 ELK가 필드 단위로 검색합니다. text 포맷은 grep밖에 못 하고, 레벨은 운영에서 info로 둡니다.'],
+        code: ['audit-logging.yaml', 1, 10, [5, 8, 9, 10]],
+        v: { area: '감사', done: '0 / 5', block: '—' }, show: [...BASE, 'alice', 'extLinks', 'loki', 'logLinks'], tags: ['json', 'loki'], spot: 'server', flows: ['logs', 'logsC'],
+        board: { h: 'argocd-cmd-params-cm', l: 'server.log.format: <span class="hi">json</span>\nserver.log.level: info\ncontroller.log.format: <span class="hi">json</span>' } },
+      { g: '감사', nm: '이벤트 · 주체', title: '이벤트 맨 앞의 계정이 책임 소재다',
+        body: ['kubectl get events로 어떤 Application이 언제 sync되고 실패했는지 시간순으로 봅니다. reason=OperationStarted로 거르면 "alice@acme.com initiated sync to …"처럼 실행한 계정이 맨 앞에 찍힙니다.', '이벤트는 API 서버 기본값으로 <b>1시간</b>만 남으니 중앙 수집이 꼭 필요합니다. 그리고 공용 admin으로 로그인하면 주체가 전부 "admin"으로만 남아서 감사를 켜도 소용이 없습니다.'],
+        code: ['audit-logging.yaml', 12, 24, [16, 17, 21, 23, 24]],
+        v: { area: '감사', done: '0 / 5', block: '—' }, show: [...BASE, 'alice', 'extLinks', 'loki', 'logLinks', 'nsProd', 'pods', 'deployLink', 'admin'], tags: ['evt', 'admin', 'loki'], spot: 'ctrl', flows: ['logsC'],
+        board: { h: '이벤트 (예시)', l: 'OperationStarted   api-app\n  <span class="hi">alice@acme.com</span> initiated sync\nOperationCompleted <span class="bad">Warning</span>\n  Sync operation … failed' },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: R.alice, tone: 'user', speed: 220 }); if (!api.alive()) return;
+          await api.shoot({ path: R.sToCt, tone: 'app', speed: 220 }); if (!api.alive()) return;
+          await api.shoot({ path: [...R.deploy, ...R.toPods], tone: 'app', speed: 240 }); if (!api.alive()) return;
+          await api.shoot({ path: R.logC, tone: 'app', speed: 240 }); if (!api.alive()) return;
+          api.burst([620, -90, 46], 'ok');
+        } },
+      { g: '감사', nm: 'audit policy', title: 'API 서버 audit으로 변경 본문까지 남긴다',
+        body: ['Kubernetes API 서버 audit policy로 argoproj.io의 applications에 대한 create · update · patch · delete를 <b>RequestResponse</b> 레벨로 기록하면, 무엇이 어떻게 바뀌었는지 본문까지 재구성할 수 있습니다.', '이 레벨은 용량이 크니 중요한 리소스에만 걸고 secrets 같은 나머지는 Metadata로 둡니다. 로그는 최소 90일 보존하고, 실패 이벤트는 Slack으로 바로 알리게 합니다. 기록된다는 사실 자체가 실수를 줄입니다.'],
+        code: ['audit-logging.yaml', 26, 43, [27, 30, 31, 34, 35, 41, 42]],
+        v: { area: '감사', done: '1 / 5', block: '—' }, show: [...BASE, 'alice', 'extLinks', 'loki', 'logLinks', 'nsProd', 'pods', 'deployLink'], tags: ['apiAudit', 'keep', 'loki'], spot: 'loki', flows: ['logs', 'logsC', 'deploy'],
+        board: { h: 'audit 레벨', rows: [['RequestResponse', 'applications', '본문까지'], ['Metadata', 'secrets', '흔적만']] } },
+      { g: '네트워크', nm: 'default-deny', title: '침해된 파드 하나가 옆으로 번진다',
+        body: ['Argo CD는 server · application-controller · repo-server · redis로 나뉘고, 각자 필요한 통신은 정해져 있습니다. 그런데 정책이 없으면 같은 네임스페이스의 모든 파드가 서로 붙을 수 있어, 침해된 파드 하나가 redis로 넘어갑니다.', '그래서 먼저 podSelector: {}로 argocd 네임스페이스 전체에 <b>인그레스 차단</b>을 겁니다. 전부 막은 뒤 필요한 통신만 화이트리스트로 엽니다. 이때 argocd-server · dex · 웹훅으로 들어오는 길도 막히므로 따로 열어 줘야 합니다.'],
+        code: ['networkpolicy.yaml', 1, 10, [6, 9, 10]],
+        v: { area: '네트워크', done: '1 / 5', block: '침해 파드 → redis' }, show: [...BASE, 'rogue', 'rogueLink', 'walls'], tags: ['rogue', 'deny'], spot: 'rogue', flows: [],
+        board: { h: '순서', l: '1) default-deny-ingress (전부 막기)\n2) 컴포넌트별 allow (필요한 것만)' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: R.rogueHit, tone: 'bad', speed: 140 }); if (!api.alive()) return;
+          api.burst([445, -55, 10]); api.paint('rogue', 'bad');
+        } },
+      { g: '네트워크', nm: 'redis · repo-server', title: '부르는 쪽만 정해진 포트로 연다',
+        body: ['redis는 세션 · 캐시를 들고 있어 아무나 붙으면 인증 우회로 이어집니다. 그래서 controller · server · repo-server에서 오는 트래픽만 <b>6379</b> 포트로 허용합니다.', 'repo-server는 Git 자격증명을 다루므로 controller와 server만 gRPC <b>8081</b>로 부르게 합니다. ApplicationSet이나 알림 컨트롤러를 쓰면 from 목록에 함께 넣어야 합니다. 공식 install.yaml에도 컴포넌트마다 NetworkPolicy가 이미 들어 있으니 그것과 비교해 봅니다.'],
+        code: ['networkpolicy.yaml', 12, 57, [21, 27, 30, 33, 35, 46, 52, 55, 57]],
+        v: { area: '네트워크', done: '2 / 5', block: '침해 파드 → redis' }, show: [...BASE, 'rogue', 'rogueLink', 'walls'], tags: ['redis', 'rsPort'], spot: 'redis', flows: ['sRd', 'rsRd', 'ctRd', 'sRs', 'ctRs'],
+        board: { h: '허용 목록', rows: [['redis :6379', 'controller · server · repo-server'], ['repo-server :8081', 'controller · server (+appset · 알림)']] },
+        run: async (api) => { api.paint('rogue', 'bad'); } },
+      { g: '네트워크', nm: 'CNI · egress', title: '써 놓은 정책이 실제로 지켜지는지 확인',
+        body: ['NetworkPolicy는 CNI가 지원해야 동작합니다. Calico나 Cilium은 지키지만 flannel 기본 구성은 정책을 무시합니다. 그러면 "적용된 줄 알았는데 열려 있는" 가장 나쁜 상태가 됩니다.', '그래서 다른 파드에서 nc -zv argocd-redis 6379로 직접 찔러 막히는지 확인합니다. egress까지 잠글 때는 repo-server가 Git(<b>443</b>)에 나가는 길을 예외로 열어야 합니다.'],
+        code: ['networkpolicy.yaml', 59, 67, [60, 61, 62, 65, 66, 67]],
+        v: { area: '네트워크', done: '2 / 5', block: '침해 파드 → redis' }, show: [...BASE, 'rogue', 'rogueLink', 'walls', 'git', 'gitLink'], tags: ['cni', 'egress', 'deny'], spot: 'git', flows: [],
+        board: { h: '검증', l: '$ kubectl exec deploy/other-app -n argocd --\n    nc -zv argocd-redis 6379\n→ <span class="ok">차단되면 정상</span>' },
+        run: async (api) => {
+          api.paint('rogue', 'bad');
+          await api.wait(400);
+          await api.shoot({ path: R.rogueHit, tone: 'bad', speed: 140 }); if (!api.alive()) return;
+          api.burst([445, -55, 10]);
+        } },
+      { g: '권한', nm: '최소 권한', title: 'cluster-admin 대신 관리할 것만',
+        body: ['application-controller는 클러스터에 리소스를 배포하니 권한이 강해야 하지만, 필요한 만큼만이어야 합니다. 관리할 apiGroup · 리소스 · verb만 나열한 ClusterRole을 만들어 controller 전용 <b>ServiceAccount</b>에만 묶습니다.', '두 가지를 같이 챙깁니다. 설치 기본 바인딩은 모든 리소스 권한이라 새 바인딩을 더해도 그대로 남으니 기존 것을 바꿔야 합니다. 또 controller는 클러스터 캐시를 위해 리소스를 list · watch하므로, argocd-cm의 resource.inclusions / exclusions로 감시 대상도 같이 좁혀야 권한 오류가 나지 않습니다.'],
+        code: ['least-privilege-tls.yaml', 1, 24, [6, 8, 9, 10, 11, 16, 23]],
+        v: { area: '권한', done: '2 / 5', block: '—' }, show: [...BASE, 'walls', 'nsProd', 'pods', 'deployLink'], tags: ['ctrl'], spot: 'ctrl', flows: ['deploy'],
+        board: { h: '권한 깎기', rows: [['설치 기본', '<span class="bad">모든 리소스 · 모든 verb</span>'], ['좁힌 역할', 'deployments · services · configmaps'], ['같이 할 일', 'resource.inclusions']] } },
+      { g: '권한', nm: 'TLS · 내부 Ingress', title: 'API를 인터넷에 그대로 열지 않는다',
+        body: ['server.insecure와 server.disable.auth를 모두 "false"로 둬서 평문 HTTP와 무인증 접속을 막습니다. 데모용으로 켠 --insecure가 운영까지 넘어가는 사고가 가장 흔합니다.', '공개 LoadBalancer 대신 <b>internal-nginx</b> 클래스 Ingress를 쓰고, whitelist-source-range로 사내 대역만 받습니다. 인증서는 사내 CA로 발급한 argocd-server-tls를 씁니다. 공개 경로를 아예 만들지 않는 것이 노출을 줄이는 가장 확실한 방법입니다.'],
+        code: ['least-privilege-tls.yaml', 26, 64, [33, 34, 43, 44, 46, 49, 62, 63, 64]],
+        v: { area: '노출', done: '3 / 5', block: '인터넷 → API' }, show: [...BASE, 'walls', 'alice', 'extLinks', 'gate', 'attacker'], tags: ['gate', 'attacker', 'server'], spot: 'gate', flows: ['user'],
+        board: { h: '세 축', rows: [['권한', 'SA + 좁힌 ClusterRole'], ['전송', 'server.insecure: "false"'], ['노출', '내부 Ingress + IP 화이트리스트']] },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: R.attack, tone: 'bad', speed: 160 }); if (!api.alive()) return;
+          api.burst([40, 40, 30]);
+        } },
+      { g: '공급망', nm: '서명 커밋', title: '서명된 Git 커밋만 sync한다',
+        body: ['GitOps는 Git 커밋이 진짜 우리 것일 때만 안전합니다. AppProject의 <b>signatureKeys</b>에 팀 릴리스 GPG 키 ID를 넣고, argocd-gpg-keys-cm에 같은 키 ID를 이름으로 공개키를 등록하면 그 키로 서명된 커밋만 sync합니다. 키 ID와 data 키 이름이 정확히 같아야 합니다.', '서명이 없거나 모르는 키로 서명했으면 sync가 거부되고 앱 condition에 오류가 뜹니다. Argo CD 3.5부터는 이 방식이 spec.sourceIntegrity.git.policies로 바뀌어 저장소별로 gpg mode(none · head · strict)와 keys를 정합니다. 두 방식은 함께 쓸 수 없습니다.'],
+        code: ['supply-chain-verify.yaml', 1, 29, [5, 14, 15, 16, 22, 25, 29]],
+        v: { area: '공급망 · 커밋', done: '3 / 5', block: '서명 없는 커밋' }, show: [...BASE, 'walls', 'git', 'gitLink', 'dev', 'badCommit'], tags: ['git', 'repo', 'unsigned'], spot: 'repo', flows: ['git'],
+        board: { h: '3.5+ sourceIntegrity', l: 'sourceIntegrity.git.policies:\n  - repos: [{url: …acme/*}]\n    gpg:\n      mode: <span class="hi">head</span>\n      keys: [4AEE18F8…]' },
+        run: async (api) => {
+          await api.wait(600);
+          await api.shoot({ path: [[320, -222], [320, -150]], tone: 'bad', speed: 120 }); if (!api.alive()) return;
+          api.burst([320, -150, 4]); api.show('unsigned');
+        } },
+      { g: '공급망', nm: '서명 이미지', title: '서명 안 된 이미지는 파드로 못 뜬다',
+        body: ['이미지 쪽은 admission 단계에서 검증합니다. Kyverno ClusterPolicy의 verifyImages에 registry.acme.com/* 이미지만 대상으로 걸고, attestors에 <b>cosign</b> 공개키를 넣어 우리 키로 서명했는지 확인합니다. 외부 퍼블릭 이미지까지 넣으면 서명이 없어 전부 막히니 대상을 명시합니다.', '처음에는 Audit으로 돌려 영향을 본 뒤 Enforce로 올립니다. Kyverno 1.13부터 정책 전체의 validationFailureAction은 deprecated라 규칙별 failureAction을 씁니다. CI에 cosign sign 단계를 빠뜨리면 전체 배포가 멈춥니다.'],
+        code: ['supply-chain-verify.yaml', 31, 59, [37, 42, 45, 46, 47, 50, 56, 57, 58, 59]],
+        v: { area: '공급망 · 이미지', done: '4 / 5', block: '미서명 이미지' }, show: [...BASE, 'walls', 'git', 'gitLink', 'nsProd', 'pods', 'deployLink', 'kyv', 'reg', 'regLink'], tags: ['reg', 'kyv'], spot: 'kyv', flows: ['git', 'deploy', 'image'],
+        board: { h: '공급망 3단계', l: '1) GPG 서명 커밋 → Argo CD 확인\n2) cosign sign → 레지스트리\n3) Kyverno 검증 → <span class="ok">통과만 실행</span>' },
+        run: async (api) => {
+          await api.wait(600);
+          await api.shoot({ path: [[600, -225], [600, 0]], tone: 'bad', speed: 140 }); if (!api.alive()) return;
+          api.burst([600, 0, 4]); api.show('noSig');
+        } },
+      { g: '마무리', nm: 'admin · 스캔 · 업데이트', title: 'admin을 끄고, 스캔하고, 올린다',
+        body: ['argocd-cm에 admin.enabled: "false"를 넣어 공용 admin 로그인을 없앱니다. 끄기 전에 SSO 로그인이 실제로 되는지 먼저 확인하고, 못 끄면 비밀번호를 바꾼 뒤 argocd-initial-admin-secret을 지웁니다.', 'trivy로 HIGH · CRITICAL만 골라 스캔합니다. server · repo-server · controller는 모두 <b>quay.io/argoproj/argocd</b> 한 이미지를 씁니다. 3.x 설치 · 업그레이드는 CRD가 커서 kubectl apply --server-side --force-conflicts로 합니다.'],
+        code: ['harden-checklist.sh', 1, 27, [7, 8, 10, 12, 16, 17, 18, 21, 24, 26, 27]],
+        v: { area: 'admin · 업데이트', done: '4 / 5', block: '공용 admin' }, show: [...FULL, 'admin', 'gate'], tags: ['admin', 'scan'], spot: 'server', flows: ['user', 'deploy'],
+        board: { h: '하드닝', l: 'admin.enabled: <span class="ok">"false"</span>\ntrivy image --severity HIGH,CRITICAL\n  quay.io/argoproj/argocd:v3.6.0 (예시)\nkubectl apply <span class="hi">--server-side</span> …' },
+        run: async (api) => {
+          await api.wait(500);
+          api.dashed('admin', true); api.say('admin', 'admin.enabled: false', 'brand'); api.burst([S[0] - 55, 55, 8], 'ok');
+        } },
+      { g: '정리', nm: '체크리스트', title: '"설정했다"와 "적용됐다"는 다르다',
+        body: ['마지막에는 클러스터에서 로그 포맷 · NetworkPolicy · admin.enabled · 서명 키를 하나씩 되읽어 확인합니다. 이번 장의 다섯 칸에 앞 장의 RBAC · SSO · Sealed Secrets까지 더하면 프로덕션 체크리스트가 완성됩니다.', '흔한 사고는 다섯 가지입니다. admin 방치, API 공개 노출, 네트워크 정책 부재, 감사 미설정, 오래된 버전입니다.'],
+        call: ['정리', '남기고(감사), 가두고(NetworkPolicy · 최소 권한 · 내부 Ingress), 확인하고(서명 커밋 · 서명 이미지), 끄고 올립니다(admin · 업데이트).'],
+        code: ['harden-checklist.sh', 29, 45, [31, 33, 35, 37, 40, 41, 42, 43, 44]],
+        v: { area: '전체', done: '5 / 5', block: '5가지 사고' }, show: [...FULL, 'gate', 'git', 'gitLink', 'kyv', 'reg', 'regLink'], tags: ['gate', 'git', 'kyv', 'loki'], spot: null, flows: ['user', 'git', 'deploy', 'image', 'logs', 'sRd'],
+        board: { h: '운영 함정', rows: [['admin 방치', '추적 불가'], ['API 공개 노출', '무차별 대입'], ['네트워크 정책 X', '횡이동'], ['감사 미설정', '재구성 불가'], ['오래된 버전', 'CVE 방치']] } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

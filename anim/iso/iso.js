@@ -195,7 +195,7 @@
 
   /* 패킷: 작은 상자가 경로를 따라 움직인다. 경로 끝에서 돌아오면 색이 바뀐다(응답). */
   function cubeShape(g, tone, s) {
-    const t = TONES[tone];
+    const t = Array.isArray(tone) ? tone : TONES[tone]; // 패킷 tone 도 이름 또는 [윗면, 왼쪽, 오른쪽] 색 배열
     const q = (a) => pts(a.map((p) => P(p[0], p[1], p[2])));
     const f = [
       el('polygon', { class: 'pk', fill: t[1], points: q([[0, s, 0], [s, s, 0], [s, s, s * 0.8], [0, s, s * 0.8]]) }, g),
@@ -204,7 +204,7 @@
     ];
     return f;
   }
-  function paintPk(f, tone) { const t = TONES[tone]; f[0].setAttribute('fill', t[1]); f[1].setAttribute('fill', t[2]); f[2].setAttribute('fill', t[0]); }
+  function paintPk(f, tone) { const t = Array.isArray(tone) ? tone : TONES[tone]; f[0].setAttribute('fill', t[1]); f[1].setAttribute('fill', t[2]); f[2].setAttribute('fill', t[0]); }
 
   function measure(path) {
     const seg = [];

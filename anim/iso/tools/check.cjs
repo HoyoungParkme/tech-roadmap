@@ -47,7 +47,7 @@ const URL = `http://localhost:8766/${name}.html`;
         const r = g.getBoundingClientRect();
         if (!r.width || !r.height) continue;
         const w = Math.max(0, Math.min(r.right, br.right) - Math.max(r.left, br.left)), h = Math.max(0, Math.min(r.bottom, br.bottom) - Math.max(r.top, br.top));
-        if ((w * h) / (r.width * r.height) > 0.3 && r.width * r.height < 200000) res.push('설명 카드가 장면을 가림');
+        if ((w * h) / (r.width * r.height) > 0.3 && r.width * r.height < 200000) { const nm = (Object.entries((window.__iso && window.__iso.N) || {}).find(([, v]) => v === g) || [])[0] || (g.textContent || '').trim().slice(0, 16) || '이름 없는 노드'; res.push('설명 카드가 장면을 가림(' + nm + ', ' + Math.round(100 * w * h / (r.width * r.height)) + '%)'); }
       }
       if (vis.length > 6) res.push('꼬리표가 6개를 넘음(' + vis.length + ')');
       if (br && (b.scrollWidth > b.clientWidth + 2 || b.scrollHeight > b.clientHeight + 2)) res.push('설명 카드 안 글·표가 카드 밖으로 넘침');

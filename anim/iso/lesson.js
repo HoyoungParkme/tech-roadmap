@@ -19,7 +19,7 @@
                board: { h, l } | { h, cmp: [[이름, 전, 후, 단위]] } | { h, rows: [[칸...]], head } | null, run: async (api) => {} }],
    })
 
-   ctx = { svg, L: { floor, link, spot, pk, node, fx, tag }, N, T, S, FLOW, ISO, P, el, tag(id, o), spot(id, at, r), node(id, g) }
+   ctx = { svg, L: { floor, link, spot, pk, node, fx, tag }, N, T, S, FLOW, ISO, P, el, tag(id, o), spot(id, at, r, {front}), node(id, g) }
      - L.floor: 선·패킷·노드보다 아래 층(바닥 판, 구역 바닥). box(L.floor, ...) 를 node(id, g) 로 등록하면 켜고 끌 수 있다.
      - N[id]: 단계의 show 로 켜고 끄는 노드(g). 꺼지면 위에서 내려오며 나타난다. g 에 class 'n' 이 있어야 움직임이 붙는다.
      - T[id]: 꼬리표. 단계의 tags 에 있으면 차례로 나타난다.
@@ -109,7 +109,7 @@
     const ctx = {
       svg, L, N, T, S, FLOW, ISO, P, el,
       tag: (id, o) => (T[id] = ISO.tag(o.parent || L.tag, o)), // o.parent: mover 를 주면 함께 움직인다
-      spot: (id, at, r) => (S[id] = ISO.spot(L.spot, at, r)),
+      spot: (id, at, r, o = {}) => (S[id] = ISO.spot(o.front ? L.fx : L.spot, at, r)), // o.front: 노드 위 층에 그린다(상자 윗면에 올린 것을 가리킬 때)
       node: (id, g) => { N[id] = g; return g; },
     };
     const scene = C.build(ctx) || {};
@@ -246,6 +246,12 @@
     }
     // C.resetRun: true 면 run 안의 api.paint·api.dashed 로 바꾼 색·점선을 단계를 넘길 때 처음 모양으로 되돌린다
     const touched = new Map();
+    let recording = false; // enter() 가 끝난 뒤(= run 과 타이머)에 ISO.paint·ISO.dashed 로 칠한 것도 기록한다
+    if (C.resetRun) {
+      const p0 = ISO.paint, d0 = ISO.dashed;
+      ISO.paint = (g, t) => { if (recording) keep(g); return p0(g, t); };
+      ISO.dashed = (g, on, t) => { if (recording) keep(g); return d0(g, on, t); };
+    }
     function keep(g) {
       if (!C.resetRun || !g) return;
       const shapes = g._faces ? [g] : [...g.querySelectorAll('g')].filter((x) => x._faces);
@@ -254,6 +260,7 @@
     function go(i, opts = {}) {
       if (i < 0 || i >= C.steps.length) return;
       const changed = i !== cur || opts.force;
+      recording = false;
       for (const [f, [fill, dash]] of touched) { if (fill == null) f.removeAttribute('fill'); else f.setAttribute('fill', fill); f.classList.toggle('dash', dash); }
       touched.clear();
       if (i !== cur) F.purgeShots(); // 앞 단계 run 이 쏜 패킷이 새 단계 화면에 남지 않게
@@ -261,6 +268,7 @@
       const s = C.steps[i];
       setScene(s, !!opts.instant);
       if (scene.enter) scene.enter(s, i, !!opts.instant); // 단계에 들어올 때 한 번 (범주형 상태 바꾸기)
+      recording = true;
       if (changed && !opts.instant) for (const k in hudEl) {
         if (s.v && k in s.v && Math.round(V.cur[k]) !== Math.round(s.v[k])) { hudEl[k].classList.remove('flash'); void hudEl[k].offsetWidth; hudEl[k].classList.add('flash'); }
       }
@@ -304,7 +312,7 @@
           const from = (m.pos || [0, 0, 0]).slice(), t0 = performance.now(), e = (k) => 1 - Math.pow(1 - k, 3);
           const f = (now) => {
             if (my !== token) return res();
-            const k = Math.min(1, (now - t0) / ms), q = e(k);
+            const k = ms > 0 ? Math.min(1, (now - t0) / ms) : 1, q = e(k); // 길이 0 구간(ms 0)이면 0/0 = NaN 이 되므로 바로 끝낸다
             m.to(...from.map((v, i) => v + ((to[i] || 0) - v) * q));
             if (k < 1) requestAnimationFrame(f); else res();
           };
