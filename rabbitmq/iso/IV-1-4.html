@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Federation vs Shovel · RabbitMQ</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* RabbitMQ IV-1-4. Federation vs Shovel — WAN 너머 두 클러스터를 느슨하게 잇는 두 방법 */
+(() => {
+  const { el, box, server, pawn, link, faceText, label, paint } = ISO;
+
+  // 기존 챕터의 코드 (rabbitmq/part4/IV-1-4.html). 사실과 다른 줄만 그 자리에서 고쳤다:
+  //  cluster-status.sh 6, shovel.config.sh 5·10~19, federation-upstream.sh 30·31, decision-guide.json 40·41
+  const CODE = {
+    "cluster-status.sh": ["#!/usr/bin/env bash","# cluster-status.sh — 두 리전 브로커가 서로 독립임을 확인한다","#","# 핵심:","#   - 각 리전은 별도의 RabbitMQ 클러스터 (WAN 저편)","#   - 큐는 자기 클러스터 안에서만 보인다 (상대 리전에선 안 보임)","#   - 리전 간 클러스터링(join_cluster)은 WAN에서 금지 (파티션 위험)","","# ── Region A (서울) ─────────────────────────────","ssh mq-a \"rabbitmqctl cluster_status\"","#   Cluster name: rabbit@mq-a-seoul","#   Running Nodes: [rabbit@mq-a-1, rabbit@mq-a-2, rabbit@mq-a-3]","","ssh mq-a \"rabbitmqctl list_queues name messages\"","#   orders.local    12840   <- 주문이 여기 쌓인다","","# ── Region B (버지니아) ──────────────────────────","ssh mq-b \"rabbitmqctl cluster_status\"","#   Cluster name: rabbit@mq-b-virginia","#   Running Nodes: [rabbit@mq-b-1, rabbit@mq-b-2]","","ssh mq-b \"rabbitmqctl list_queues name messages\"","#   (비어 있음) <- A 의 orders.local 이 보이지 않는다","","# ── 플러그인 활성화 (양쪽 모두) ──────────────────","#   두 도구 모두 플러그인. 쓰기 전에 켜야 한다.","ssh mq-a \"rabbitmq-plugins enable rabbitmq_shovel rabbitmq_shovel_management\"","ssh mq-a \"rabbitmq-plugins enable rabbitmq_federation rabbitmq_federation_management\"","ssh mq-b \"rabbitmq-plugins enable rabbitmq_federation rabbitmq_federation_management\"","","# ── 결론 ────────────────────────────────────────","#   • 리전 간 클러스터링은 답이 아니다 (강결합, 파티션 취약)","#   • 느슨한 연동: Shovel(push) 또는 Federation(pull)","#   • 다음 단계부터 두 방식을 차례로 본다"],
+    "shovel.config.sh": ["#!/usr/bin/env bash","# shovel.config.sh — Shovel 정적/동적 두 방식","#","# 핵심:","#   - Shovel worker 는 어느 노드에서든 돈다 (여기선 source 쪽 A)","#   - source 큐를 consume → destination(B)로 publish (push)","#   - ack_mode=on-confirm : B가 confirm 해야 A에서 삭제 (무손실)","#   - 동적(set_parameter) 이 운영 표준 — 재시작 불필요","","# ── 방식 1) 정적 Shovel: advanced.config 의 Erlang 항 (재시작 필요) ──","cat > /etc/rabbitmq/advanced.config <<'CONF'","[{rabbitmq_shovel, [{shovels, [{orders_to_b, [","  {source, [{protocol, amqp091}, {uris, [\"amqp://user:pass@mq-a:5672\"]},","            {queue, <<\"orders.local\">>}]},","  {destination, [{protocol, amqp091}, {uris, [\"amqp://user:pass@mq-b:5672\"]},","                 {publish_fields, [{exchange, <<\"orders.mirror\">>}]}]},","  {ack_mode, on_confirm}","]}]}]}].","CONF","","# ── 방식 2) 동적 Shovel: set_parameter (권장, 즉시 반영) ──","#   JSON 파라미터로 런타임에 추가. 지우면 즉시 중단.","rabbitmqctl set_parameter shovel orders_to_b \\","  '{\"src-protocol\":\"amqp091\",","    \"src-uri\":\"amqp://user:pass@mq-a:5672\",","    \"src-queue\":\"orders.local\",","    \"dest-protocol\":\"amqp091\",","    \"dest-uri\":\"amqp://user:pass@mq-b:5672\",","    \"dest-exchange\":\"orders.mirror\",","    \"ack-mode\":\"on-confirm\",","    \"src-delete-after\":\"never\"}'","","# ── 상태 확인 / 삭제 ────────────────────────────","rabbitmqctl shovel_status","#   orders_to_b  dynamic  running  {running, ...}","rabbitmqctl clear_parameter shovel orders_to_b   # 즉시 중단","","# ── 언제 쓰나 ───────────────────────────────────","#   ✓ 클라우드 마이그레이션 (큐 통째로 옮기기)","#   ✓ 특정 큐만 콕 집어 다른 브로커로 전달","#   ✓ src-delete-after=queue-length : 옮기고 자동 종료"],
+    "federation-upstream.sh": ["#!/usr/bin/env bash","# federation-upstream.sh — downstream(B)에서 실행한다","#","# 핵심 (실행 위치가 Shovel과 반대!):","#   - Federation 설정은 downstream(B)에 둔다","#   - B가 upstream(A) 에 연결을 열고 구독한다 (pull)","#   - B에 받을 곳(바인딩·소비자)이 있을 때만 흘러온다 (수요 기반)","","# ── 1) upstream 정의: A 를 가리킨다 (B에서 실행) ──","rabbitmqctl set_parameter federation-upstream region-a \\","  '{\"uri\":\"amqp://user:pass@mq-a:5672\",","    \"expires\":3600000,","    \"message-ttl\":600000,","    \"prefetch-count\":1000,","    \"ack-mode\":\"on-confirm\"}'","","# ── 2) 정책으로 어떤 exchange를 federate 할지 지정 ──","#    이름이 orders 로 시작하는 exchange 를 region-a 에 연결","rabbitmqctl set_policy --apply-to exchanges \\","  federate-orders \"^orders\" \\","  '{\"federation-upstream\":\"region-a\"}'","","# ── 3) 여러 upstream 묶기: upstream-set (선택) ──","#    멀티리전 팬인/팬아웃 시 여러 upstream 을 set 으로","rabbitmqctl set_parameter federation-upstream-set all-regions \\","  '[{\"upstream\":\"region-a\"},{\"upstream\":\"region-c\"}]'","","# ── 상태 확인 ───────────────────────────────────","rabbitmqctl list_parameters","ssh mq-b \"rabbitmqctl federation_status\"   # 그 노드의 링크만","#   exchange orders · upstream region-a · running   (출력 예시)","","# ── exchange vs queue federation ────────────────","#   • exchange federation : 발행을 리전으로 팬아웃 복제","#   • queue federation    : 한 논리 큐를 리전 소비자가 분담","#   • --apply-to queues 로 바꾸면 큐 federation"],
+    "policies.json": ["{","  \"_comment\": \"definitions export 중 policies · parameters 부분\",","","  \"policies\": [","    {","      \"name\": \"federate-orders\",","      \"vhost\": \"/\",","      \"pattern\": \"^orders\",","      \"apply-to\": \"exchanges\",","      \"priority\": 1,","      \"definition\": {","        \"federation-upstream-set\": \"all-regions\"","      }","    },","    {","      \"_note\": \"동적 Shovel은 policy가 아닌 parameter로 관리\",","      \"name\": \"archive-limits\",","      \"vhost\": \"/\",","      \"pattern\": \"^archive\\\\.\",","      \"apply-to\": \"queues\",","      \"priority\": 1,","      \"definition\": {","        \"max-length\": 100000","      }","    }","  ],","","  \"parameters\": [","    {","      \"component\": \"federation-upstream\",","      \"name\": \"region-a\",","      \"vhost\": \"/\",","      \"value\": {","        \"uri\": \"amqp://user:pass@mq-a:5672\",","        \"ack-mode\": \"on-confirm\",","        \"prefetch-count\": 1000","      }","    },","    {","      \"component\": \"shovel\",","      \"name\": \"orders_to_b\",","      \"vhost\": \"/\",","      \"value\": {","        \"src-uri\": \"amqp://user:pass@mq-a:5672\",","        \"src-queue\": \"orders.local\",","        \"dest-uri\": \"amqp://user:pass@mq-b:5672\",","        \"dest-exchange\": \"orders.mirror\",","        \"ack-mode\": \"on-confirm\"","      }","    }","  ]","}"],
+    "decision-guide.json": ["{","  \"_comment\": \"현장 선택 가이드 — 요구사항 → 도구 매핑\",","","  \"scenarios\": [","    {","      \"name\": \"멀티리전 상시 복제 / 분석 파이프라인\",","      \"choose\": \"Federation (exchange)\",","      \"why\": [","        \"받을 바인딩이 있을 때만 당겨 WAN 대역폭 절약\",","        \"리전마다 소비자를 자유롭게 추가/확장\",","        \"바인딩까지 전파돼 토폴로지 변경에 유연\"","      ],","      \"config\": { \"apply-to\": \"exchanges\", \"ack-mode\": \"on-confirm\" }","    },","    {","      \"name\": \"클라우드 마이그레이션 (온프렘 to AWS)\",","      \"choose\": \"Shovel (dynamic)\",","      \"why\": [","        \"기존 큐를 통째로 밀어 옮기기 좋음\",","        \"src-delete-after=queue-length 로 다 옮기면 자동 종료\",","        \"set_parameter 로 큐별로 콕 집어 실행/중단\"","      ],","      \"config\": { \"ack-mode\": \"on-confirm\", \"src-delete-after\": \"queue-length\" }","    },","    {","      \"name\": \"재해 복구 (Primary to Standby)\",","      \"choose\": \"Federation 또는 on-confirm Shovel\",","      \"why\": [","        \"지속 복제로 스탠바이를 최신 상태 유지\",","        \"무손실이 핵심 → ack-mode=on-confirm 필수\",","        \"장애 시 스탠바이 리전으로 소비자 전환\"","      ],","      \"config\": { \"ack-mode\": \"on-confirm\" }","    }","  ],","","  \"rule_of_thumb\": \"일회성/명시적이면 Shovel · 상시/토폴로지 인식이면 Federation\",","  \"gotchas\": [","    \"양쪽 플러그인 enable 확인\",","    \"ack-mode 기본값은 on-confirm · no-ack 로 바꾸면 유실 가능\",","    \"Federation 설정은 downstream, Shovel 은 아무 노드 (보통 source 쪽)\"","  ]","}"],
+  };
+
+  // 세계 좌표 도우미: t 는 화면 가로(왼쪽 A → 오른쪽 B), d 는 화면 깊이(위 → 아래)
+  const Q = (t, d) => [t + d, -t + d];
+  const q3 = (t, d, z = 8) => [t + d, -t + d, z];
+  const RB = ['#ffe6d3', '#ffc9a3', '#f4a56e']; // RabbitMQ 노드 (주황)
+  const SH = -45, FE = 25, ND = 120, AM = -10; // 줄: Shovel · Federation · 노드(앞줄) · 앱
+  const QT = [-200, -178, -156, -134, -112]; // orders.local 칸
+  const FT = [-150, -128, -106]; // upstream 쪽 federation 내부 큐
+  const BT = [140, 162, 184]; // B 의 orders.b 큐
+  const R = {
+    pub: [q3(-255, AM), q3(-255, SH), q3(-212, SH)],
+    pub2: [q3(-255, AM), q3(-255, FE), q3(-215, FE)],
+    sh: [q3(-112, SH), q3(90, SH)],
+    conf: [q3(90, SH), q3(-112, SH)],
+    fed: [q3(-106, FE), q3(75, FE)],
+    fconn: [q3(75, FE), q3(-106, FE)],
+    fq: [q3(105, FE), q3(140, FE)],
+    fc: [q3(184, FE), q3(214, FE)],
+    hb: [q3(-100, ND, 20), q3(150, ND, 20)],
+  };
+  const A = ['a1', 'a2', 'a3', 'labA'], B = ['b1', 'b2', 'labB'];
+  const BASE = [...A, ...B, 'wan', 'app', 'oq'];
+  const SHV = ['shovel', 'mirror', 'shl'];
+  const FED = ['upx', 'fq', 'bx', 'bind', 'bq', 'con', 'fel', 'pl2'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'RabbitMQ', topicId: 'rabbitmq', part: 'Part IV. Cluster · Mirror · Stream', id: 'IV-1-4', kick: 'Part IV. Cluster · Mirror · Stream · 챕터 4 / 4',
+      title: 'Federation vs Shovel', sub: 'WAN 너머 두 클러스터를 묶지 않고 잇는다. Shovel은 밀고, Federation은 당긴다.',
+      chips: ['중급'], back: '../index.html', old: '../part4/IV-1-4.html', next: './V-1-1.html',
+    },
+    hud: [
+      { k: 'backlog', label: 'A orders.local 대기', fmt: 'int' },
+      { k: 'recv', label: 'B 가 받은 메시지', fmt: 'int' },
+      { k: 'mode', label: '리전 간 연결', tone: (v) => (v === '끊김' ? 'bad' : '') },
+    ],
+    init: { backlog: 12840, recv: 0, mode: '없음' },
+    viewBox: [-490, -270, 920, 460],
+    boardPos: 'tr',
+    legend: [['#ffc9a3', 'RabbitMQ 노드'], ['#fde0a8', '메시지'], ['#a3e1d5', 'Shovel worker'], ['#d9ccf4', 'exchange · 링크 신호'], ['#c5e9b7', 'confirm']],
+    code: CODE,
+    learn: [['리전끼리 클러스터로 묶지 않는 이유', 1], ['Shovel: 밀어 보내기와 on-confirm', 3], ['Federation: 당겨 오기와 수요 기반', 7], ['상황별로 고르는 기준', 11]],
+
+    build(ctx) {
+      const { L, N, node, tag, spot, FLOW } = ctx;
+      const lg = (id, ...paths) => { const g = node(id, el('g', { class: 'n' }, L.link)); paths.forEach((p) => link(g, p.path || p, p.cls)); return g; };
+      lg('wan', { path: [Q(15, SH - 50), Q(15, ND + 40)], cls: 'dash' });
+      lg('shl', R.sh);
+      lg('fel', R.fed);
+      lg('bind', [Q(90, FE), Q(140, FE)]);
+      lg('pl2', [Q(-255, AM), Q(-255, FE), Q(-200, FE)]);
+      lg('pl1', [Q(-255, AM), Q(-255, SH), Q(-200, SH)]);
+
+      spot('shovel', Q(-60, SH), 40); spot('bx', Q(90, FE), 40); spot('oq', Q(-156, SH), 70); spot('wan', Q(15, ND), 50); spot('bind', Q(115, FE), 40);
+
+      // 두 리전의 노드: A 셋(서울), B 둘(버지니아)
+      const nodeAt = (id, t, name) => {
+        const [x, y] = Q(t, ND);
+        const s = node(id, server(L.node, { x: x - 20, y: y - 20, w: 40, d: 40, h: 30, tone: RB }));
+        faceText(s, { at: [x - 16, y + 20, 8], face: 'left', text: name, size: 10, fit: 36 });
+      };
+      nodeAt('a1', -200, 'mq-a-1'); nodeAt('a2', -150, 'mq-a-2'); nodeAt('a3', -100, 'mq-a-3');
+      nodeAt('b1', 150, 'mq-b-1'); nodeAt('b2', 200, 'mq-b-2');
+      const lab = (id, t, text) => { const g = node(id, el('g', { class: 'n' }, L.node)); label(g, { at: [...Q(t, ND + 42), 0], text, cls: 'halo' }); };
+      lab('labA', -150, 'Region A · 서울'); lab('labB', 150, 'Region B · 버지니아');
+      const wl = node('wanl', el('g', { class: 'n' }, L.node));
+      label(wl, { at: [...Q(15, SH - 52), 0], text: 'WAN', cls: 'mono halo', dy: -6 });
+
+      // 발행하는 앱
+      const [apx, apy] = Q(-255, AM);
+      const app = node('app', server(L.node, { x: apx - 18, y: apy - 18, w: 36, d: 36, h: 24, tone: 'mute' }));
+      faceText(app, { at: [apx - 14, apy + 18, 7], face: 'left', text: 'app', size: 10 });
+
+      // 큐 칸 묶음
+      const cubes = (id, ts, d) => {
+        const g = node(id, el('g', { class: 'n' }, L.node));
+        return ts.map((t) => { const [x, y] = Q(t, d); return box(g, { x: x - 9, y: y - 9, w: 18, d: 18, h: 14, tone: 'user' }); });
+      };
+      const oq = cubes('oq', QT, SH);
+      cubes('fq', FT, FE); cubes('bq', BT, FE);
+
+      // Shovel worker 와 B 의 받는 exchange
+      const xb = (id, t, d, tone, name, s = 42) => {
+        const [x, y] = Q(t, d);
+        const g = node(id, server(L.node, { x: x - s / 2, y: y - s / 2, w: s, d: s, h: 22, tone }));
+        faceText(g, { at: [x - s / 2 + 3, y + s / 2, 6], face: 'left', text: name, size: 10.5, fit: s - 4 });
+        return g;
+      };
+      xb('shovel', -60, SH, 'cache', 'shovel', 46);
+      xb('mirror', 90, SH, 'db', 'mirror');
+      xb('upx', -200, FE, 'db', 'orders');
+      xb('bx', 90, FE, 'db', 'orders');
+      node('con', pawn(L.node, { x: Q(225, FE)[0], y: Q(225, FE)[1], tone: 'app' }));
+
+      // 꼬리표
+      tag('aq', { at: q3(-156, SH, 14), text: 'orders.local · 12840', dx: -20, dy: 70, tone: 'mono' });
+      tag('bempty', { at: q3(150, ND, 30), text: 'B list_queues → 비어 있음', dx: -100, dy: -30, tone: 'mute' });
+      tag('nojoin', { at: q3(15, ND, 20), text: 'join_cluster ✗', dx: -60, dy: -60, hand: true, tone: 'bad' });
+      tag('part', { at: q3(15, FE, 0), text: '지연 · 끊김 → 파티션', dx: -40, dy: -70, tone: 'bad' });
+      tag('plugA', { at: q3(-100, ND, 30), text: 'shovel · federation 플러그인', dx: 90, dy: -20, tone: 'mono' });
+      tag('plugB', { at: q3(150, ND, 30), text: 'federation 플러그인', dx: -90, dy: -30, tone: 'mono' });
+      tag('push', { at: q3(-60, SH, 22), text: 'A에서 꺼내 B로 publish', dx: -40, dy: -90, tone: 'brand' });
+      tag('where', { at: q3(-60, SH + 18, 0), text: 'worker는 아무 노드 · 여기선 A', dx: -60, dy: 60, tone: 'mute' });
+      tag('mx', { at: q3(90, SH, 22), text: 'orders.mirror', dx: 20, dy: 60, tone: 'mono' });
+      tag('dyn', { at: q3(-60, SH, 22), text: 'set_parameter shovel orders_to_b', dx: -60, dy: -100, tone: 'mono brand' });
+      tag('static', { at: q3(-100, ND, 30), text: 'advanced.config · 재시작', dx: -40, dy: -70, tone: 'mono' });
+      tag('confirm', { at: q3(-112, SH, 14), text: 'B confirm 뒤에 A에서 삭제', dx: 40, dy: -90, tone: 'brand' });
+      tag('noack', { at: q3(15, SH, 8), text: 'no-ack면 전송 중 유실', dx: -40, dy: 70, hand: true, tone: 'bad' });
+      tag('qlen', { at: q3(-156, SH, 14), text: 'src-delete-after: queue-length', dx: 40, dy: 70, tone: 'mono' });
+      tag('done', { at: q3(-60, SH, 22), text: '다 옮기면 shovel 스스로 삭제', dx: -40, dy: -90, tone: 'brand' });
+      tag('down', { at: q3(90, FE, 22), text: '설정은 downstream(B)', dx: -170, dy: -100, tone: 'brand' });
+      tag('upq', { at: q3(-128, FE, 14), text: 'A 쪽에 생기는 내부 큐', dx: -40, dy: -60, tone: 'mono' });
+      tag('pull', { at: q3(15, FE, 8), text: 'B가 연결을 열고 구독', dx: 20, dy: 55, tone: 'mute' });
+      tag('nobind', { at: q3(115, FE, 0), text: '바인딩 없으면 안 당김', dx: -40, dy: 40, hand: true, tone: 'bad' });
+      tag('status', { at: q3(90, FE, 22), text: 'federation_status · running', dx: -190, dy: -100, tone: 'mono brand' });
+      tag('sset', { at: q3(-200, FE, 22), text: 'upstream-set all-regions', dx: 40, dy: -70, tone: 'mono' });
+      tag('defs', { at: q3(-60, SH, 22), text: 'definitions export에 함께 담김', dx: 0, dy: -100, tone: 'brand' });
+
+      Object.assign(FLOW, {
+        pub: { path: R.pub, rate: 0.8, speed: 140, tone: 'user' },
+        pub2: { path: R.pub2, rate: 0.8, speed: 140, tone: 'user' },
+        sh: { path: R.sh, rate: 1.1, speed: 170, tone: 'user', front: true },
+        fed: { path: R.fed, rate: 1.0, speed: 170, tone: 'user', front: true },
+        fq: { path: R.fq, rate: 1.0, speed: 120, tone: 'user' },
+        fc: { path: R.fc, rate: 1.0, speed: 120, tone: 'user' },
+        hb: { path: R.hb, rate: 1.2, speed: 160, tone: 'bad', size: 7, front: true },
+      });
+
+      // 매 프레임: A 대기 수 → orders.local 칸 수 (12840 을 다섯 칸으로)
+      let ln = -1;
+      return {
+        draw(v) {
+          const n = v.backlog <= 0.5 ? 0 : Math.min(5, Math.ceil((v.backlog / 12840) * 5));
+          if (n !== ln) { oq.forEach((c, k) => c.classList.toggle('off', k >= n)); ln = n; }
+        },
+        enter(step) { paint(N.shovel, (step.pt && step.pt.shovel) || 'cache'); },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '두 리전', title: '서울과 버지니아, 서로 모르는 두 클러스터',
+        body: ['서울(A)에는 노드 셋, 버지니아(B)에는 노드 둘인 클러스터가 따로 있습니다. 주문은 A의 <b>orders.local</b>에 쌓입니다.', 'B에서 list_queues를 돌리면 비어 있습니다. 큐는 자기 클러스터 안에서만 보이기 때문입니다. B의 분석 서비스도 이 주문을 받아야 합니다.'],
+        code: ['cluster-status.sh', 9, 23, [10, 14, 15, 22, 23]],
+        v: { backlog: 12840, recv: 0, mode: '없음' }, show: [...BASE, 'pl1'], tags: ['aq', 'bempty'], spot: 'oq', flows: ['pub'],
+        board: { h: 'cluster_status', l: 'A  mq-a-1 · mq-a-2 · mq-a-3\nB  mq-b-1 · mq-b-2\n<span class="bad">서로 모름</span>' } },
+      { g: '주의', nm: 'WAN 클러스터링', title: '두 리전을 한 클러스터로 묶으면 안 된다',
+        body: ['가장 쉬워 보이는 답은 B 노드를 A 클러스터에 join_cluster로 붙이는 것입니다. 하지만 클러스터 노드는 서로 낮은 지연과 끊기지 않는 연결을 전제로 합니다.', 'WAN에서는 지연과 순단이 흔하고, 그때마다 <b>네트워크 파티션</b>이 납니다. 리전 사이는 묶지 말고 느슨하게 잇습니다.'],
+        call: ['주의', '리전 간 연동은 클러스터링이 아니라 Shovel(push)이나 Federation(pull)으로 합니다.'],
+        code: ['cluster-status.sh', 1, 7, [5, 6, 7]],
+        v: { backlog: 12840, recv: 0, mode: '끊김' }, show: [...BASE, 'pl1', 'wanl'], tags: ['nojoin', 'part'], spot: 'wan', flows: ['hb'],
+        board: { h: '결론', l: '리전 간 클러스터링  <span class="bad">✗</span>\nShovel      push\nFederation  pull' } },
+      { g: '해법', nm: '플러그인', title: '두 도구 모두 플러그인을 켜야 한다',
+        body: ['Shovel과 Federation은 RabbitMQ에 들어 있지만 기본으로 꺼져 있습니다. rabbitmq-plugins enable로 켭니다.', '이 예제는 A에 <b>shovel</b>과 federation을, B에 federation을 켭니다. 관리 UI에서 상태를 보려면 _management 플러그인도 함께 켭니다.'],
+        code: ['cluster-status.sh', 25, 29, [27, 28, 29]],
+        v: { backlog: 12840, recv: 0, mode: '없음' }, show: [...BASE, 'pl1', 'wanl'], tags: ['plugA', 'plugB'], spot: null, flows: ['pub'],
+        board: { h: 'rabbitmq-plugins enable', l: 'A  rabbitmq_shovel\n   rabbitmq_federation\nB  rabbitmq_federation' } },
+      { g: '원리', nm: 'Shovel은 민다', title: 'Shovel은 A에서 꺼내 B로 다시 보낸다',
+        body: ['Shovel은 브로커 안에서 도는 작은 클라이언트입니다. source 큐(orders.local)에서 메시지를 consume 하고, destination(B)의 <b>orders.mirror</b>로 publish 합니다.', 'worker는 클러스터의 아무 노드에서나 돌 수 있고, 이 예제는 A에 둡니다. 큐 하나를 콕 집어 다른 브로커로 밀어내는 push 방식입니다.'],
+        code: ['shovel.config.sh', 1, 8, [5, 6]],
+        v: { backlog: 12840, recv: 0, mode: 'Shovel · push' }, show: [...BASE, 'pl1', 'wanl', ...SHV], tags: ['push', 'where', 'mx'], spot: 'shovel', flows: ['pub', 'sh'],
+        board: { h: 'Shovel', l: 'source       A orders.local\ndestination  B orders.mirror\n방향         <span class="hi">push</span>' },
+        run: async (api) => { await api.wait(800); api.set({ recv: 40 }, 6000); } },
+      { g: '해법', nm: '정적 vs 동적', title: '설정 파일로 둘지, 실행 중에 넣을지',
+        body: ['정적 Shovel은 advanced.config에 Erlang 항으로 적습니다. rabbitmq.conf에는 넣을 수 없고, 바꾸려면 노드를 재시작해야 합니다.', '동적 Shovel은 <b>set_parameter</b>로 실행 중에 넣고, clear_parameter로 바로 멈춥니다. 운영에서는 동적이 표준입니다.'],
+        code: ['shovel.config.sh', 10, 36, [10, 11, 23, 34, 36]],
+        v: { backlog: 12840, recv: 40, mode: 'Shovel · push' }, show: [...BASE, 'pl1', 'wanl', ...SHV], tags: ['static', 'dyn'], spot: null, flows: ['pub', 'sh'],
+        board: { h: '두 방식', head: true, rows: [['', '정적', '동적'], ['어디에', 'advanced.config', 'set_parameter'], ['반영', '재시작', '즉시'], ['멈춤', '빼고 재시작', 'clear_parameter']] } },
+      { g: '주의', nm: 'on-confirm', title: 'B가 확인해야 A에서 지운다',
+        body: ['ack-mode가 <b>on-confirm</b>이면 Shovel은 B의 publisher confirm을 받은 뒤에야 A에 ack를 보냅니다. 그 전에는 A가 메시지를 지우지 않습니다.', '기본값이 on-confirm입니다. no-ack로 바꾸면 빠르지만, WAN이 끊기는 순간 날아가던 메시지는 잃습니다.'],
+        call: ['핵심', '무손실이 필요하면 on-confirm을 그대로 둡니다. 끊겨도 A에 남은 것은 다시 보냅니다.'],
+        code: ['shovel.config.sh', 21, 31, [30, 31]],
+        v: { backlog: 12840, recv: 40, mode: 'Shovel · push' }, show: [...BASE, 'wanl', ...SHV], tags: ['confirm', 'noack'], spot: null, flows: [],
+        board: { h: 'on-confirm 한 바퀴', l: '1) A에서 consume\n2) B로 publish\n3) B confirm\n4) 그제야 A에 ack → 삭제' },
+        run: async (api) => {
+          for (let i = 0; i < 2; i++) {
+            await api.wait(400);
+            await api.shoot({ path: R.sh, tone: 'user', speed: 220 }); if (!api.alive()) return;
+            api.set({ recv: 41 + i }, 200);
+            await api.shoot({ path: R.conf, tone: 'ok', speed: 260 }); if (!api.alive()) return;
+            api.set({ backlog: 12839 - i }, 200); api.burst(q3(-112, SH, 14), 'ok');
+          }
+        } },
+      { g: '결과', nm: '옮기고 끝', title: '마이그레이션은 옮긴 뒤 스스로 멈춘다',
+        body: ['클라우드로 이사할 때는 src-delete-after를 <b>queue-length</b>로 줍니다. Shovel은 시작할 때의 큐 길이만큼만 옮긴 뒤 스스로 지워집니다.', '큐 하나를 통째로 옮기거나, 특정 큐만 골라 다른 브로커로 넘길 때가 Shovel의 자리입니다.'],
+        code: ['shovel.config.sh', 38, 41, [39, 40, 41]],
+        v: { backlog: 12838, recv: 42, mode: 'Shovel · push' }, show: [...BASE, 'wanl', ...SHV], tags: ['qlen', 'done'], spot: 'oq', flows: ['sh'],
+        board: { h: 'src-delete-after', l: 'never         계속 옮김\nqueue-length  시작 때 길이만큼\n숫자          그 개수만큼' },
+        run: async (api) => {
+          await api.wait(500);
+          api.set({ backlog: 0, recv: 12880 }, 4500);
+          await api.wait(4800); if (!api.alive()) return;
+          api.flow('sh', false); api.paint('shovel', 'mute'); api.burst(q3(-60, SH, 22), 'ok');
+          api.set({ mode: '없음' }, 0);
+        } },
+      { g: '원리', nm: 'Federation은 당긴다', title: 'Federation은 B가 A에 붙어 당겨 온다',
+        body: ['Federation은 방향이 반대입니다. 설정을 <b>downstream(B)</b>에 둡니다. B에 upstream(A)을 정의하고, 정책으로 이름이 orders로 시작하는 exchange를 federate 합니다.', 'B가 A에 연결을 열면 A 쪽에 내부 큐가 생겨 A의 orders exchange에 묶입니다. B는 그 큐를 구독해 메시지를 자기 orders exchange로 다시 발행합니다.'],
+        code: ['federation-upstream.sh', 1, 21, [5, 6, 10, 19, 21]],
+        v: { backlog: 0, recv: 0, mode: 'Federation · pull' }, hudOff: ['backlog'], show: [...A, ...B, 'wan', 'wanl', 'app', ...FED], tags: ['down', 'upq', 'pull'], spot: 'bx', flows: ['pub2', 'fed', 'fq', 'fc'],
+        board: { h: 'B에서 실행', l: 'federation-upstream  region-a\npolicy  ^orders → region-a\n방향    <span class="hi">pull</span>' },
+        run: async (api) => {
+          await api.shoot({ path: R.fconn, tone: 'db', speed: 260 }); if (!api.alive()) return;
+          api.set({ recv: 60 }, 5000);
+        } },
+      { g: '원리', nm: '수요 기반', title: '받을 곳이 있어야 흘러온다',
+        body: ['Federation은 B에 받을 곳이 있을 때만 당깁니다. B의 orders exchange에 걸린 바인딩이 사라지면, A 쪽 내부 큐에도 그 바인딩이 빠져 메시지가 WAN을 건너지 않습니다.', '바인딩이 다시 생기면 그 뒤로 발행된 것부터 흐릅니다. 쓸데없이 WAN 대역폭을 쓰지 않는 <b>수요 기반</b> 복제입니다.'],
+        call: ['핵심', 'Shovel은 큐를 통째로 밀고, Federation은 받는 쪽이 원하는 만큼만 당깁니다.'],
+        code: ['federation-upstream.sh', 4, 7, [7]],
+        v: { backlog: 0, recv: 60, mode: 'Federation · pull' }, hudOff: ['backlog'], show: [...A, ...B, 'wan', 'wanl', 'app', ...FED], tags: ['nobind'], spot: 'bind', flows: ['pub2', 'fed', 'fq', 'fc'],
+        board: { h: '바인딩', l: '있음  → 당김\n없음  → <span class="bad">안 당김</span>\n다시  → 그 뒤 발행분부터' },
+        run: async (api) => {
+          await api.wait(1500);
+          api.node('bind', false); api.flow('fed', false); api.flow('fq', false); api.flow('fc', false);
+          await api.wait(3500); if (!api.alive()) return;
+          api.node('bind', true); api.flow('fed'); api.flow('fq'); api.flow('fc');
+        } },
+      { g: '해법', nm: '상태 확인', title: '링크가 살아 있는지 확인한다',
+        body: ['여러 upstream은 upstream-set으로 묶어 한 정책에 겁니다. 리전이 셋 이상일 때 팬인, 팬아웃에 씁니다.', '링크 상태는 <b>federation_status</b>로 봅니다. 그 노드의 링크만 보여 주니 노드마다 확인합니다. Shovel은 shovel_status로 봅니다. 정책을 --apply-to queues로 바꾸면 큐 federation이 되어, 리전 소비자가 한 논리 큐를 나눠 씁니다.'],
+        code: ['federation-upstream.sh', 23, 36, [25, 30, 34, 35]],
+        v: { backlog: 0, recv: 60, mode: 'Federation · pull' }, hudOff: ['backlog'], show: [...A, ...B, 'wan', 'wanl', 'app', ...FED], tags: ['status', 'sset'], spot: null, flows: ['pub2', 'fed', 'fq', 'fc'],
+        board: { h: 'exchange vs queue', head: true, rows: [['', '하는 일'], ['exchange', '발행을 리전으로 팬아웃 복제'], ['queue', '한 논리 큐를 리전이 분담']] } },
+      { g: '해법', nm: 'definitions', title: '설정은 definitions로 남긴다',
+        body: ['Federation upstream과 동적 Shovel은 둘 다 parameter이고, federate 대상은 policy입니다. definitions export에 이 셋이 함께 담깁니다.', '그래서 새 클러스터를 세울 때 <b>definitions import</b> 한 번으로 리전 간 연결까지 되살릴 수 있습니다. 비밀번호가 든 URI는 따로 관리합니다.'],
+        code: ['policies.json', 1, 52, [6, 12, 30, 40]],
+        v: { backlog: 0, recv: 60, mode: 'Federation · pull' }, hudOff: ['backlog'], show: [...A, ...B, 'wan', 'wanl', 'app', ...FED, 'shovel', 'mirror', 'shl'], tags: ['defs'], spot: null, flows: ['pub2', 'fed', 'fq', 'fc'],
+        board: { h: 'definitions export', l: 'policies    federate-orders\nparameters  federation-upstream\n            shovel' } },
+      { g: '정리', nm: '고르는 기준', title: '한 번 옮기면 Shovel, 늘 잇는다면 Federation',
+        body: ['클라우드 이사처럼 한 번에 명시적으로 옮기는 일은 <b>Shovel</b>이 맞습니다. 리전마다 소비자를 붙였다 떼는 상시 복제는 Federation이 맞습니다.', '재해 복구용 스탠바이는 둘 다 쓸 수 있습니다. 어느 쪽이든 ack-mode는 on-confirm으로 두고, 플러그인이 양쪽에 켜져 있는지 확인합니다.'],
+        call: ['정리', '리전은 묶지 않고 잇습니다. 밀어 보낼지(Shovel), 받는 쪽이 당길지(Federation)를 고릅니다.'],
+        code: ['decision-guide.json', 37, 42, [37, 40, 41]],
+        v: { backlog: 0, recv: 60, mode: '없음' }, hudOff: ['backlog'], show: [...A, ...B, 'wan', 'wanl', 'app', ...FED, 'shovel', 'mirror', 'shl'], tags: [], spot: null, flows: ['pub2', 'fed', 'sh'],
+        boardPos: 'tl', board: { h: '고르는 기준', head: true, rows: [['', 'Shovel', 'Federation'], ['방향', 'push', 'pull'], ['설정 위치', '아무 노드', 'downstream'], ['단위', '큐 하나', 'exchange · 큐'], ['맞는 일', '이사 · 일회성', '상시 복제']] } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

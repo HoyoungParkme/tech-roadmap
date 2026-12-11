@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quorum Queue · RabbitMQ</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* RabbitMQ IV-1-2. Quorum Queue — Raft 로그를 세 노드가 나눠 쓰고, 과반이 쓰면 커밋한다 */
+(() => {
+  const { el, box, server, link, faceText, paint } = ISO;
+
+  // 기존 챕터의 코드 (rabbitmq/part4/IV-1-2.html). 사실과 다른 줄만 그 자리에서 고쳤다:
+  //  mirror_deprecated.sh 14·17, quorum_status.sh 22–25
+  const CODE = {
+    'mirror_deprecated.sh': ['#!/usr/bin/env bash','# mirror_deprecated.sh — 옛 Classic Mirrored Queue 설정 (참고용, 신규 금지)','#','# 핵심:','#   - ha-mode 정책으로 미러 개수를 지정하던 방식','#   - 복제 규약이 느슨 → split-brain 시 유실/불일치','#   - 2021년 deprecated, 4.0 에서 제거됨','','# ── 옛 방식: HA 정책으로 모든 큐를 3중 미러 ──────────','rabbitmqctl set_policy ha-all "^orders\\." \\','  "{\\"ha-mode\\":\\"exactly\\",\\"ha-params\\":3,\\"ha-sync-mode\\":\\"automatic\\"}" \\','  --apply-to queues','','# ── 4.x 에서 확인하면: 정책은 붙어 있어도 미러는 없다 ──','rabbitmqctl list_queues name type policy','#  name          type      policy','#  orders.queue  classic   ha-all   <-- ha-* 키는 효과 없음 (사본 1개)','','# ── 권장 이전 경로 ─────────────────────────────────','#   1) 새 Quorum Queue 를 다른 이름으로 선언','#   2) shovel 플러그인으로 메시지 이전','#   3) 프로듀서/컨슈머를 새 큐로 전환','#   4) 옛 mirrored queue 삭제','#','# 다음 Step: x-queue-type=quorum 으로 큐를 선언한다'],
+    'declare_quorum.py': ['"""','declare_quorum.py — Quorum Queue 선언 (pika)','','핵심:','  - arguments 에 x-queue-type=quorum 만 주면 Quorum Queue','  - RabbitMQ 가 replica 배치 + 리더 선출을 자동 처리','  - durable=True 필수 (Quorum 은 항상 디스크 기반)','"""','import pika','','# ── 1. 연결 / 채널 ─────────────────────────────','connection = pika.BlockingConnection(','    pika.ConnectionParameters(host="localhost", port=5672)',')','channel = connection.channel()','','# ── 2. Quorum Queue 선언 ───────────────────────','#    x-queue-type=quorum 이 유일한 필수 인자','channel.queue_declare(','    queue="orders.quorum",','    durable=True,                 # Quorum 은 반드시 durable','    arguments={','        "x-queue-type": "quorum",           # ← 핵심','        "x-quorum-initial-group-size": 3,   # replica 개수(홀수)','        "x-delivery-limit": 5,              # poison 재배달 상한(Step 5)','        "x-dead-letter-exchange": "dlx.exchange",  # 상한 초과분 보관','    },',')','','# ── 3. Exchange 바인딩 ─────────────────────────','channel.exchange_declare("orders", exchange_type="direct", durable=True)','channel.queue_bind("orders.quorum", "orders", routing_key="order.created")','','print("quorum queue 선언 완료 — 리더 1 + 팔로워 2")','connection.close()','','# ── 주의 ────────────────────────────────────────','#   • Quorum Queue 는 non-durable / auto-delete 불가','#   • exclusive 큐도 불가 (priority 는 4.0+, message TTL 은 3.10+ 지원)','#   • 그 대신 데이터 안정성을 최우선으로 보장'],
+    'QuorumProducer.java': ['/*',' * QuorumProducer.java — Quorum Queue 안전 발행 (publisher confirms)',' *',' * 핵심:',' *   - confirmSelect() 로 publisher confirm 활성화',' *   - 리더가 과반수 복제 완료 시에만 confirm 이 돌아온다',' *   - waitForConfirmsOrDie 로 커밋 보장 후 다음 진행',' */','import com.rabbitmq.client.Channel;','import com.rabbitmq.client.Connection;','import com.rabbitmq.client.ConnectionFactory;','import com.rabbitmq.client.MessageProperties;','import java.util.Map;','','public class QuorumProducer {','    public static void main(String[] args) throws Exception {','        ConnectionFactory factory = new ConnectionFactory();','        factory.setHost("localhost");','','        try (Connection conn = factory.newConnection();','             Channel ch = conn.createChannel()) {','','            // 1) Quorum Queue 선언 (멱등 — 이미 있으면 통과)','            Map<String, Object> qArgs = Map.of(','                "x-queue-type", "quorum", "x-quorum-initial-group-size", 3,','                "x-delivery-limit", 5, "x-dead-letter-exchange", "dlx.exchange");','            ch.queueDeclare("orders.quorum", true, false, false, qArgs);','            ch.queueBind("orders.quorum", "orders", "order.created");','','            // 2) publisher confirms 활성화','            ch.confirmSelect();','','            // 3) 영속 메시지 발행 (deliveryMode=2)','            byte[] body = "{\\"orderId\\":42}".getBytes();','            ch.basicPublish("orders", "order.created",','                MessageProperties.PERSISTENT_TEXT_PLAIN, body);','','            // 4) 과반수 복제 커밋을 기다림 — 실패 시 예외','            ch.waitForConfirmsOrDie(5_000);','            System.out.println("committed: 과반수 복제 확인 완료");','        }','    }','}','','/* 팁: 대량 발행은 basicPublish 를 모아 두고 waitForConfirms 를','   배치로 호출하면 throughput 이 크게 오른다. */'],
+    'quorum_status.sh': ['#!/usr/bin/env bash','# quorum_status.sh — Quorum Queue 상태·리더 조회 (운영)','#','# 핵심:','#   - 리더가 어느 노드인지, 팔로워가 붙어 있는지 확인','#   - 리더 장애 시 leader 컬럼이 바뀌는 것을 관찰','','# ── 1. Quorum Queue 상태 요약 ──────────────────────','rabbitmqctl list_queues name type leader members online','#  name           type    leader        members              online','#  orders.quorum  quorum  rabbit@node1  [node1,node2,node3]  3','','# ── 2. node1(리더) 를 강제 중지해 장애 시뮬레이션 ────','rabbitmqctl -n rabbit@node1 stop_app','','# ── 3. 재조회: 리더가 node2 로 바뀐다 ───────────────','rabbitmqctl list_queues name type leader online','#  name           type    leader        online','#  orders.quorum  quorum  rabbit@node2  2   <-- 자동 재선출','','# ── 4. 상세 진단 (Raft 멤버 상태) ──────────────────','rabbitmq-queues quorum_status orders.quorum','#  Node Name     Raft State  Term   (표 출력 발췌 · 예시)','#  rabbit@node2  leader      2','#  rabbit@node3  follower    2      ← node1 은 응답 없음','','# ── 5. node1 복구 → 자동 재합류 + 로그 동기화 ───────','rabbitmqctl -n rabbit@node1 start_app','#  node1 은 follower 로 재합류하여 밀린 로그를 따라잡는다'],
+    'poison_handling.py': ['"""','poison_handling.py — Quorum Queue 컨슈머 + poison message 처리','','핵심:','  - x-delivery-limit 초과 메시지는 자동으로 큐에서 빠진다','  - DLX 를 함께 걸면 초과분을 dead letter 로 보관/분석','  - x-delivery-count 헤더로 몇 번 재배달됐는지 추적 가능','"""','import json','import pika','','connection = pika.BlockingConnection(','    pika.ConnectionParameters(host="localhost", port=5672)',')','channel = connection.channel()','','# ── Quorum Queue + delivery-limit + DLX ─────────','channel.queue_declare(','    queue="orders.quorum",','    durable=True,','    arguments={','        "x-queue-type": "quorum", "x-quorum-initial-group-size": 3,','        "x-delivery-limit": 5,                    # 5회 초과 → 큐에서 제거','        "x-dead-letter-exchange": "dlx.exchange", # 초과분 보관','    },',')','','','def handle_order(ch, method, properties, body):','    """주문 처리 — 실패 시 nack. delivery-limit 이 무한 재시도를 막는다','','    Args:','        ch: 채널','        method: delivery_tag / redelivered 포함','        properties: headers 의 x-delivery-count = 재배달 횟수','        body: bytes 페이로드','    """','    deaths = (properties.headers or {}).get("x-delivery-count", 0)','    try:','        order = json.loads(body)','        process_payment(order)','        ch.basic_ack(delivery_tag=method.delivery_tag)','    except Exception as e:','        # requeue=True 여도 delivery-limit 초과분은 DLX 로 빠진다','        print(f"[nack] count={deaths} err={e}")','        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)','','','channel.basic_qos(prefetch_count=20)','channel.basic_consume(queue="orders.quorum", on_message_callback=handle_order)','channel.start_consuming()','','# ── Classic vs Quorum 선택 기준 ─────────────────','#   Classic : 처리량 최우선, 유실 허용(로그/메트릭성)','#   Quorum  : 유실 치명적(결제/주문), 홀수 노드, 디스크 복제'],
+  };
+
+  // 세계 좌표: 노드 셋이 x 방향으로, 프로듀서는 왼쪽 위, 컨슈머·DLX 는 node2 앞
+  const LEAD = ['#ffe6d3', '#ffc9a3', '#f4a56e']; // 리더 (짙은 주황)
+  const FOLL = ['#fff4ec', '#ffe4d1', '#f8cfae']; // 팔로워 (옅은 주황)
+  const NX = { n1: 180, n2: 350, n3: 520 }, NY = -80, HW = 35, NH = 46;
+  const PX = -70; // 프로듀서 중심 x
+  const CON = { x: 315, y: 30, w: 60, d: 50 }, DLX = { x: 440, y: 30, w: 50, d: 50 };
+  const R = {
+    pub: [[PX + 30, NY], [NX.n1 - HW, NY]],
+    r12: [[NX.n1 + HW, NY], [NX.n2 - HW, NY]],
+    r21: [[NX.n2 - HW, NY], [NX.n1 + HW, NY]],
+    r23: [[NX.n2 + HW, NY], [NX.n3 - HW, NY]],
+    r13: [[NX.n1, NY - HW], [NX.n1, -160], [NX.n3, -160], [NX.n3, NY - HW]],
+    deliver: [[NX.n2, NY + HW], [NX.n2, CON.y]],
+    nack: [[NX.n2, CON.y], [NX.n2, NY + HW]],
+    dlx: [[NX.n2 + HW, NY + 20], [DLX.x + 25, NY + 20], [DLX.x + 25, DLX.y]],
+  };
+  const NODES = ['n1', 'n2', 'n3'];
+  const BASE = ['n1', 'n2', 'n3', 'prod', 'links'];
+  const Q = [...BASE, 'log1', 'log2', 'log3'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'RabbitMQ', topicId: 'rabbitmq', part: 'Part IV. Cluster · Mirror · Stream', id: 'IV-1-2', kick: 'Part IV. Cluster · Mirror · Stream · 챕터 2 / 4',
+      title: 'Quorum Queue', sub: '세 노드가 같은 로그를 쓰고, 과반이 받아 적으면 커밋한다.',
+      chips: ['중급'], back: '../index.html', old: '../part4/IV-1-2.html', next: './IV-1-3.html',
+    },
+    hud: [
+      { k: 'online', label: '온라인 멤버', fmt: (v) => Math.round(v) + '<small>/ 3</small>', tone: (v) => (v < 3 ? 'bad' : '') },
+      { k: 'leader', label: '리더', tone: (v) => (v === '선출 중' ? 'bad' : '') },
+      { k: 'term', label: 'term', fmt: 'int' },
+      { k: 'commit', label: '커밋된 idx', fmt: 'int' },
+    ],
+    init: { online: null, leader: null, term: null, commit: null },
+    viewBox: [-240, -150, 940, 450],
+    boardPos: 'bl',
+    legend: [['#ffc9a3', '리더'], ['#ffe4d1', '팔로워'], ['#c5e9b7', '커밋된 로그'], ['#fde0a8', '쓰기만 한 로그 · 메시지'], ['#f8bdbd', '장애 · DLX']],
+    code: CODE,
+    learn: [['미러링이 사라진 이유와 이전 경로', 1], ['quorum 큐 선언과 제약', 3], ['과반 복제로 커밋되는 과정', 5], ['리더 재선출과 delivery-limit', 9]],
+
+    build(ctx) {
+      const { L, N, node, tag, spot, FLOW } = ctx;
+      // 연결선 (노드 사이 · 프로듀서)
+      const lk = node('links', el('g', { class: 'n' }, L.link));
+      link(lk, R.pub); link(lk, R.r12); link(lk, R.r23); link(lk, R.r13);
+      const ck = node('conLinks', el('g', { class: 'n' }, L.link));
+      link(ck, R.deliver); link(ck, R.dlx);
+
+      spot('n1', [NX.n1, NY], 62); spot('n2', [NX.n2, NY], 62); spot('n3', [NX.n3, NY], 62); spot('prod', [PX, NY], 50); spot('con', [CON.x + 30, CON.y + 25], 52);
+
+      // 프로듀서
+      const prod = node('prod', server(L.node, { x: PX - 25, y: NY - 25, w: 50, d: 50, h: 32, tone: 'app' }));
+      faceText(prod, { at: [PX - 21, NY + 25, 10], face: 'left', text: 'app', size: 12 });
+
+      // 노드 셋 + 로그 칸(idx 1~5, 앞쪽 절반) + 옛 classic 큐(뒤쪽 절반)
+      const cells = {};
+      NODES.forEach((k, i) => {
+        const X = NX[k];
+        const s = node(k, server(L.node, { x: X - HW, y: NY - HW, w: 2 * HW, d: 2 * HW, h: NH, tone: FOLL }));
+        faceText(s, { at: [X - HW + 8, NY + HW, 12], face: 'left', text: 'node' + (i + 1), size: 12 });
+        const g = node('log' + (i + 1), el('g', { class: 'n' }, L.node));
+        cells[k] = [];
+        for (let c = 0; c < 5; c++) cells[k].push(box(g, { x: X - 31 + c * 13, y: NY + 2, w: 11, d: 28, h: 8, z: NH, tone: 'ok', noShadow: true }));
+        if (i === 0) {
+          const cq = node('classic', el('g', { class: 'n' }, L.node));
+          for (let c = 0; c < 4; c++) box(cq, { x: X - 30 + c * 15, y: NY - 30, w: 12, d: 12, h: 12, z: NH, tone: 'user', noShadow: true });
+        } else {
+          const gm = node('mirror' + (i + 1), el('g', { class: 'n' }, L.node));
+          for (let c = 0; c < 4; c++) box(gm, { x: X - 30 + c * 15, y: NY - 30, w: 12, d: 12, h: 12, z: NH, dash: true });
+        }
+      });
+
+      // 컨슈머 · DLX
+      const con = node('con', server(L.node, { x: CON.x, y: CON.y, ...{ w: CON.w, d: CON.d }, h: 32, tone: 'app' }));
+      faceText(con, { at: [CON.x + 6, CON.y + CON.d, 10], face: 'left', text: 'consumer', size: 10 });
+      const dl = node('dlx', box(L.node, { x: DLX.x, y: DLX.y, w: DLX.w, d: DLX.d, h: 26, tone: 'bad' }));
+      faceText(dl, { at: [DLX.x + 6, DLX.y + DLX.d, 8], face: 'left', text: 'DLX', size: 11 });
+
+      // 꼬리표
+      tag('ha', { at: [NX.n2, NY - 20, NH + 12], text: 'ha-mode=exactly · ha-params=3', dx: 30, dy: -90, tone: 'mono' });
+      tag('gone', { at: [NX.n3, NY - 20, NH + 12], text: '4.0에서 제거 · ha-* 키 무효', dx: 40, dy: -60, tone: 'bad' });
+      tag('one', { at: [NX.n1, NY - 25, NH + 12], text: '실제 사본은 1개', dx: -40, dy: -100, hand: true, tone: 'bad' });
+      tag('blue', { at: [NX.n2, NY + 15, NH + 8], text: '새 이름으로 quorum 선언 → 옮기고 → 전환', dx: 30, dy: -100, tone: 'brand' });
+      tag('qtype', { at: [NX.n1, NY + 15, NH + 8], text: 'x-queue-type: quorum', dx: -100, dy: -60, tone: 'mono brand' });
+      tag('L1', { at: [NX.n1, NY, NH], text: 'leader', dx: 0, dy: -96, tone: 'brand' });
+      tag('L2', { at: [NX.n2, NY, NH], text: 'leader · term 2', dx: 0, dy: -96, tone: 'brand' });
+      tag('F', { at: [NX.n3, NY, NH], text: 'follower', dx: 0, dy: -86, tone: 'mute' });
+      tag('size', { at: [NX.n3, NY, NH], text: '3 replicas · 과반 2', dx: 90, dy: -40 });
+      tag('limits', { at: [NX.n2, NY + HW, 0], text: 'non-durable · exclusive 불가', dx: -30, dy: 70, tone: 'bad' });
+      tag('idx5', { at: [NX.n1 + 21, NY + 16, NH + 8], text: 'idx 5', dx: 10, dy: -60, tone: 'mono' });
+      tag('confirm', { at: [PX, NY + 25, 16], text: 'confirmSelect()', dx: -70, dy: 50, tone: 'mono' });
+      tag('maj', { at: [NX.n2 + 21, NY + 16, NH + 8], text: '2/3 → 커밋', dx: 10, dy: -70, hand: true, tone: 'brand' });
+      tag('slow', { at: [NX.n3 + 21, NY + 16, NH + 8], text: '늦어도 괜찮음', dx: 60, dy: -50, tone: 'mute' });
+      tag('down', { at: [NX.n1, NY, NH], text: 'node1 DOWN', dx: -40, dy: -90, tone: 'bad' });
+      tag('cand', { at: [NX.n2, NY, NH], text: 'election timeout → candidate', dx: 20, dy: -96, tone: 'mono' });
+      tag('keep', { at: [NX.n2 + 21, NY + 16, NH + 8], text: 'idx 5 그대로', dx: 70, dy: -40, tone: 'brand' });
+      tag('catch', { at: [NX.n1 + 21, NY + 16, NH + 8], text: '밀린 로그 따라잡기', dx: -110, dy: -50, tone: 'brand' });
+      tag('count', { at: [CON.x + 30, CON.y + 25, 32], text: 'x-delivery-count 0', dx: -130, dy: 50, tone: 'mono' });
+      tag('limit', { at: [NX.n2, NY, NH], text: 'x-delivery-limit 5', dx: -90, dy: -110, tone: 'mono' });
+      tag('dead', { at: [DLX.x + DLX.w, DLX.y + 25, 13], text: '한도 초과 → DLX', dx: 90, dy: 16, tone: 'bad' });
+
+      Object.assign(FLOW, {
+        pub: { path: R.pub, rate: 0.7, speed: 220, tone: 'user', back: true, backTone: 'ok' },
+        hb12: { path: R.r12, rate: 0.6, speed: 120, tone: 'mute', size: 7 },
+        hb13: { path: R.r13, rate: 0.5, speed: 200, tone: 'mute', size: 7 },
+        hb21: { path: R.r21, rate: 0.6, speed: 120, tone: 'mute', size: 7 },
+        hb23: { path: R.r23, rate: 0.6, speed: 120, tone: 'mute', size: 7 },
+        rep12: { path: R.r12, rate: 0.8, speed: 140, tone: 'user', back: true, backTone: 'ok' },
+        rep13: { path: R.r13, rate: 0.6, speed: 220, tone: 'user', back: true, backTone: 'ok' },
+        rep21: { path: R.r21, rate: 0.8, speed: 140, tone: 'user', back: true, backTone: 'ok' },
+        rep23: { path: R.r23, rate: 0.8, speed: 140, tone: 'user', back: true, backTone: 'ok' },
+        ack: { path: R.deliver, rate: 0.8, speed: 140, tone: 'user', back: true, backTone: 'ok' },
+      });
+
+      // 단계 상태: st = { n1: 'L'|'F'|'D', ... }, c5 = { n1: 'ok'|'user'|null, ... }
+      const TONE = { L: LEAD, F: FOLL, D: 'bad' };
+      const setCell = (k, tone) => { const c = cells[k][4]; c.classList.toggle('off', !tone); if (tone) paint(c, tone); };
+      const setNode = (k, st) => { paint(N[k], TONE[st] || FOLL); cells[k].slice(0, 4).forEach((c) => paint(c, st === 'D' ? 'mute' : 'ok')); };
+      return {
+        setCell, setNode,
+        enter(step) {
+          const st = step.st || {}, c5 = step.c5 || {};
+          NODES.forEach((k) => { setNode(k, st[k] || 'F'); setCell(k, c5[k] || null); });
+          if (st.n1 === 'D' && c5.n1) paint(cells.n1[4], 'mute');
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '옛 미러링', title: 'classic 미러링은 이제 없다',
+        body: ['3.x까지는 classic 큐에 <b>ha-mode</b> 정책을 걸어 다른 노드에 미러를 두었습니다. 복제 규약이 느슨해서 네트워크가 갈라지면 데이터가 어긋나거나 사라지는 일이 잦았습니다.', '미러링은 2021년에 deprecated 되었고 4.0에서 제거됐습니다. 4.x에서는 ha-* 정책 키가 붙어 있어도 아무 효과가 없고, 큐는 사본 하나로 동작합니다.'],
+        code: ['mirror_deprecated.sh', 4, 17, [7, 10, 11, 17]],
+        v: { online: null, leader: null, term: null, commit: null }, st: { n1: 'L' }, show: ['n1', 'n2', 'n3', 'prod', 'links', 'classic', 'mirror2', 'mirror3'], tags: ['ha', 'gone', 'one'], spot: null, flows: [],
+        board: { h: 'set_policy ha-all (옛 방식)', l: 'ha-mode       exactly\nha-params     3\nha-sync-mode  automatic\n→ 4.x: <span class="bad">효과 없음</span>' } },
+      { g: '해법', nm: '이전 경로', title: '새 이름의 quorum 큐로 옮긴다',
+        body: ['큐 타입은 선언한 뒤에 바꿀 수 없습니다. 그래서 새 quorum 큐를 다른 이름으로 선언하고, 메시지를 옮긴 다음 프로듀서와 컨슈머를 넘깁니다.', '옮기는 도구로는 shovel을 씁니다. 공식 문서는 새 클러스터를 따로 세워 넘어가는 <b>blue-green</b> 방식도 권합니다. 다 넘긴 뒤 옛 큐를 지웁니다.'],
+        code: ['mirror_deprecated.sh', 19, 25, [20, 21, 22, 23]],
+        v: { online: 3, leader: 'node1', term: 1, commit: 4 }, st: { n1: 'L' }, show: [...Q, 'classic'], dim: ['classic'], tags: ['blue'], spot: null, flows: ['hb12', 'hb13'],
+        board: { h: '이전 4단계', l: '1) 새 quorum 큐 선언\n2) shovel 로 메시지 이전\n3) 프로듀서 · 컨슈머 전환\n4) 옛 큐 삭제' } },
+      { g: '해법', nm: '선언', title: '인자 하나로 quorum 큐가 된다',
+        body: ['queue_declare에 <b>x-queue-type: quorum</b>을 주면 RabbitMQ가 여러 노드에 replica를 만들고 그중 하나를 리더로 뽑습니다. 나머지는 팔로워입니다.', 'replica 수는 x-quorum-initial-group-size로 정하고 기본값은 3입니다. 홀수로 둡니다. 3대면 과반은 2, 5대면 3입니다. 짝수는 과반 이점 없이 비용만 늘어납니다.'],
+        code: ['declare_quorum.py', 17, 28, [21, 23, 24]],
+        v: { online: 3, leader: 'node1', term: 1, commit: 4 }, st: { n1: 'L' }, show: Q, tags: ['qtype', 'L1', 'F', 'size'], spot: 'n1', flows: ['hb12', 'hb13'],
+        board: { h: 'orders.quorum', l: 'leader     node1\nfollowers  node2, node3\n과반        <span class="hi">2 / 3</span>' } },
+      { g: '주의', nm: '제약', title: '만들 수 없는 큐도 있다',
+        body: ['quorum 큐는 늘 디스크에 쓰고 복제하므로 <b>durable</b>이어야 합니다. non-durable, exclusive 큐는 만들 수 없고, 서버가 이름을 지어 주는 큐도 안 됩니다.', '한때 빠졌던 기능은 돌아왔습니다. message TTL은 3.10부터, priority는 4.0부터 됩니다. 나머지는 평범한 큐처럼 exchange에 바인딩해 씁니다.'],
+        code: ['declare_quorum.py', 30, 40, [31, 32, 38, 39]],
+        v: { online: 3, leader: 'node1', term: 1, commit: 4 }, st: { n1: 'L' }, show: Q, tags: ['L1', 'limits'], spot: null, flows: ['hb12', 'hb13'],
+        board: { h: 'quorum 큐에서', l: '<span class="bad">불가</span>  non-durable · exclusive\n      서버 이름 큐\n<span class="ok">가능</span>  message TTL (3.10+)\n      priority (4.0+)' } },
+      { g: '원리', nm: '리더가 쓴다', title: '발행하면 리더가 로그에 먼저 쓴다',
+        body: ['프로듀서가 채널에 <b>confirmSelect()</b>를 켜고 persistent 메시지를 발행합니다. 메시지는 리더 node1에 도착해 로그의 다음 칸, idx 5에 쓰입니다.', '아직 커밋은 아닙니다. 지금은 리더 혼자 쓴 한 표뿐입니다. 리더는 곧바로 팔로워에게 같은 칸을 보냅니다.'],
+        code: ['QuorumProducer.java', 30, 36, [31, 35, 36]],
+        v: { online: 3, leader: 'node1', term: 1, commit: 4 }, st: { n1: 'L' }, show: Q, tags: ['confirm', 'idx5', 'L1'], spot: 'prod', flows: ['hb12', 'hb13'],
+        board: { h: 'node1 로그', l: 'idx 1–4  <span class="ok">committed</span>\nidx 5    appended (1표)' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: R.pub, tone: 'user', speed: 220 }); if (!api.alive()) return;
+          api.scene.setCell('n1', 'user'); api.burst([NX.n1, NY, NH + 8], 'warn');
+        } },
+      { g: '결과', nm: '과반 커밋', title: '과반이 받아 적으면 커밋이다',
+        body: ['node2가 idx 5를 받아 적고 리더에게 ack를 보냅니다. 리더 자신을 더해 3대 중 2대, <b>과반</b>이 채워지는 순간 idx 5가 커밋됩니다. 그때 프로듀서에게 publisher confirm이 돌아가고 waitForConfirmsOrDie가 반환됩니다.', 'node3는 조금 늦게 따라옵니다. 팔로워 한 대가 느리거나 죽어도 과반만 있으면 커밋은 진행됩니다.'],
+        call: ['핵심', 'confirm은 과반 복제가 끝났다는 신호입니다. 그래서 기다릴 값어치가 있습니다.'],
+        code: ['QuorumProducer.java', 38, 46, [39, 40]],
+        v: { online: 3, leader: 'node1', term: 1, commit: 4 }, st: { n1: 'L' }, c5: { n1: 'user' }, show: Q, tags: ['maj', 'slow', 'L1'], spot: 'n2', flows: [],
+        board: { h: 'idx 5', l: 'node1  쓰기   1표\nnode2  ack    2표 → <span class="ok">commit</span>\nnode3  뒤늦게 따라옴\n→ confirm 반환' },
+        run: async (api) => {
+          await api.wait(500);
+          api.shoot({ path: R.r13, tone: 'user', speed: 150 }).then(() => { if (api.alive()) api.scene.setCell('n3', 'user'); });
+          await api.shoot({ path: R.r12, tone: 'user', speed: 150 }); if (!api.alive()) return;
+          api.scene.setCell('n2', 'user');
+          await api.shoot({ path: R.r21, tone: 'ok', speed: 150 }); if (!api.alive()) return;
+          api.scene.setCell('n1', 'ok'); api.scene.setCell('n2', 'ok'); api.burst([NX.n1, NY, NH + 8], 'ok'); api.set({ commit: 5 }, 400);
+          await api.shoot({ path: [...R.pub].reverse(), tone: 'ok', speed: 260 }); if (!api.alive()) return;
+          api.burst([PX, NY, 40], 'ok');
+          await api.wait(1200); if (!api.alive()) return;
+          api.scene.setCell('n3', 'ok');
+        } },
+      { g: '문제', nm: '리더 다운', title: '리더가 죽으면 팔로워가 나선다',
+        body: ['node1을 stop_app으로 내립니다. 팔로워들은 리더의 heartbeat가 끊긴 채 <b>election timeout</b>을 맞고, 먼저 깨어난 node2가 candidate가 되어 term 2로 표를 청합니다.', 'list_queues의 leader·members·online 칸으로 이 변화를 봅니다. online은 3에서 2가 됩니다.'],
+        code: ['quorum_status.sh', 8, 14, [9, 11, 14]],
+        v: { online: 2, leader: '선출 중', term: 1, commit: 5 }, st: { n1: 'D' }, c5: { n1: 'ok', n2: 'ok', n3: 'ok' }, show: Q, tags: ['down', 'cand'], spot: 'n1', flows: [],
+        board: { h: 'list_queues name type leader members online', l: 'orders.quorum  quorum\nleader  rabbit@node1 → <span class="bad">?</span>\nonline  3 → <span class="bad">2</span>' },
+        run: async (api) => {
+          await api.wait(500); api.burst([NX.n1, NY, NH]);
+          await api.wait(1200); if (!api.alive()) return;
+          await api.shoot({ path: R.r23, tone: 'mute', speed: 160 }); if (!api.alive()) return;
+          await api.shoot({ path: [...R.r23].reverse(), tone: 'ok', speed: 160 }); if (!api.alive()) return;
+          api.set({ term: 2 }, 300);
+        } },
+      { g: '결과', nm: '새 리더', title: '과반 표를 얻은 node2가 리더가 된다',
+        body: ['node2가 자기 표와 node3의 표로 과반을 얻어 term 2의 리더가 됩니다. 재선출은 보통 수 초 안에 끝나고, 클라이언트는 다시 연결해 새 리더에 붙습니다.', '커밋된 idx 5는 과반 노드에 이미 있으니 새 리더가 그대로 이어받습니다. 상세 상태는 <b>rabbitmq-queues quorum_status</b>로 봅니다(rabbitmqctl이 아닙니다).'],
+        code: ['quorum_status.sh', 16, 25, [17, 19, 22, 24, 25]],
+        v: { online: 2, leader: 'node2', term: 2, commit: 5 }, st: { n1: 'D', n2: 'L' }, c5: { n1: 'ok', n2: 'ok', n3: 'ok' }, show: Q, tags: ['L2', 'F', 'keep', 'down'], spot: 'n2', flows: ['hb23'],
+        board: { h: 'quorum_status (예시)', head: true, rows: [['노드', 'Raft 상태'], ['node2', 'leader · term 2'], ['node3', 'follower'], ['node1', '<span class="bad">응답 없음</span>']] } },
+      { g: '결과', nm: '재합류', title: '돌아온 node1은 팔로워로 따라잡는다',
+        body: ['start_app으로 node1을 되살리면 리더 자리를 되찾지 않고 <b>follower</b>로 들어옵니다. 리더 node2가 node1에 없는 로그를 보내 주고, node1은 밀린 칸을 스스로 채웁니다.', '다시 online 3이 됩니다. 사람이 동기화를 지시할 일이 없습니다. 미러링 시절의 ha-sync-mode 같은 설정이 필요 없는 이유입니다.'],
+        code: ['quorum_status.sh', 27, 29, [28, 29]],
+        v: { online: 3, leader: 'node2', term: 2, commit: 5 }, st: { n2: 'L' }, c5: { n2: 'ok', n3: 'ok' }, show: Q, tags: ['L2', 'catch'], spot: 'n1', flows: ['hb23'],
+        board: { h: 'node1 로그', l: 'idx 1–4  있음\nidx 5    없음 → <span class="ok">받아 채움</span>\nrole     follower' },
+        run: async (api) => {
+          await api.wait(600);
+          await api.shoot({ path: R.r21, tone: 'ok', speed: 140 }); if (!api.alive()) return;
+          api.scene.setCell('n1', 'ok'); api.burst([NX.n1, NY, NH + 8], 'ok');
+          api.flow('hb21');
+        } },
+      { g: '주의', nm: 'poison 메시지', title: '실패를 반복하는 메시지는 한도에서 끊는다',
+        body: ['처리할 때마다 예외가 나는 메시지가 있습니다. nack에 requeue=True를 주면 다시 큐로 돌아오고, at-least-once라서 끝없이 되돌아옵니다.', 'quorum 큐는 되돌아온 횟수를 셉니다. <b>x-delivery-limit</b>을 넘기면 메시지를 버리거나, DLX가 있으면 그쪽으로 보냅니다. 4.0부터 기본 한도는 20이고, 이 코드는 5로 낮췄습니다.'],
+        code: ['poison_handling.py', 38, 51, [38, 44, 46, 49]],
+        v: { online: 3, leader: 'node2', term: 2, commit: 5 }, st: { n2: 'L' }, c5: { n1: 'ok', n2: 'ok', n3: 'ok' }, show: [...Q, 'con', 'dlx', 'conLinks'], tags: ['limit', 'count', 'dead'], spot: 'con', flows: [], boardPos: 'tr',
+        board: { h: 'orders.quorum 인자', l: 'x-delivery-limit        <span class="hi">5</span>\nx-dead-letter-exchange  dlx.exchange\n한도 기본값  20 (4.0+)' },
+        run: async (api) => {
+          await api.wait(400);
+          for (let n = 1; n <= 5; n++) {
+            await api.shoot({ path: R.deliver, tone: 'user', speed: 260 }); if (!api.alive()) return;
+            api.burst([CON.x + 30, CON.y + 25, 32]);
+            await api.shoot({ path: R.nack, tone: 'bad', speed: 300 }); if (!api.alive()) return;
+            api.say('count', 'x-delivery-count ' + n, n >= 5 ? 'bad' : undefined);
+          }
+          await api.shoot({ path: R.dlx, tone: 'bad', speed: 240 }); if (!api.alive()) return;
+          api.burst([DLX.x + 25, DLX.y + 25, 26]);
+        } },
+      { g: '정리', nm: 'Classic vs Quorum', title: '유실이 치명적이면 quorum',
+        body: ['quorum 큐는 늘 디스크에 쓰고 과반에 복제하므로 classic보다 지연과 디스크·메모리 비용이 큽니다. 대신 노드 하나가 죽어도 커밋된 메시지를 잃지 않습니다.', '처리량이 먼저이고 조금 잃어도 되는 로그·메트릭성 트래픽은 classic, <b>결제·주문</b>처럼 유실이 치명적인 곳은 quorum으로 나눕니다.'],
+        call: ['정리', '과반이 받아 적어야 커밋, 리더가 죽어도 과반이 남으면 계속. quorum 큐는 이 두 줄로 HA를 만듭니다.'],
+        code: ['poison_handling.py', 53, 55, [54, 55]],
+        v: { online: 3, leader: 'node2', term: 2, commit: 5 }, st: { n2: 'L' }, c5: { n1: 'ok', n2: 'ok', n3: 'ok' }, show: [...Q, 'con', 'dlx', 'conLinks'], tags: ['L2'], spot: null, flows: ['rep21', 'rep23', 'ack'],
+        board: { h: '고르는 기준', head: true, rows: [['', 'Classic', 'Quorum'], ['복제', '없음', 'Raft 과반'], ['노드 장애', '큐 멈춤', '재선출'], ['비용', '낮음', '디스크 · 지연 ↑'], ['쓰임', '로그 · 메트릭', '결제 · 주문']] } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

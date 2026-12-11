@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>histogram_quantile (p95) · Prometheus</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Prometheus II-2-2. histogram_quantile (p95)
+   장면: 지연 축(le) 위에 누적 버킷 기둥 6개가 선다. 기둥 x 는 le 값에 비례해서, 기둥 꼭대기를 이으면 누적 분포(CDF)가 된다.
+   뒤쪽 pod 3대의 작은 버킷이 앞으로 미끄러져 le 끼리 쌓이고(sum by le), 950번째 높이의 판이 CDF 와 만나는 곳이 p95 다. */
+(() => {
+  const { el, box, server, panel, reshape, paint, dashed, faceText, label, link, mover, TONES, P } = ISO;
+
+  // 기존 챕터의 코드 (prometheus/part2/II-2-2.html 에서 그대로)
+  const CODE = {
+    '/metrics': ['# Histogram 하나 = _bucket 여러 개 + _sum + _count','# _bucket{le="x"} = "x초 이하" 누적 건수 (단조 증가)','','# HELP http_request_duration_seconds Request latency','# TYPE http_request_duration_seconds histogram','http_request_duration_seconds_bucket{le="0.1"}   200','http_request_duration_seconds_bucket{le="0.25"}  550','http_request_duration_seconds_bucket{le="0.5"}   780','http_request_duration_seconds_bucket{le="1.0"}   970','http_request_duration_seconds_bucket{le="2.5"}   995','http_request_duration_seconds_bucket{le="+Inf"}  1000','http_request_duration_seconds_sum    420','http_request_duration_seconds_count  1000','','# 평균 지연 = _sum / _count = 0.42s','# 하지만 평균은 "꼬리 지연"을 숨긴다 → 백분위수가 필요'],
+    'aggregate.promql': ['# 3대의 pod가 같은 histogram을 노출한다고 하자','# 목표: le 경계별로 rate를 더해 하나의 분포로 만든다','','# 1) 각 버킷을 초당 증가율로 변환 (Counter이므로 rate 필수)','rate(http_request_duration_seconds_bucket[5m])','','# 2) le는 남기고 pod/instance는 합산 → by(le)가 핵심','sum by (le) (','  rate(http_request_duration_seconds_bucket[5m])',')','','# le를 빼먹으면? → 분포 축이 사라져 quantile 계산 불가','# sum(rate(...))            # BAD: le 소실','# sum without (le) (...)    # BAD: le 제거'],
+    'quantile.promql': ['# p95 지연 = 상위 5%를 제외한 최악의 응답시간','# 0.95 분위 = 1000건 중 950번째 요청의 지연','','histogram_quantile(','  0.95,','  sum by (le) (','    rate(http_request_duration_seconds_bucket[5m])','  )',')','# → 약 0.95s  (누적 780@0.5s ~ 970@1.0s 사이)','','# 평균과 비교 (같은 데이터, 전혀 다른 그림)','rate(http_request_duration_seconds_sum[5m])','  / rate(http_request_duration_seconds_count[5m])','# → 0.42s  (평균은 꼬리를 감춘다)'],
+    'interp.sql': ['-- Prometheus 내부 보간 로직을 SQL로 풀어보면:','-- 목표 순위(rank) = quantile * total = 0.95 * 1000 = 950','','WITH b(le, cum) AS (','  VALUES (0.1,200),(0.25,550),(0.5,780),','         (1.0,970),(2.5,995)','),','bounds AS (            -- 950이 걸친 하한/상한 버킷','  SELECT 0.5 AS lower_le, 780 AS lower_cum,','         1.0 AS upper_le, 970 AS upper_cum,','         950 AS rank',')','SELECT lower_le','  + (rank - lower_cum) / (upper_cum - lower_cum)','    * (upper_le - lower_le)  AS p95_estimate','FROM bounds;','-- p95_estimate ≈ 0.947  (버킷 해상도에 묶인 근사치)'],
+    'slo.promql': ['# p99 지연이 1초를 넘으면 SLO 위반','histogram_quantile(','  0.99,','  sum by (le) (','    rate(http_request_duration_seconds_bucket[5m])','  )',') > 1.0','','# 경로별 p95를 한 번에 (le + path 유지)','histogram_quantile(','  0.95,','  sum by (le, path) (','    rate(http_request_duration_seconds_bucket[5m])','  )',')','','# 함정 요약','# 1) by(le) 누락 → 계산 불가','# 2) SLO 근처 버킷 부족 → 보간 오차','# 3) 집계 순서: rate → sum by(le) → quantile','# 4) 버킷 과다 → 카디널리티 폭증'],
+  };
+
+  const LE = [0.1, 0.25, 0.5, 1.0, 2.5], CUM = [200, 550, 780, 970, 995, 1000];
+  const PODS = [[90, 240, 330, 395, 398, 400], [70, 190, 270, 335, 347, 350], [40, 120, 180, 240, 250, 250]]; // 예시 (원본 anim)
+  // le → x: 경계 사이는 직선(보간이 그대로 보이게), 경계 간격은 화면에 맞춰 고르지 않게
+  const LEX = [[0, 20], [0.1, 62], [0.25, 104], [0.5, 152], [1.0, 228], [2.5, 322]];
+  const X = (le) => { for (let i = 1; i < LEX.length; i++) if (le <= LEX[i][0]) { const [a, xa] = LEX[i - 1], [b, xb] = LEX[i]; return xa + ((le - a) / (b - a)) * (xb - xa); } return LEX[LEX.length - 1][1]; };
+  const INFX = 388, HK = 0.13, CW = 14;
+  const CX = [...LE.map(X), INFX];                                   // 기둥 가운데 x (+Inf 는 따로)
+  const PY = [-150, -112, -74];                                     // pod 줄 y
+  const PROM = ['#ffe3d6', '#f9b99c', '#f0916b'], PALE = ['#fff6f0', '#fde6d8', '#f9d5c0'];
+  const LBL = ['0.1', '0.25', '0.5', '1.0', '2.5', '+Inf'];
+  // 보간: 누적 cum 에서 rank 를 넘는 첫 버킷을 찾아 그 안을 직선으로 (가장 낮은 버킷 하한은 0)
+  const quant = (rank, skip) => {
+    let pl = 0, pc = 0;
+    for (let i = 0; i < LE.length; i++) { if (i === skip) continue; if (CUM[i] >= rank) return pl + ((rank - pc) / (CUM[i] - pc)) * (LE[i] - pl); pl = LE[i]; pc = CUM[i]; }
+    return pl;
+  };
+
+  const BASE = ['axis', 'cols', 'cdf'];
+  const MINI = Array.from({ length: 18 }, (_, k) => 'm' + Math.floor(k / 6) + (k % 6));   // pod 버킷 노드
+  const V0 = { n: 1000, avg: null, rank: null, q: null };
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Prometheus', topicId: 'prometheus', part: 'Part II. PromQL', id: 'II-2-2', kick: 'Part II. PromQL · 챕터 4 / 4',
+      title: 'histogram_quantile (p95)', sub: '누적 버킷에서 950번째 요청의 지연을 거꾸로 찾아내는 법. 그리고 그 값이 근사치인 이유.',
+      chips: ['중급'], back: '../index.html', old: '../part2/II-2-2.html', next: './III-1-1.html',
+    },
+    hud: [
+      { k: 'n', label: '전체 건수', fmt: 'int' },
+      { k: 'avg', label: '평균 지연', fmt: (v) => v.toFixed(2) + '<small>s</small>' },
+      { k: 'rank', label: '목표 순위', fmt: 'int' },
+      { k: 'q', label: '분위 결과', fmt: (v) => (typeof v === 'number' ? v.toFixed(3) + '<small>s</small>' : v), tone: (v) => (typeof v === 'number' && v > 1.5 ? 'bad' : '') },
+    ],
+    init: { ...V0, rk: 0, qq: 0 },
+    viewBox: [-270, -150, 860, 412],
+    boardPos: 'bl',
+    legend: [[PROM[1], '이 le 버킷에서 새로 더해진 건수'], [PALE[1], '앞 버킷까지의 누적'], ['#262a31', '누적 분포 (기둥 꼭대기 연결)'], [TONES.bad[1], '목표 순위 높이']],
+    code: CODE,
+    learn: [['_bucket(le) · _sum · _count 세 가지', 0], ['sum by (le)로 여러 pod를 합치는 이유', 3], ['950번째가 걸친 버킷 안 직선 보간', 6], ['SLO 판정 · 버킷 설계 · 집계 순서', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot } = ctx;
+
+      // 지연 축 (le)
+      const axis = node('axis', el('g', { class: 'n' }, L.floor));
+      link(axis, [[X(0), 22], [X(2.5) + 10, 22]], 'soft');
+      link(axis, [[X(2.5) + 30, 22], [INFX + 12, 22]], 'dash');
+      LE.forEach((le, i) => label(axis, { at: [CX[i], 22, 0], text: LBL[i], cls: 'mono halo', dy: 16 }));
+      label(axis, { at: [INFX, 22, 0], text: '+Inf', cls: 'mono halo', dy: 16 });
+      label(axis, { at: [X(0), 22, 0], text: '0', cls: 'mono halo', dy: 16 });
+      label(axis, { at: [X(0), 22, 0], text: 'le (초) · 간격은 고르지 않음', cls: 'halo', anchor: 'end', dx: -14, dy: 4 });
+
+      spot('inf', [INFX, 30], 60); spot('tail', [X(1.75), 0], 130); spot('pods', [X(1.2), -112], 220); spot('mid', [X(0.75), 0], 70);
+
+      // 누적 버킷 기둥: 앞 버킷까지(옅게) + 이번 버킷에서 더해진 몫(진하게)
+      const colG = node('cols', el('g', { class: 'n' }, L.node));
+      const cols = CUM.map((c, i) => {
+        const prev = i ? CUM[i - 1] : 0, g = el('g', { class: 'n' }, colG);
+        if (prev) box(g, { x: CX[i] - CW / 2, y: -12, w: CW, d: 24, h: prev * HK, tone: PALE });
+        const top = box(g, { x: CX[i] - CW / 2, y: -12, w: CW, d: 24, h: (c - prev) * HK, z: prev * HK, tone: PROM, noShadow: !!prev });
+        label(g, { at: [CX[i], 0, c * HK], text: String(c), cls: 'mono halo', dy: -8 });
+        return { g, top, i };
+      });
+
+      // _sum · _count
+      const sc = node('sc', el('g', { class: 'n' }, L.node));
+      box(sc, { x: INFX + 30, y: -96, w: 20, d: 20, h: 1000 * HK, tone: 'db' });
+      label(sc, { at: [INFX + 40, -76, 0], text: '_count', cls: 'mono halo', dy: 16 });
+      box(sc, { x: INFX + 30, y: -56, w: 20, d: 20, h: 22, tone: 'db' });
+      label(sc, { at: [INFX + 40, -36, 0], text: '_sum', cls: 'mono halo', dy: 16 });
+
+      // 누적 분포 선 (draw 에서 다시 그림)
+      const cdfG = node('cdf', el('g', { class: 'n' }, L.node));
+      const cdf = el('polyline', { fill: 'none', style: 'stroke:#262a31;stroke-width:2.6;stroke-linejoin:round' }, cdfG);
+      const cdfPts = (skip) => [[0, 0], ...LE.map((le, i) => [le, CUM[i]]).filter((_, i) => i !== skip)].map(([le, c]) => P(X(le), 0, c * HK + 1).map((n) => n.toFixed(1)).join(',')).join(' ');
+
+      // 1.0 버킷이 빠진 자리 (점선)
+      const ghost1 = node('ghost1', box(L.node, { x: CX[3] - CW / 2, y: -12, w: CW, d: 24, h: 970 * HK, dash: true }));
+      void ghost1;
+
+      // 목표 순위 판 (반투명) + 내려 긋는 선
+      const plateG = node('plate', el('g', { class: 'n' }, L.node));
+      const plate = box(plateG, { x: X(0) - 6, y: -22, w: INFX - X(0) + 22, d: 44, h: 1, z: 950 * HK, tone: 'bad', noShadow: true });
+      Object.values(plate._faces).forEach((f) => f.setAttribute('fill-opacity', '0.28'));
+      const dropG = node('drop', el('g', { class: 'n' }, L.node));
+      const drop = el('polyline', { fill: 'none', style: 'stroke:#dc2626;stroke-width:2.4;stroke-dasharray:6 4' }, dropG);
+      const dot = el('circle', { r: 5, style: 'fill:#dc2626' }, dropG);
+      const foot = el('circle', { r: 4, style: 'fill:#fff;stroke:#dc2626;stroke-width:2' }, dropG);
+
+      // 평균 표시
+      const avgG = node('avgPin', el('g', { class: 'n' }, L.node));
+      box(avgG, { x: X(0.42) - 3, y: 14, w: 6, d: 6, h: 18, tone: 'db' });
+
+      // SLO 울타리
+      const slo = node('slo', panel(L.node, { x: X(1.0) + 9, y: -40, z: 0, w: 80, h: 150, plane: 'yz', dash: true }));
+      slo._face.style.stroke = '#dc2626';
+
+      // pod 3대와 작은 버킷 (sum by le 로 앞으로 미끄러져 쌓인다)
+      const podSrv = node('podSrv', el('g', { class: 'n' }, L.node));
+      PY.forEach((y, p) => { server(podSrv, { x: -30, y: y - 12, w: 26, d: 24, h: 30, tone: 'app' }); });
+      const minis = [];
+      PODS.forEach((vals, p) => vals.forEach((c, i) => {
+        const m = mover(L.node); node('m' + p + i, m.outer);
+        box(m, { x: CX[i] - 5, y: PY[p] - 8, w: 10, d: 16, h: c * HK, tone: ['app', 'cache', 'user'][p] });
+        minis.push({ m, p, i, c });
+      }));
+      const MINI = minis.map((_, k) => 'm' + Math.floor(k / 6) + (k % 6));
+
+      // 꼬리표
+      tag('le', { at: [CX[1], 0, 550 * HK], text: 'le="0.25" = 0.25초 이하 550건', dx: -80, dy: -60 });
+      tag('inf', { at: [INFX, 0, 130], text: '+Inf = 전체 1000건', dx: 60, dy: -40, tone: 'mono' });
+      tag('cnt', { at: [INFX + 40, -86, 130], text: '_count 1000 · _sum 420s', dx: 40, dy: -84, tone: 'mono' });
+      tag('avg', { at: [X(0.42), 20, 18], text: '평균 0.42초', dx: -70, dy: 40, tone: 'mono' });
+      tag('tail', { at: [CX[4], 0, 995 * HK], text: '1초 넘는 꼬리 30건', dx: 70, dy: -40, hand: true, tone: 'bad' });
+      tag('pods', { at: [-17, PY[2], 30], text: 'pod-a · b · c', dx: -90, dy: 10 });
+      tag('rate', { at: [CX[3], PY[0], 395 * HK], text: '버킷도 counter → rate 먼저', dx: 60, dy: -40, tone: 'mute' });
+      tag('sumle', { at: [CX[3], 0, 970 * HK], text: 'le 끼리 더함', dx: -90, dy: -50, tone: 'brand' });
+      tag('lump', { at: [CX[2], 0, 150], text: 'le 없이 sum → 4495 한 덩어리', dx: 90, dy: -40, tone: 'bad mono' });
+      tag('rank', { at: [X(0) - 6, 22, 950 * HK], text: '950번째 높이', dx: -70, dy: -10, tone: 'bad' });
+      tag('span', { at: [X(0.75), 0, 880 * HK], text: '780 < 950 ≤ 970', dx: -110, dy: -40, tone: 'mono' });
+      tag('p', { at: [X(0.947), 0, 0], text: 'p95 ≈ 0.947초', dx: 40, dy: 50, tone: 'bad mono' });
+      tag('slo', { at: [X(1.0) + 9, 40, 150], text: 'SLO 1초', dx: 30, dy: -20, tone: 'bad' });
+      tag('nob', { at: [CX[3], 0, 60], text: '1.0 버킷이 없으면', dx: 90, dy: -110, hand: true, tone: 'bad' });
+
+      // 상태: 1.0 버킷을 뺐는지
+      const M = { skip: -1 };
+      let key = '';
+      return {
+        set(o) { Object.assign(M, o); key = ''; },
+        enter(step, i, instant) {
+          M.skip = step.skip == null ? -1 : step.skip; key = '';
+          // pod 버킷: merged 면 앞줄 기둥 자리로 쌓고, 아니면 제자리
+          minis.forEach((mm) => {
+            const z = step.merged ? PODS.slice(0, mm.p).reduce((s, r) => s + r[mm.i], 0) * HK : 0;
+            const to = step.merged ? [0, -PY[mm.p], z] : [0, 0, 0];
+            if (instant || !step.merged) mm.m.to(...to);
+          });
+          cols.forEach((c) => paint(c.top, (step.hl || []).includes(c.i) ? 'bad' : PROM));
+        },
+        slideMinis(api) { // run 에서: pod 버킷을 앞으로 미끄러뜨린다
+          return Promise.all(minis.map((mm) => api.slide(mm.m, [0, -PY[mm.p], PODS.slice(0, mm.p).reduce((s, r) => s + r[mm.i], 0) * HK], 1600)));
+        },
+        resetMinis() { minis.forEach((mm) => mm.m.to(0, 0, 0)); },
+        MINI,
+        draw(v) {
+          const k = [M.skip, v.rk.toFixed(1), v.qq.toFixed(3)].join('|');
+          if (k === key) return;
+          key = k;
+          cols[3].g.style.display = M.skip === 3 ? 'none' : '';
+          cdf.setAttribute('points', cdfPts(M.skip));
+          reshape(plate, { z: v.rk * HK });
+          const top = P(X(v.qq), 0, v.rk * HK + 1), bot = P(X(v.qq), 0, 0);
+          drop.setAttribute('points', [top, bot].map((p) => p.map((n) => n.toFixed(1)).join(',')).join(' '));
+          dot.setAttribute('cx', top[0]); dot.setAttribute('cy', top[1]); foot.setAttribute('cx', bot[0]); foot.setAttribute('cy', bot[1]);
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '3형제', title: 'Histogram 하나는 버킷 여러 개와 _sum, _count',
+        body: ['histogram은 관측 하나를 세 갈래로 노출합니다. <b>_bucket{le="x"}</b>는 "x초 이하 응답이 지금까지 몇 건"인 누적 counter라서, le가 커질수록 값이 줄지 않습니다. 0.25 기둥 안에 0.1 기둥이 들어 있는 셈입니다.', '마지막 +Inf 버킷은 모든 관측을 담아 _count와 같은 1000입니다. _sum은 지연의 총합 420초입니다. TYPE 줄은 이 이름들이 한 histogram이라는 메타데이터이고, histogram_quantile은 le 레이블을 보고 계산합니다.'],
+        code: ['/metrics', 1, 13, [2, 5, 6, 7, 11, 12, 13]],
+        v: { ...V0, rk: 0, qq: 0 }, show: ['axis', 'cols', 'sc'], tags: ['le', 'inf', 'cnt'], spot: 'inf', flows: [],
+        board: { h: '누적 버킷 (le)', l: '0.1   200    0.25  550\n0.5   780    1.0   970\n2.5   995    +Inf  <span class="hi">1000</span>\n_count 1000 · _sum 420' } },
+      { g: '문제', nm: '평균의 한계', title: '평균 0.42초는 꼬리를 숨긴다',
+        body: ['_sum ÷ _count = 420 ÷ 1000 = <b>0.42초</b>가 평균입니다. 그런데 1초를 넘긴 요청이 30건 있습니다(970 → 1000).', '평균 한 숫자로는 이 꼬리가 보이지 않습니다. "가장 느린 5%는 얼마나 느린가"를 보려면 백분위수가 필요합니다.'],
+        code: ['/metrics', 15, 16, [15, 16]],
+        v: { ...V0, avg: 0.42, rk: 0, qq: 0 }, hl: [4, 5], show: ['axis', 'cols', 'sc', 'avgPin'], tags: ['avg', 'tail'], spot: 'tail', flows: [],
+        board: { h: '평균', l: '_sum / _count\n= 420 / 1000 = <span class="hi">0.42초</span>\n1초 초과 = 1000 − 970 = <span class="bad">30건</span>' } },
+      { g: '원리', nm: 'pod 3대', title: 'pod마다 따로 쌓인 버킷',
+        body: ['실제로는 pod 3대가 같은 histogram을 따로 노출합니다(버킷 값은 예시). 서비스 전체 p95를 보려면 셋을 하나의 분포로 합쳐야 합니다.', '버킷도 counter라서 먼저 <b>rate</b>로 초당 증가율로 바꿉니다. 모양은 그대로이고 단위만 건에서 건/초로 바뀝니다.'],
+        code: ['aggregate.promql', 1, 5, [1, 2, 4, 5]],
+        v: { ...V0, rk: 0, qq: 0 }, show: ['axis', 'podSrv', ...MINI], tags: ['pods', 'rate'], spot: 'pods', flows: [],
+        board: { rows: [['pod', '0.1', '0.5', '1.0', '+Inf'], ['a', '90', '330', '395', '400'], ['b', '70', '270', '335', '350'], ['c', '40', '180', '240', '250']], head: true, h: 'pod별 누적 (예시)' } },
+      { g: '해법', nm: 'sum by (le)', title: 'le는 남기고 pod는 더한다',
+        body: ['<b>sum by (le)</b>는 le 레이블만 남기고 같은 le끼리 더합니다. pod-a·b·c의 0.1 버킷이 하나로, 1.0 버킷이 하나로 쌓입니다.', '합친 결과가 앞줄 기둥입니다. 0.1은 90 + 70 + 40 = 200, +Inf는 400 + 350 + 250 = 1000입니다. histogram은 이렇게 더해도 의미가 깨지지 않습니다.'],
+        code: ['aggregate.promql', 7, 10, [7, 8, 9, 10]],
+        v: { ...V0, rk: 0, qq: 0 }, show: ['axis', 'podSrv', ...MINI], tags: ['sumle'], spot: null, flows: [],
+        board: { h: 'sum by (le) (rate(…))', l: 'le=0.1   90 + 70 + 40 = 200\nle=1.0   395 + 335 + 240 = 970\nle=+Inf  400 + 350 + 250 = 1000' },
+        run: async (api) => {
+          await api.wait(700); if (!api.alive()) return;
+          await api.scene.slideMinis(api); if (!api.alive()) return;
+          await api.wait(300); if (!api.alive()) return;
+          await api.wait(900); if (!api.alive()) return;
+          api.node('cols', true); MINI.forEach((id) => api.node(id, false));
+        } },
+      { g: '주의', nm: 'le를 빼면', title: 'le를 빼면 분포가 한 덩어리가 된다',
+        body: ['by (le) 없이 sum만 하면 모든 버킷이 한 숫자로 뭉칩니다. 이 예시에서는 4495입니다. without (le)도 같습니다.', 'le는 버킷 경계라는 <b>축</b>입니다. 이 축이 사라지면 histogram_quantile이 분포를 되살릴 수 없습니다. 현업에서 가장 흔한 실수입니다.'],
+        code: ['aggregate.promql', 12, 14, [12, 13, 14]],
+        v: { ...V0, rk: 0, qq: 0 }, hl: [0, 1, 2, 3, 4, 5], show: ['axis', 'cols'], tags: ['lump'], spot: null, flows: [],
+        board: { h: 'sum(rate(…))', l: '200 + 550 + 780 + 970\n + 995 + 1000 = <span class="bad">4495</span>\nle 축 소실 → <span class="bad">quantile 불가</span>' } },
+      { g: '원리', nm: '950번째', title: 'p95 = 1000건 중 950번째 요청의 지연',
+        body: ['histogram_quantile(0.95, …)는 요청을 지연 순으로 줄 세웠을 때 <b>950번째</b>가 몇 초인지 묻습니다. 목표 순위는 0.95 × 1000 = 950입니다.', '두 번째 인자로 앞에서 만든 sum by (le) 분포를 그대로 넣습니다. 기둥 꼭대기를 이은 선이 누적 분포이고, 950 높이의 판이 이 선과 만나는 곳을 찾으면 됩니다.'],
+        code: ['quantile.promql', 1, 9, [2, 4, 5, 6, 7]],
+        v: { ...V0, rank: 950, rk: 950, qq: 0 }, show: [...BASE, 'plate'], tags: ['rank'], spot: null, flows: [],
+        board: { h: '목표 순위', l: 'rank = 0.95 × 1000 = <span class="hi">950</span>' } },
+      { g: '원리', nm: '걸치는 버킷', title: '950은 0.5초와 1.0초 버킷 사이',
+        body: ['누적을 따라가면 0.5초까지 780건, 1.0초까지 970건입니다. 950번째는 <b>0.5초 ~ 1.0초</b> 버킷 안에 있습니다.', 'Prometheus는 버킷 안 관측이 어떻게 퍼졌는지 모릅니다. 알 수 있는 건 이 구간까지입니다.'],
+        code: ['quantile.promql', 10, 10, [10]],
+        v: { ...V0, rank: 950, rk: 950, qq: 0 }, hl: [3], show: [...BASE, 'plate'], tags: ['rank', 'span'], spot: 'mid', flows: [],
+        board: { h: '걸치는 버킷', l: '하한  le=0.5  누적 780\n상한  le=1.0  누적 970\n950 → 이 구간' } },
+      { g: '해법', nm: '직선 보간', title: '버킷 안은 직선으로 보간한다',
+        body: ['Prometheus는 버킷 안 관측이 고르게 퍼졌다고 보고 <b>직선</b>으로 보간합니다. 950은 780에서 970까지 가는 길의 (950 − 780) / (970 − 780) = 89.5% 지점입니다.', '그래서 0.5 + 0.895 × 0.5 ≈ <b>0.947초</b>입니다. 실제 값이 아니라 버킷 해상도에 묶인 근사치입니다.'],
+        code: ['interp.sql', 1, 17, [2, 9, 10, 13, 14, 15, 17]],
+        v: { ...V0, rank: 950, rk: 950, qq: 0.5, q: null }, hl: [3], show: [...BASE, 'plate', 'drop'], tags: ['p'], spot: null, flows: [],
+        board: { h: '보간', l: '(950 − 780) / (970 − 780)\n= 170 / 190 = 0.895\n0.5 + 0.895 × 0.5\n= <span class="hi">0.947초</span>' },
+        run: async (api) => { await api.wait(600); if (!api.alive()) return; api.set({ qq: quant(950), q: quant(950) }, 2200); } },
+      { g: '결과', nm: '평균과 비교', title: '평균 0.42초, p95 0.947초',
+        body: ['같은 데이터에서 평균은 0.42초, p95는 0.947초입니다. 가장 느린 5%는 <b>평균의 두 배</b>가 넘게 기다립니다.', '평균만 보면 이 사실이 드러나지 않습니다. 그래서 지연은 백분위수로 봅니다.'],
+        call: ['핵심', '평균은 꼬리를 감춥니다. 지연 SLO는 p95·p99 같은 분위로 겁니다.'],
+        code: ['quantile.promql', 12, 15, [13, 14, 15]],
+        v: { ...V0, avg: 0.42, rank: 950, rk: 950, qq: quant(950), q: quant(950) }, show: [...BASE, 'plate', 'drop', 'avgPin'], tags: ['p', 'avg'], spot: null, flows: [],
+        board: { rows: [['같은 데이터', '값'], ['평균 (_sum / _count)', '0.42초'], ['p95 (histogram_quantile)', '<span class="hi">0.947초</span>']], head: true, h: '평균 vs p95' } },
+      { g: '해법', nm: 'SLO 판정', title: 'p99가 1초를 넘으면 SLO 위반',
+        body: ['분위를 0.99로 올리면 목표 순위는 990입니다. 990은 970(1.0초)과 995(2.5초) 사이라서 1.0 + 0.8 × 1.5 = <b>2.2초</b>가 나옵니다.', '같은 식 뒤에 > 1.0을 붙이면 알림 조건이 됩니다. 2.2 > 1.0이니 SLO 위반입니다.'],
+        code: ['slo.promql', 1, 7, [3, 7]],
+        v: { ...V0, rank: 990, rk: 990, qq: quant(990), q: quant(990) }, hl: [4], show: [...BASE, 'plate', 'drop', 'slo'], tags: ['p', 'slo'], spot: null, flows: [],
+        say: { p: 'p99 = 2.2초 > 1초' },
+        board: { h: 'p99', l: 'rank 990 → 970 ~ 995 사이\n1.0 + (20 / 25) × 1.5\n= <span class="bad">2.2초 > 1.0 → 위반</span>' } },
+      { g: '주의', nm: '버킷 설계', title: 'SLO 근처에 버킷이 없으면 오차가 커진다',
+        body: ['le=1.0 버킷을 빼고 0.5 다음이 바로 2.5라면, 950번째는 0.5초 ~ 2.5초라는 넓은 구간에서 보간됩니다. p95가 <b>0.947초에서 2.08초</b>로 튑니다.', '그래서 SLO 경계 근처에는 버킷을 촘촘히 둡니다. Summary는 분위를 앱이 미리 계산해 내보내서 여러 pod를 합칠 수 없지만, histogram은 버킷이 더해지니 서버에서 전체 분포로 집계합니다.'],
+        code: ['slo.promql', 17, 19, [18, 19]],
+        v: { ...V0, rank: 950, rk: 950, qq: quant(950), q: quant(950) }, show: [...BASE, 'plate', 'drop', 'ghost1'], tags: ['p', 'nob'], spot: 'mid', flows: [],
+        board: { rows: [['', 'Summary', 'Histogram'], ['분위 계산', '앱(클라이언트)', '서버(PromQL)'], ['pod 합치기', '<span class="bad">불가</span>', '<span class="ok">sum by (le)</span>']], head: true, h: 'Summary vs Histogram' },
+        run: async (api) => {
+          await api.wait(1500); if (!api.alive()) return;
+          api.scene.set({ skip: 3 }); api.set({ qq: quant(950, 3), q: quant(950, 3) }, 1800);
+          api.say('p', 'p95 ≈ 2.08초');
+        } },
+      { g: '정리', nm: '순서와 비용', title: 'rate → sum by (le) → quantile',
+        body: ['순서는 언제나 rate로 초당 값을 만들고, sum by (le)로 합치고, 마지막에 histogram_quantile입니다. 경로별로 보려면 by (le, path)처럼 le와 함께 남깁니다.', '버킷과 레이블은 곱으로 불어납니다. 버킷 6 + _sum + _count = 8개에 경로 20 × pod 3이면 <b>480 시계열</b>입니다(예시). 3.x의 native histogram은 버킷을 한 시계열에 담아 histogram_quantile(0.95, sum(rate(x[5m])))처럼 le 없이 씁니다. 3.x는 수집할 때 le 값을 "1.0" 같은 실수 꼴로 맞추니 le="1"로 거는 옛 규칙은 고칩니다.'],
+        call: ['정리', '평균 대신 분위를 보고, le를 남겨 합치고, SLO 근처에 버킷을 둡니다.'],
+        code: ['slo.promql', 9, 21, [12, 20, 21]],
+        v: { ...V0, rank: 950, rk: 950, qq: quant(950), q: quant(950) }, show: [...BASE, 'plate', 'drop'], tags: ['p'], spot: null, flows: [],
+        board: { h: '카디널리티 (예시)', l: '(버킷 6 + _sum + _count)\n× 경로 20 × pod 3\n= <span class="bad">480 시계열</span>' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

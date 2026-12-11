@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monitoring (Prometheus) · RabbitMQ</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* RabbitMQ V-1-1. Monitoring (Prometheus) — 노출 → 수집 → 대시보드 → 경보 → 런북 */
+(() => {
+  const { P, el, box, server, cyl, link, panel, faceText, dashed, paint } = ISO;
+
+  // 기존 챕터의 코드 (rabbitmq/part5/V-1-1.html 에서). 고친 줄: enable_prometheus.sh 18, grafana-dashboards.yml 6·27·30, alert.rules.yml 37·52, incident_runbook.sh 12·25
+  const CODE = {
+    'enable_prometheus.sh': ["#!/usr/bin/env bash","# enable_prometheus.sh — RabbitMQ Prometheus 지표 노출 활성화","#","# 핵심:","#   1) rabbitmq_prometheus 플러그인 enable → :15692/metrics 오픈","#   2) 재시작 불필요, 즉시 노출","#   3) curl 로 노출 여부 검증","set -euo pipefail","","# ── 1. 플러그인 활성화 ─────────────────────────","rabbitmq-plugins enable rabbitmq_prometheus","","# 활성화 확인 (E* = enabled)","rabbitmq-plugins list | grep prometheus","","# ── 2. /metrics 엔드포인트 검증 ────────────────","#   기본 포트 15692, 경로 /metrics","curl -s http://localhost:15692/metrics | head -n 20 || true   # pipefail: head 가 먼저 닫아도 멈추지 않게","","# 큐 관련 핵심 지표만 골라 보기","curl -s http://localhost:15692/metrics \\","  | grep -E \"rabbitmq_queue_messages(_ready|_unacked)? \"","","# ── 3. per-object 상세 지표 (선택) ─────────────","#   큐/노드별 세부 지표가 필요하면 detailed 엔드포인트","#   (부하가 크므로 필요한 라벨만 필터링해서 사용)","curl -s \"http://localhost:15692/metrics/detailed?family=queue_coarse_metrics\"","","# ── 노출되는 대표 지표 ─────────────────────────","#   rabbitmq_queue_messages_ready        큐 적체(대기)","#   rabbitmq_queue_messages_unacked      미확인(처리 중)","#   rabbitmq_queue_consumers             consumer 수","#   rabbitmq_connections                 연결 수","#   rabbitmq_channels                    채널 수","#   rabbitmq_alarms_memory_used_watermark 메모리 알람","#   rabbitmq_alarms_free_disk_space_watermark 디스크 알람","","# ── docker-compose 로 띄웠다면 ────────────────","#   공식 rabbitmq 이미지(-management 포함)는 prometheus 플러그인이 기본 enable","#   → enabled_plugins 파일을 직접 덮어쓸 때는 rabbitmq_prometheus 를 꼭 넣는다","echo \"[done] /metrics ready on :15692\""],
+    'prometheus.yml': ["# prometheus.yml — RabbitMQ 지표 수집 설정","#","# 핵심:","#   1) scrape_configs 에 RabbitMQ :15692 를 job 으로 등록","#   2) scrape_interval 마다 /metrics 를 pull","#   3) 클러스터 노드 3대를 targets 에 모두 나열","","global:","  scrape_interval: 15s        # 15초마다 수집 (권장 최소)","  evaluation_interval: 15s    # 경보 규칙 평가 주기","  scrape_timeout: 10s","","# 경보 규칙 파일 로드 (Step 4 에서 작성)","rule_files:","  - \"alert.rules.yml\"","","# Alertmanager 연동","alerting:","  alertmanagers:","    - static_configs:","        - targets: [\"alertmanager:9093\"]","","scrape_configs:","  # ── RabbitMQ 클러스터 (Prometheus 플러그인) ──","  - job_name: \"rabbitmq\"","    metrics_path: /metrics/per-object   # 큐별 라벨 포함","    static_configs:","      - targets:","          - \"rabbit-1:15692\"","          - \"rabbit-2:15692\"","          - \"rabbit-3:15692\"","        labels:","          cluster: \"prod-rabbit\"","","  # ── Prometheus 자기 자신 ─────────────────────","  - job_name: \"prometheus\"","    static_configs:","      - targets: [\"localhost:9090\"]","","# ── 확인 방법 ──────────────────────────────────","#   Prometheus UI > Status > Targets 에서","#   rabbitmq job 의 3개 target 이 모두 UP 인지 확인","#   PromQL:  up{job=\"rabbitmq\"}   → 1 이면 정상"],
+    'grafana-dashboards.yml': ["# grafana-dashboards.yml — Grafana provisioning (대시보드 자동 등록)","#","# 핵심:","#   1) 공식 대시보드 ID 로 import (직접 그릴 필요 없음)","#      - 10991  RabbitMQ-Overview","#      - 11352  Erlang-Distribution","#   2) 데이터소스는 Prometheus 하나만 연결","","apiVersion: 1","providers:","  - name: \"rabbitmq\"","    orgId: 1","    folder: \"RabbitMQ\"","    type: file","    options:","      path: /var/lib/grafana/dashboards","","# ── 대표 PromQL (패널이 실제로 쓰는 쿼리) ───────","#","# [큐 적체] 큐별 대기 메시지 수","#   sum by (queue) (rabbitmq_queue_messages_ready)","#","# [처리 중] unacked (consumer 가 아직 ack 안 함)","#   sum by (queue) (rabbitmq_queue_messages_unacked)","#","# [유입 속도] 초당 publish","#   sum(rate(rabbitmq_global_messages_received_total[5m]))","#","# [소비 속도] 초당 deliver","#   sum(rate(rabbitmq_global_messages_delivered_total[5m]))","#","# [consumer 수] 큐별 소비자","#   sum by (queue) (rabbitmq_queue_consumers)","#","# [연결/채널] 누수 감지","#   rabbitmq_connections","#   rabbitmq_channels","#","# [메모리 알람] 1 이면 발동 → publish 차단","#   rabbitmq_alarms_memory_used_watermark","#   rabbitmq_alarms_free_disk_space_watermark","#","# ── import 방법 (UI) ───────────────────────────","#   Grafana > Dashboards > New > Import > ID: 10991 > Load","#   Prometheus 데이터소스 선택 > Import"],
+    'alert.rules.yml': ["# alert.rules.yml — RabbitMQ 경보 규칙 (Prometheus)","#","# 핵심:","#   expr(PromQL) 이 for 동안 참이면 firing → Alertmanager","#   실무 필수 4종: 적체 / consumer 0 / 자원 알람 / 노드 다운","","groups:","  - name: rabbitmq.rules","    rules:","      # ── 1. 큐 적체: 대기 메시지 급증 ──────────","      - alert: RabbitMQQueueBacklog","        expr: sum by (queue) (rabbitmq_queue_messages_ready) > 1000","        for: 5m","        labels:","          severity: warning","        annotations:","          summary: \"큐 적체: {{ $labels.queue }}\"","          description: \"messages_ready 가 5분간 1000 초과 (현재 {{ $value }})\"","","      # ── 2. consumer 0: 아무도 소비하지 않음 ──","      - alert: RabbitMQNoConsumers","        expr: rabbitmq_queue_consumers == 0 and rabbitmq_queue_messages_ready > 0","        for: 3m","        labels:","          severity: critical","        annotations:","          summary: \"consumer 없음: {{ $labels.queue }}\"","          description: \"메시지는 쌓이는데 소비자가 0 — 컨슈머 다운 의심\"","","      # ── 3. 메모리/디스크 알람 발동 ────────────","      - alert: RabbitMQResourceAlarm","        expr: rabbitmq_alarms_memory_used_watermark == 1 or rabbitmq_alarms_free_disk_space_watermark == 1","        for: 1m","        labels:","          severity: critical","        annotations:","          summary: \"자원 알람: {{ $labels.instance }}\"","          description: \"메모리/디스크 워터마크 초과 → publish 차단 상태\"","","      # ── 4. 노드 다운: scrape 실패 ─────────────","      - alert: RabbitMQNodeDown","        expr: up{job=\"rabbitmq\"} == 0","        for: 1m","        labels:","          severity: critical","        annotations:","          summary: \"노드 다운: {{ $labels.instance }}\"","          description: \"Prometheus scrape 실패 — 노드 또는 네트워크 장애\"","","      # ── 5. unroutable: 라우팅 실패 메시지 ─────","      - alert: RabbitMQUnroutable","        expr: rate(rabbitmq_global_messages_unroutable_dropped_total[5m]) > 0","        for: 5m","        labels:","          severity: warning","        annotations:","          summary: \"unroutable 메시지 발생\"","          description: \"바인딩 없는 exchange 로 publish — 설정 오류 의심\""],
+    'incident_runbook.sh': ["#!/usr/bin/env bash","# incident_runbook.sh — 큐 적체 경보 발생 시 대응 런북","#","# 시나리오: RabbitMQNoConsumers(critical) firing","#   → consumers=0 인데 messages_ready 급증 (컨슈머 다운)","set -euo pipefail","","# ── 1. 어느 큐가 문제인가 (Prometheus API) ─────","#   PromQL 을 HTTP 로 즉석 조회","curl -s \"http://prometheus:9090/api/v1/query\" \\","  --data-urlencode 'query=rabbitmq_queue_consumers == 0 and rabbitmq_queue_messages_ready > 0' \\","  | jq '.data.result[] | {queue: .metric.queue, instance: .metric.instance}'","","# ── 2. RabbitMQ 에서 직접 재확인 ───────────────","rabbitmqctl list_queues name messages_ready messages_unacked consumers \\","  | awk '$4 == 0 && $2 > 0 { print }'","","# ── 3. 컨슈머 상태 점검 후 재기동 (예: k8s) ────","#   배포 사고면 직전 버전으로 롤백","kubectl rollout status deploy/order-consumer","kubectl rollout undo deploy/order-consumer   # 직전 버전 복구","","# ── 4. 회복 확인: deliver rate 가 살아나는지 ───","curl -s \"http://prometheus:9090/api/v1/query\" \\","  --data-urlencode 'query=sum(rate(rabbitmq_global_messages_delivered_total[1m]))' \\","  | jq '.data.result[0].value[1]'","","# messages_ready 가 내려가면 경보 자동 resolved","","# ── 핵심 정리 (관측 SOP) ───────────────────────","#   1) 플러그인 → /metrics 노출 (Step 1)","#   2) Prometheus scrape 로 시계열 적재 (Step 2)","#   3) Grafana 공식 대시보드로 눈으로 확인 (Step 3)","#   4) PromQL 경보로 24시간 자동 감시 (Step 4)","#   5) 경보 → 런북대로 원인 파악·복구 (Step 5)","echo \"[runbook] follow: 감지 → 원인 → 복구 → resolved 확인\""],
+  };
+
+  // 세계 좌표: 왼쪽 위에 생산자 → 큐 → RabbitMQ 노드 셋, 가운데 Prometheus, 오른쪽에 Grafana · 경보
+  const RMQ = ['#ffe6d5', '#fcc8a6', '#f3ab80']; // RabbitMQ 노드 (주황)
+  const NX = [-200, -100, 0], NH = [84, 70, 70];
+  const PROM = [165, 70], BUS = 70;
+  const PODX = [-345, -305, -265, -225];
+  const R = {
+    pub: [[-440, 30], [-237, 30]],
+    del: [[-200, -37], [-200, -110], [-345, -110]],
+    scrape: (k) => [[118, BUS], [NX[k], BUS], [NX[k], 43]],
+    curl: [[-200, 118], [-200, 43]],
+    curlBack: [[-200, 43], [-200, 118]],
+    graf: [[150, -278], [150, 26]],
+    am: [[205, 46], [225, 46], [225, -118]],
+    page: [[252, -145], [300, -145], [300, -170], [333, -170]],
+  };
+
+  // 수치 (원본 페이지의 설명용 예시 값)
+  const IDLE = { ready: 12, pub: 48, del: 46, cons: 4 };
+  const RUN = { ready: 35, pub: 48, del: 46, cons: 4 };
+  const LAG = { ready: 120, pub: 60, del: 44, cons: 3 };
+  const HUD4 = ['ready', 'pub', 'del', 'cons'];
+  const BASE = ['prod', 'queue', 'rmq', 'ports', 'cons', 'pubL', 'delL'];
+  const MON = [...BASE, 'prom', 'bus'];
+  const VIEW = [...MON, 'graf', 'gLink'];
+  const ALERT = [...VIEW, 'rack', 'rackL', 'am', 'amL'];
+  const ALL = [...ALERT, 'pager', 'pL'];
+  const SCR = ['scrape0', 'scrape1', 'scrape2'];
+  const NEAR = [-500, -340, 760, 431]; // 앞 네 단계: 브로커 쪽만 확대
+
+  ISO.Lesson({
+    meta: {
+      topic: 'RabbitMQ', topicId: 'rabbitmq', part: 'Part V. 운영 · 보안 · 사이징', id: 'V-1-1', kick: 'Part V. 운영 · 보안 · 사이징 · 챕터 1 / 4',
+      title: 'Monitoring (Prometheus)', sub: '플러그인으로 지표를 열고, Prometheus가 긁고, 경보가 사람을 깨우기까지.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-1-1.html', next: './V-1-2.html',
+    },
+    hud: [
+      { k: 'ready', label: 'messages_ready', fmt: 'int', tone: (v) => (v >= 1000 ? 'bad' : '') },
+      { k: 'pub', label: 'publish / 초', fmt: 'int' },
+      { k: 'del', label: 'deliver / 초', fmt: 'int', tone: (v) => (v < 1 ? 'bad' : '') },
+      { k: 'cons', label: 'consumers', fmt: 'int', tone: (v) => (v < 1 ? 'bad' : '') },
+    ],
+    init: IDLE,
+    viewBox: [-505, -330, 1040, 590],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '메시지'], ['#e6e6e1', 'scrape 요청'], ['#c5e9b7', '지표 응답'], ['#c2d5f7', 'Grafana 쿼리'], ['#f8bdbd', 'alert']],
+    code: CODE,
+    learn: [['rabbitmq_prometheus로 :15692/metrics 열기', 1], ['pull 방식 scrape와 per-object · up', 5], ['ready · unacked · rate로 적체 읽기', 7], ['for로 오탐을 거르는 경보와 사고 대응', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW, T } = ctx;
+      const grp = (id, layer) => node(id, el('g', { class: 'n' }, layer || L.node));
+
+      // 연결선
+      link(grp('pubL', L.link), R.pub, 'soft');
+      link(grp('delL', L.link), R.del, 'soft');
+      const bus = grp('bus', L.link);
+      [0, 1, 2].forEach((k) => link(bus, R.scrape(k)));
+      link(grp('termL', L.link), R.curl, 'dash');
+      link(grp('gLink', L.link), R.graf, 'soft');
+      link(grp('amL', L.link), R.am);
+      link(grp('pL', L.link), R.page);
+      link(grp('rackL', L.link), [[200, 92], [228, 106]], 'dash');
+
+      // 바닥 강조 고리
+      spot('rmq', [-100, 0], 150); spot('queue', [-316, 0], 86); spot('prom', PROM, 70); spot('graf', [100, -270], 110);
+      spot('rack', [283, 112], 70); spot('cons', [-285, -128], 86); spot('am', [290, -158], 100);
+
+      // 생산자 · 큐 · 컨슈머
+      const prod = node('prod', server(L.node, { x: -476, y: -25, w: 62, d: 50, h: 52, tone: 'app' }));
+      faceText(prod, { at: [-471, 25, 8], face: 'left', text: 'producer', size: 11, fit: 52 });
+      const queue = grp('queue');
+      box(queue, { x: -392, y: -16, w: 152, d: 32, h: 5, tone: RMQ });
+      const cubes = [];
+      for (let k = 0; k < 20; k++) cubes.push({ k, x: -254 - (k % 10) * 14, z: 5 + Math.floor(k / 10) * 12 });
+      [...cubes].sort((a, b) => a.z - b.z || a.x - b.x).forEach((c) => { c.g = box(queue, { x: c.x, y: -6, w: 12, d: 12, h: 11, z: c.z, tone: 'user', noShadow: true }); c.g.classList.add('off'); });
+      const cons = grp('cons');
+      const pods = PODX.map((x) => box(cons, { x, y: -140, w: 24, d: 24, h: 26, tone: 'app' }));
+
+      // RabbitMQ 노드 셋과 :15692 창구
+      const rmq = grp('rmq');
+      NX.forEach((x, k) => {
+        const s = server(rmq, { x: x - 35, y: -35, w: 70, d: 70, h: NH[k], tone: RMQ });
+        faceText(s, { at: [x - 30, 35, 10], face: 'left', text: 'rabbit-' + (k + 1), size: 11, fit: 56 });
+      });
+      const ports = grp('ports');
+      const plates = NX.map((x) => box(ports, { x: x - 14, y: 35, w: 28, d: 6, h: 18, z: 34, tone: 'dark', noShadow: true }));
+
+      // 터미널 (사람이 curl 로 확인)
+      const term = node('term', box(L.node, { x: -215, y: 120, w: 30, d: 26, h: 22, tone: 'dark' }));
+      faceText(term, { at: [-211, 146, 7], face: 'left', text: '$ _', size: 10, cls: 'light' });
+
+      // Prometheus · 경보 규칙 선반 · Alertmanager · 호출
+      node('prom', cyl(L.node, { x: PROM[0], y: PROM[1], r: 46, h: 88, tone: 'db', bands: [0.33, 0.66] }));
+      const rack = grp('rack');
+      box(rack, { x: 226, y: 100, w: 114, d: 24, h: 4, tone: 'mute' });
+      const rules = [0, 1, 2, 3, 4].map((k) => {
+        const b = box(rack, { x: 230 + k * 22, y: 104, w: 18, d: 16, h: 14, z: 4, tone: 'mute', noShadow: true });
+        faceText(b, { at: [235 + k * 22, 120, 7], face: 'left', text: String(k + 1), size: 11 });
+        return b;
+      });
+      const am = node('am', box(L.node, { x: 200, y: -170, w: 50, d: 50, h: 40, tone: 'mute' }));
+      const pager = node('pager', server(L.node, { x: 335, y: -188, w: 36, d: 36, h: 34, tone: 'mute' }));
+
+      // Grafana 화면: 세운 판 위에 ready(주황)·deliver(초록) 선이 시간에 따라 그려진다
+      const graf = grp('graf');
+      box(graf, { x: 74, y: -290, w: 50, d: 12, h: 4, tone: 'mute' });
+      panel(graf, { x: 4, y: -284, w: 190, h: 118, plane: 'xz', tone: 'dark' });
+      faceText(graf, { at: [14, -284, 104], face: 'left', text: 'RabbitMQ-Overview', size: 11, fit: 130, cls: 'light' });
+      const GX0 = 20, GX1 = 180, GY = -283.5, HN = 28;
+      const axis = el('polyline', { fill: 'none', stroke: '#6b7280', 'stroke-width': 1, points: [[GX0, GY, 88], [GX0, GY, 14], [GX1, GY, 14]].map((p) => P(...p).map((n) => n.toFixed(1)).join(',')).join(' ') }, graf);
+      const lineR = el('polyline', { fill: 'none', stroke: '#fb923c', 'stroke-width': 2.6, 'stroke-linejoin': 'round' }, graf);
+      const lineD = el('polyline', { fill: 'none', stroke: '#4ade80', 'stroke-width': 2.2, 'stroke-linejoin': 'round' }, graf);
+      void axis;
+      const hr = Array(HN).fill(IDLE.ready), hd = Array(HN).fill(IDLE.del);
+      const zr = (r) => 16 + (68 * Math.log10(1 + Math.max(0, r))) / Math.log10(3401);
+      const zd = (d) => 16 + 68 * Math.min(1, Math.max(0, d) / 60);
+      const drawChart = () => {
+        const pts = (h, f) => h.map((v, i) => P(GX0 + ((GX1 - GX0) * i) / (HN - 1), GY, f(v)).map((n) => n.toFixed(1)).join(',')).join(' ');
+        lineR.setAttribute('points', pts(hr, zr)); lineD.setAttribute('points', pts(hd, zd));
+      };
+      drawChart();
+
+      // 꼬리표
+      tag('q', { at: [-316, 0, 18], text: 'queue order.events', dx: -60, dy: 64, tone: 'mono' });
+      tag('depth', { at: [-316, 0, 18], text: 'ready 3,400', dx: -60, dy: 64, tone: 'bad mono' });
+      tag('gap', { at: [-316, 0, 18], text: 'publish 60 > deliver 44', dx: -60, dy: 64, tone: 'bad mono' });
+      tag('portOff', { at: [-200, 41, 42], text: ':15692 닫힘', dx: -84, dy: 46, tone: 'bad mono' });
+      tag('port', { at: [-200, 41, 42], text: '/metrics :15692 열림', dx: -96, dy: 46, tone: 'brand mono' });
+      tag('cons', { at: [-285, -128, 26], text: 'order-consumer × 4', dx: 80, dy: -40 });
+      tag('noRestart', { at: [0, 0, 70], text: '재시작 없음', dx: 90, dy: -60, hand: true, tone: 'brand' });
+      tag('term', { at: [-200, 133, 22], text: '$ curl :15692/metrics', dx: -80, dy: -46, tone: 'mono' });
+      tag('detail', { at: [0, 41, 35], text: '/metrics/detailed · family로 좁힘', dx: 80, dy: 50, tone: 'mute' });
+      tag('ready', { at: [-250, 0, 18], text: 'ready · 아직 아무도 안 가져감', dx: -60, dy: -70 });
+      tag('unacked', { at: [-200, -110, 0], text: 'unacked · 받고 ack 전', dx: 96, dy: 10 });
+      tag('wm', { at: [0, -35, 70], text: 'watermark = 1 → publish 차단', dx: 96, dy: 34, tone: 'bad' });
+      tag('prom', { at: [PROM[0], PROM[1], 88], text: 'Prometheus · TSDB', dx: 80, dy: -40 });
+      tag('every', { at: [60, BUS, 0], text: '15s마다 GET', dx: 0, dy: 46, tone: 'brand mono' });
+      tag('up', { at: [0, 0, 70], text: 'up = 1 · 3 / 3', dx: 70, dy: -50, tone: 'brand mono' });
+      tag('perobj', { at: [-40, BUS, 0], text: 'job rabbitmq · /metrics/per-object', dx: 10, dy: 56, tone: 'mono' });
+      tag('graf', { at: [99, -284, 118], text: 'Grafana · ID 10991', dx: -70, dy: -26 });
+      tag('rise', { at: [180, -283, 84], text: 'ready ↗', dx: 66, dy: -36, hand: true, tone: 'bad' });
+      tag('rack', { at: [240, 112, 18], text: 'alert.rules.yml', dx: -70, dy: 50, tone: 'mono' });
+      tag('fire', { at: [262, 112, 18], text: '② NoConsumers · firing', dx: -90, dy: 52, tone: 'bad mono' });
+      tag('resolved', { at: [262, 112, 18], text: '경보 resolved', dx: -70, dy: 52, tone: 'brand' });
+      tag('am', { at: [225, -145, 40], text: 'Alertmanager :9093', dx: -96, dy: -24 });
+      tag('pager', { at: [353, -170, 34], text: 'PagerDuty · Slack', dx: -20, dy: 64 });
+      tag('dead', { at: [-285, -128, 26], text: 'consumers 0', dx: 110, dy: -34, hand: true, tone: 'bad' });
+      tag('undo', { at: [-285, -128, 26], text: 'kubectl rollout undo', dx: 96, dy: -40, tone: 'brand mono' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        pub: { path: R.pub, rate: 1.1, speed: 150, tone: 'user' },
+        pubHot: { path: R.pub, rate: 1.6, speed: 160, tone: 'user' },
+        del: { path: R.del, rate: 1.0, speed: 150, tone: 'user' },
+        delSlow: { path: R.del, rate: 0.6, speed: 130, tone: 'user' },
+        graf: { path: R.graf, rate: 0.5, speed: 170, tone: 'app', back: true, backTone: 'ok' },
+        amF: { path: R.am, rate: 0.9, speed: 140, tone: 'bad' },
+        page: { path: R.page, rate: 0.9, speed: 140, tone: 'bad' },
+      });
+      [0, 1, 2].forEach((k) => (FLOW['scrape' + k] = { path: R.scrape(k), rate: 0.32, speed: 190, tone: 'mute', back: true, backTone: 'ok' }));
+
+      // 장면 손잡이
+      const port = (k, open) => paint(plates[k], open ? 'ok' : 'dark'); // 닫힘: 검은 판, 열림: 초록 판
+      const RT = { 0: null, 1: 'mute', P: 'user', F: 'bad' };
+      const rule = (k, st) => { if (st === '0') dashed(rules[k], true); else dashed(rules[k], false, RT[st]); };
+      const amOn = (on) => { paint(am, on ? 'bad' : 'mute'); };
+      const page = (on) => { pager._led.classList.toggle('hot', !!on); paint(pager, on ? 'bad' : 'mute'); };
+
+      let nc = -1, np = -1, acc = 0, depthTxt = '';
+      return {
+        port, rule, am: amOn, page,
+        enter(s, i, instant) {
+          const op = s.port == null ? 1 : s.port;
+          [0, 1, 2].forEach((k) => port(k, !!op));
+          (s.rules || '00000').split('').forEach((st, k) => rule(k, st));
+          amOn(!!s.am); page(!!s.page);
+          if (instant) { hr.fill(s.v.ready); hd.fill(s.v.del); drawChart(); }
+        },
+        draw(v, dt) {
+          const n = v.ready <= 0 ? 0 : Math.max(1, Math.min(20, Math.round(2 + (18 * Math.log10(Math.max(1, v.ready))) / Math.log10(3400))));
+          if (n !== nc) { cubes.forEach((c) => c.g.classList.toggle('off', c.k >= n)); nc = n; }
+          const p = Math.round(v.cons);
+          if (p !== np) { pods.forEach((g, k) => dashed(g, k >= p, 'app')); np = p; }
+          acc += dt;
+          if (acc > 0.28) { acc = 0; hr.push(v.ready); hr.shift(); hd.push(v.del); hd.shift(); drawChart(); }
+          if (!T.depth.classList.contains('off')) {
+            const t = 'ready ' + Math.round(v.ready).toLocaleString('en-US');
+            if (t !== depthTxt) { T.depth._say(t); depthTxt = t; T.depth.classList.toggle('bad', v.ready >= 1000); T.depth.classList.toggle('brand', v.ready < 1000); }
+          }
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '창구가 없다', title: '브로커는 지표를 스스로 내보내지 않는다',
+        body: ['생산자가 큐 order.events에 메시지를 넣고 컨슈머 4대가 꺼내 갑니다. 그런데 이 큐가 얼마나 밀렸는지 기계가 읽을 길이 없습니다. RabbitMQ는 <b>rabbitmq_prometheus</b> 플러그인을 켜기 전까지 Prometheus 지표를 내보내지 않습니다.', '사람이 보는 Management UI(:15672)는 있지만, Prometheus가 긁어 갈 창구 :15692는 닫혀 있습니다.'],
+        code: ['enable_prometheus.sh', 1, 8, [4, 5, 6, 7, 8]],
+        v: IDLE, hudOff: HUD4, port: 0, view: NEAR, show: BASE, tags: ['q', 'portOff', 'cons'], spot: 'rmq', flows: ['pub', 'del'],
+        board: { h: '포트 두 개', l: ':15672  Management UI · 사람이 봄\n:15692  /metrics · <span class="bad">닫힘</span>' } },
+      { g: '해법', nm: '플러그인 켜기', title: '명령 한 줄이면 :15692가 열린다',
+        body: ['노드에서 <b>rabbitmq-plugins enable rabbitmq_prometheus</b>를 실행합니다. 재시작 없이 바로 15692 포트에 /metrics가 열립니다. plugins list에서 E* 표시로 켜졌는지 봅니다.', 'enable은 실행한 노드에만 적용됩니다. 한 노드만 켜면 그 노드의 지표만 나가므로 세 노드에서 모두 실행합니다.'],
+        call: ['주의', '빠진 노드가 있으면 그 노드에 있는 큐의 지표가 통째로 사라집니다.'],
+        code: ['enable_prometheus.sh', 10, 14, [11, 14]],
+        v: IDLE, hudOff: HUD4, port: 0, view: NEAR, show: BASE, tags: ['port', 'noRestart'], spot: 'rmq', flows: ['pub', 'del'],
+        board: { h: 'plugins list', l: '[<span class="hi">E*</span>] rabbitmq_prometheus\nE* = 직접 켬 · e* = 의존성으로 켜짐' },
+        run: async (api) => {
+          await api.wait(600);
+          for (let k = 0; k < 3; k++) {
+            if (!api.alive()) return;
+            api.scene.port(k, true); api.burst([NX[k], 41, 42], 'ok');
+            await api.wait(650);
+          }
+        } },
+      { g: '원리', nm: 'curl 확인', title: 'curl로 긁어 보면 텍스트 지표가 나온다',
+        body: ['/metrics는 기계가 읽는 창구입니다. curl로 긁으면 <b>Prometheus 텍스트 형식</b>으로 지표 수백 개가 한 줄씩 나옵니다. grep으로 큐 적체 지표만 골라 봅니다.', '기본 /metrics는 모든 큐를 합친 값입니다. 큐별 세부 값은 /metrics/detailed에 family를 붙여 좁혀서 긁습니다. 큐가 많을수록 이 응답이 무거워집니다.'],
+        code: ['enable_prometheus.sh', 16, 27, [18, 21, 22, 27]],
+        v: IDLE, view: NEAR, show: [...BASE, 'term', 'termL'], tags: ['term', 'detail'], spot: null, flows: ['pub', 'del'],
+        board: { h: 'grep 결과 (값은 예시)', l: 'rabbitmq_queue_messages_ready <span class="hi">12</span>\nrabbitmq_queue_messages_unacked 3\nrabbitmq_queue_messages 15' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: R.curl, tone: 'mute', speed: 170 }); if (!api.alive()) return;
+          await api.shoot({ path: R.curlBack, tone: 'ok', speed: 170 }); if (!api.alive()) return;
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.curl, tone: 'mute', speed: 170 }); if (!api.alive()) return;
+          await api.shoot({ path: R.curlBack, tone: 'ok', speed: 80, size: 16 });
+        } },
+      { g: '원리', nm: '대표 지표', title: '매일 보는 지표는 일곱 개',
+        body: ['수백 개 중 매일 보는 이름은 몇 개뿐입니다. 큐 적체는 messages_ready, 처리 중은 messages_unacked, 소비자는 queue_consumers, 연결 누수는 connections와 channels로 봅니다.', '가장 무서운 것은 메모리·디스크 <b>watermark</b>입니다. 1이 되면 브로커가 publish를 막습니다. 공식 Docker 이미지는 이 플러그인을 기본으로 켜 두지만, enabled_plugins 파일을 직접 덮어쓰면 목록에서 빠질 수 있습니다.'],
+        code: ['enable_prometheus.sh', 29, 41, [30, 31, 32, 33, 34, 35, 36, 40]],
+        v: IDLE, view: NEAR, show: BASE, tags: ['ready', 'unacked', 'wm'], spot: 'queue', flows: ['pub', 'del'],
+        board: { h: '대표 지표', rows: [['지표', '뜻'], ['messages_ready', '대기 (적체)'], ['messages_unacked', '처리 중'], ['queue_consumers', '소비자 수'], ['connections · channels', '누수 감지'], ['watermark 2종', '<span class="bad">1이면 publish 차단</span>']], head: true } },
+      { g: '원리', nm: 'pull 수집', title: 'Prometheus가 15초마다 긁어 간다',
+        body: ['Prometheus는 <b>pull</b> 방식입니다. 브로커는 창구만 열어 두고, 언제 긁을지는 Prometheus가 정합니다. 긁어 온 값은 시계열 DB에 쌓입니다.', 'Prometheus의 scrape_interval 기본값은 1분입니다. RabbitMQ 문서는 15초를 최소로 권합니다. scrape_timeout 10s는 주기보다 짧게 둡니다. 더 자주 긁으면 저장량과 브로커 부하가 함께 늘어납니다.'],
+        call: ['핵심', '브로커는 지표를 보내지 않습니다. Prometheus가 가져갑니다.'],
+        code: ['prometheus.yml', 1, 11, [5, 9, 10, 11]],
+        v: RUN, show: MON, tags: ['prom', 'every'], spot: 'prom', flows: ['pub', 'del', ...SCR],
+        board: { h: 'global', l: 'scrape_interval      <span class="hi">15s</span>  (기본 1m)\nevaluation_interval  15s\nscrape_timeout       10s' } },
+      { g: '해법', nm: 'job 등록', title: 'job 하나에 노드 셋, 그리고 up',
+        body: ['scrape_configs에 rabbitmq job을 만들고 세 노드의 :15692를 targets로 나열합니다. cluster 라벨로 환경을 구분하고, job_name은 모든 시계열에 job="rabbitmq" 라벨로 붙습니다. 노드가 자주 바뀌면 static_configs 대신 서비스 디스커버리를 씁니다.', '기본 /metrics에는 queue 라벨이 없어서 큐별 경보를 쓰려면 <b>/metrics/per-object</b>를 긁습니다. Prometheus는 target마다 <b>up</b>을 만듭니다. 1이면 수집 성공, 0이면 노드나 네트워크 장애입니다.'],
+        code: ['prometheus.yml', 23, 43, [25, 26, 29, 30, 31, 33, 43]],
+        v: RUN, show: MON, tags: ['up', 'perobj', 'prom'], spot: 'rmq', flows: ['pub', 'del', ...SCR],
+        board: { h: 'Status › Targets', l: 'rabbit-1:15692  <span class="ok">UP</span>\nrabbit-2:15692  <span class="ok">UP</span>\nrabbit-3:15692  <span class="ok">UP</span>\nup{job="rabbitmq"} = 1' } },
+      { g: '결과', nm: 'Grafana', title: '대시보드는 공식 ID로 가져온다',
+        body: ['대시보드를 직접 그리지 않습니다. Grafana에서 공식 대시보드 <b>10991</b>(RabbitMQ-Overview)을 Import하고 Prometheus 데이터소스만 고르면 그래프가 바로 뜹니다. Erlang 분산 통신은 11352(Erlang-Distribution)로 봅니다.', 'UI로 Import한 대시보드는 Grafana 데이터를 보존하지 않는 컨테이너라면 새로 띄울 때 사라집니다. provisioning으로 JSON 폴더를 등록해 두면 재배포해도 그대로 살아납니다.'],
+        code: ['grafana-dashboards.yml', 1, 16, [5, 6, 11, 13, 16]],
+        v: RUN, show: VIEW, tags: ['graf', 'prom'], spot: 'graf', flows: ['pub', 'del', ...SCR, 'graf'],
+        board: { h: 'provisioning', l: 'provider  rabbitmq\nfolder    RabbitMQ\npath      /var/lib/grafana/dashboards' } },
+      { g: '원리', nm: '적체 읽기', title: 'ready가 오르면 소비가 못 따라가는 중',
+        body: ['messages_ready는 아무도 가져가지 않은 메시지, unacked는 컨슈머가 받아 놓고 아직 ack하지 않은 메시지입니다. unacked만 크면 처리가 느린 것이고, <b>ready가 크면 아예 못 가져가는 것</b>입니다.', '유입과 소비는 rate(…[5m])로 초당 값을 냅니다. publish 60에 deliver 44면 초당 16건씩 쌓입니다. 순간값보다 추세로 봅니다. connections·channels가 톱니 없이 계속 오르면 연결을 닫지 않는 코드가 있습니다.'],
+        code: ['grafana-dashboards.yml', 18, 41, [21, 24, 27, 30, 33]],
+        v: LAG, show: VIEW, tags: ['gap', 'rise', 'cons'], say: { cons: 'order-consumer × 3' }, spot: 'graf', flows: ['pubHot', 'delSlow', ...SCR, 'graf'],
+        board: { h: '패널 쿼리', l: 'sum by (queue) (…messages_ready)\nrate(…received_total[5m])   <span class="bad">60/s</span>\nrate(…delivered_total[5m])  44/s\n→ 초당 <span class="bad">16건</span>씩 쌓임' } },
+      { g: '해법', nm: '경보 규칙', title: '조건이 for 동안 참이면 firing',
+        body: ['대시보드는 누가 보고 있어야 압니다. 경보 규칙은 Prometheus가 evaluation_interval마다 PromQL을 평가하며 24시간 감시합니다. expr이 참이 되면 pending, <b>for</b> 동안 계속 참이면 firing이 되어 Alertmanager로 갑니다.', '① 큐 적체는 ready 합이 1,000을 넘은 채 5분이면 warning입니다. ② consumer 0은 consumers == 0 and ready > 0이 3분이면 critical입니다. and로 묶어야 비어 있는 유휴 큐에서 울리지 않습니다.'],
+        code: ['alert.rules.yml', 7, 28, [12, 13, 15, 22, 23, 25]],
+        v: LAG, show: ALERT, tags: ['rack', 'am'], rules: '11000', spot: 'rack', flows: ['pubHot', 'delSlow', ...SCR, 'graf'],
+        board: { h: '규칙 하나의 상태', l: 'inactive\n→ <span class="hi">pending</span>  expr 이 참\n→ <span class="bad">firing</span>   for 동안 계속 참\n→ Alertmanager' } },
+      { g: '해법', nm: '나머지 셋', title: '자원 알람 · 노드 다운 · unroutable',
+        body: ['③ watermark가 1이면 이미 publish가 막힌 상태라 for를 1m으로 짧게 둡니다. ④ 노드가 죽으면 그 노드 지표도 함께 사라집니다. 브로커 지표로는 못 잡고, Prometheus가 만드는 <b>up == 0</b>이 유일한 단서입니다.', '⑤ 바인딩 없는 exchange로 발행하면 메시지가 조용히 버려집니다. unroutable_dropped의 rate가 0보다 크면 설정 오류입니다. severity로 나눠 critical은 PagerDuty로 호출하고 warning은 Slack으로 보내면 알람 피로가 줄어듭니다.'],
+        code: ['alert.rules.yml', 30, 58, [32, 33, 42, 43, 52]],
+        v: LAG, show: ALL, tags: ['rack', 'am', 'pager'], rules: '11111', spot: 'am', flows: ['pubHot', 'delSlow', ...SCR, 'graf'],
+        board: { h: 'alert.rules.yml', rows: [['규칙', '조건', 'for'], ['① 적체', 'ready > 1000', '5m'], ['② 소비자 0', 'consumers == 0 and ready > 0', '3m'], ['③ 자원 알람', 'watermark == 1', '1m'], ['④ 노드 다운', 'up == 0', '1m'], ['⑤ unroutable', 'rate(…dropped) > 0', '5m']], head: true } },
+      { g: '문제', nm: '사고', title: '컨슈머가 전멸하자 3분 만에 호출이 왔다',
+        body: ['배포 사고로 컨슈머 4대가 모두 죽었습니다. 메시지는 계속 들어오는데 deliver는 0입니다. messages_ready가 3분 만에 120에서 <b>3,400</b>으로 오릅니다(분당 약 1,100).', 'NoConsumers(critical)가 3분 뒤 먼저 firing해 PagerDuty가 온콜을 부릅니다. QueueBacklog는 아직 pending입니다. 온콜은 경보와 같은 PromQL을 Prometheus API로 다시 돌려 문제 큐를 찾고, rabbitmqctl list_queues로 브로커에서 직접 확인합니다.'],
+        call: ['핵심', 'consumers 0과 ready 급증이 함께 보이면 컨슈머 장애입니다.'],
+        code: ['incident_runbook.sh', 1, 16, [4, 5, 10, 11, 12, 15, 16]],
+        v: { ready: 120, pub: 60, del: 44, cons: 4 }, hudOff: ['pub'], show: ALL, tags: [], rules: '11111', spot: 'cons', flows: ['pub', 'del', ...SCR, 'graf'],
+        board: { h: '문제 큐 찾기', l: 'consumers == 0 and ready > 0\n→ queue <span class="bad">order.events</span>\nrabbitmqctl list_queues\n→ ready 3400 · unacked 0 · consumers 0' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let k = 3; k >= 0; k--) { if (!api.alive()) return; api.set({ cons: k }, 250); await api.wait(380); }
+          if (!api.alive()) return;
+          api.flow('del', false); api.show('dead');
+          api.set({ del: 0 }, 600); api.set({ ready: 3400 }, 3600);
+          await api.wait(1300); if (!api.alive()) return;
+          api.scene.rule(1, 'P'); api.show('depth');
+          await api.wait(1400); if (!api.alive()) return;
+          api.scene.rule(1, 'F'); api.scene.rule(0, 'P'); api.scene.am(true); api.flow('amF'); api.show('fire');
+          await api.wait(900); if (!api.alive()) return;
+          api.scene.page(true); api.flow('page'); api.show('pager');
+        } },
+      { g: '정리', nm: '복구 · SOP', title: '롤백하고, 회복은 지표로 확인한다',
+        body: ['배포 사고라면 원인 분석보다 복구가 먼저입니다. kubectl rollout undo로 직전 버전을 띄우면 consumers가 4로 돌아오고, NoConsumers는 다음 평가에서 풀립니다. deliver rate가 52/s로 살아나는지 API로 확인합니다.', 'QueueBacklog는 ready가 1,000 아래로 내려가야 resolved가 됩니다. 노출 → 수집 → 대시보드 → 경보 → 런북, 이 다섯 단계가 한 절차로 이어져야 관측이 제값을 합니다.'],
+        call: ['정리', '관측은 도구 다섯 개가 아니라 하나의 절차입니다.'],
+        code: ['incident_runbook.sh', 18, 36, [21, 24, 25, 28, 31, 32, 33, 34, 35]],
+        v: { ready: 3400, pub: 60, del: 0, cons: 0 }, hudOff: ['pub'], show: ALL, tags: ['depth'], rules: 'PF111', am: true, page: true, spot: 'cons', flows: ['pub', ...SCR, 'graf', 'amF', 'page'],
+        board: { h: '관측 SOP', l: '1) 플러그인 → /metrics 노출\n2) Prometheus scrape\n3) Grafana 공식 대시보드\n4) PromQL 경보 · 24시간\n5) 런북 → resolved 확인' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          api.show('undo');
+          for (let k = 1; k <= 4; k++) { if (!api.alive()) return; api.set({ cons: k }, 250); await api.wait(300); }
+          if (!api.alive()) return;
+          api.flow('del', { rate: 1.6 }); api.set({ del: 52 }, 900);
+          await api.wait(900); if (!api.alive()) return;
+          api.scene.rule(1, '1'); api.scene.rule(0, 'F'); api.flow('page', false); api.scene.page(false);
+          api.set({ ready: 1200 }, 1800);
+          await api.wait(1900); if (!api.alive()) return;
+          api.set({ ready: 35, del: 48 }, 1800);
+          await api.wait(1500); if (!api.alive()) return;
+          api.scene.rule(0, '1'); api.scene.am(false); api.flow('amF', false); api.flow('del', true); api.show('resolved');
+        } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

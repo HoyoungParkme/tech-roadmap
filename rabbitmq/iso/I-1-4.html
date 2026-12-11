@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Producer / Consumer + ack · RabbitMQ</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* RabbitMQ I-1-4. Producer / Consumer + ack — 메시지 하나가 큐를 떠나 지워지기까지 */
+(() => {
+  const { el, box, server, cyl, link, label, faceText } = ISO;
+
+  // 기존 챕터의 코드 (rabbitmq/part1/I-1-4.html 에서). 고친 줄: ack_modes.py 52, verify_and_operate.sh 10
+  const CODE = {
+    'basic_flow.py': ["\"\"\"","basic_flow.py — RabbitMQ 기본 발행/소비 흐름 (pika)","","핵심:","  - 프로듀서는 exchange 로 publish (큐를 직접 지정하지 않음)","  - 컨슈머는 queue 를 구독하면 브로커가 push(deliver)","  - 아직 ack 는 다루지 않음 (Step 2)","\"\"\"","import json","import pika","","","def connect() -> pika.BlockingConnection:","    \"\"\"로컬 브로커 연결을 생성한다","","    Returns:","        BlockingConnection 인스턴스","    \"\"\"","    return pika.BlockingConnection(","        pika.ConnectionParameters(host=\"localhost\", port=5672)","    )","","","# ── Producer: exchange 로 publish ─────────────────","def publish_order(order_id: int, amount: int) -> None:","    \"\"\"주문 메시지를 orders exchange 로 발행한다","","    Args:","        order_id: 주문 식별자","        amount: 결제 금액(원)","    \"\"\"","    conn = connect()","    ch = conn.channel()","    ch.exchange_declare(\"orders\", exchange_type=\"direct\", durable=True)","    ch.queue_declare(queue=\"orders.queue\", durable=True)","    ch.queue_bind(\"orders.queue\", \"orders\", routing_key=\"order.created\")","","    body = json.dumps({\"order_id\": order_id, \"amount\": amount})","    ch.basic_publish(","        exchange=\"orders\",","        routing_key=\"order.created\",","        body=body,","    )","    print(f\"[publish] order_id={order_id}\")","    conn.close()","","","# ── Consumer: queue 구독 → deliver 수신 ───────────","def consume() -> None:","    \"\"\"orders.queue 를 구독하고 메시지를 출력한다 (ack 는 Step 2)\"\"\"","    conn = connect()","    ch = conn.channel()","","    def on_message(ch, method, properties, body):","        order = json.loads(body)","        print(f\"[deliver] {order}\")  # 아직 ack 하지 않음","","    ch.basic_consume(queue=\"orders.queue\", on_message_callback=on_message)","    ch.start_consuming()","","","if __name__ == \"__main__\":","    publish_order(42, 19900)","    consume()"],
+    'ack_modes.py': ["\"\"\"","ack_modes.py — auto-ack vs manual ack 비교","","핵심:","  - auto_ack=True  → deliver 즉시 삭제 (유실 위험)","  - auto_ack=False → 처리 후 basic_ack 해야 삭제 (권장)","  - 성공 basic_ack / 재시도 basic_nack(requeue=True)","  - 폐기 basic_nack(requeue=False) → DLX (Step 5)","\"\"\"","import json","import pika","","","# ── ❌ 위험: auto-ack (유실 가능) ─────────────────","def consume_auto_ack(ch) -> None:","    \"\"\"받는 즉시 삭제 — 처리 중 죽으면 메시지 증발\"\"\"","    def on_message(ch, method, properties, body):","        process_payment(json.loads(body))  # 여기서 crash 하면?","        # 이미 큐에서 지워졌다 → 복구 불가","    ch.basic_consume(","        queue=\"orders.queue\",","        on_message_callback=on_message,","        auto_ack=True,   # ← 위험","    )","","","# ── ✅ 권장: manual ack ──────────────────────────","def consume_manual_ack(ch) -> None:","    \"\"\"처리 성공 후에만 basic_ack — 유실 없음\"\"\"","    def on_message(ch, method, properties, body):","        tag = method.delivery_tag","        try:","            order = json.loads(body)","            process_payment(order)                 # 도메인 로직","            ch.basic_ack(delivery_tag=tag)         # 성공 → 삭제","        except TransientError:","            # 일시 오류(네트워크 등) → 같은 큐로 재시도","            ch.basic_nack(delivery_tag=tag, requeue=True)","        except PermanentError:","            # 복구 불가(스키마 깨짐 등) → 폐기 → DLX","            ch.basic_nack(delivery_tag=tag, requeue=False)","","    ch.basic_qos(prefetch_count=1)","    ch.basic_consume(","        queue=\"orders.queue\",","        on_message_callback=on_message,","        auto_ack=False,  # ← 기본값이자 안전값","    )","","","# ── ack 를 잊으면? ───────────────────────────────","#   • 메시지는 \"unacked\" 로 묶인다 (consumer timeout 기본 30분을 넘기면 채널이 닫히고 큐로 돌아간다)","#   • prefetch 한도가 차면 컨슈머는 더 이상 못 받는다","#   • 채널이 닫히면 unacked 는 자동으로 requeue 된다","#   → 처리 경로 모든 분기에서 ack/nack 을 반드시 호출할 것"],
+    'PrefetchConsumer.java': ["/*"," * PrefetchConsumer.java — RabbitMQ Java client 로 공정 분배 구현"," *"," * 핵심:"," *   - channel.basicQos(prefetch) 로 미확인 메시지 한도 설정"," *   - autoAck=false + 처리 후 basicAck 로 다음 메시지 유도"," *   - prefetch=1 → fair dispatch, 크게 → throughput"," */","package com.example.mq;","","import com.rabbitmq.client.Channel;","import com.rabbitmq.client.Connection;","import com.rabbitmq.client.ConnectionFactory;","import com.rabbitmq.client.DeliverCallback;","","public class PrefetchConsumer {","","    private static final String QUEUE = \"orders.queue\";","","    public static void main(String[] args) throws Exception {","        ConnectionFactory factory = new ConnectionFactory();","        factory.setHost(\"localhost\");","        Connection conn = factory.newConnection();","        Channel channel = conn.createChannel();","","        channel.queueDeclare(QUEUE, true, false, false, null);","","        // ── 공정 분배의 핵심 한 줄 ──────────────────","        // unacked 가 1개 미만인 컨슈머에게만 다음 메시지 전달","        int prefetch = 1;","        channel.basicQos(prefetch);","","        DeliverCallback onDeliver = (consumerTag, delivery) -> {","            long tag = delivery.getEnvelope().getDeliveryTag();","            String body = new String(delivery.getBody());","            try {","                processPayment(body);                 // 무거울 수 있는 작업","                channel.basicAck(tag, false);         // 성공 → 다음 메시지 자격","            } catch (TransientException e) {","                channel.basicNack(tag, false, true);  // requeue=true 재시도","            } catch (Exception e) {","                channel.basicNack(tag, false, false); // requeue=false → DLX","            }","        };","","        // autoAck=false 여야 prefetch 가 의미를 가진다","        channel.basicConsume(QUEUE, false, onDeliver, tag -> {});","    }","","    private static void processPayment(String body) { /* 도메인 로직 */ }","}","","/*"," * 튜닝 가이드"," *   • 처리 시간 불균일       → prefetch 1~5  (공정성 우선)"," *   • 처리 시간 균일 + 고속   → prefetch 20~100 (처리량 우선)"," *   • 측정 지표: consumer utilisation, unacked 그래프"," */"],
+    'publisher_confirms.py': ["\"\"\"","publisher_confirms.py — 발행 확인 + mandatory 로 프로듀서 유실 방지","","핵심:","  - confirm_delivery() → 브로커가 도착을 ack/nack 로 알려줌","  - mandatory=True     → 라우팅 실패 시 폐기 대신 return","  - delivery_mode=2    → 메시지 영속화(디스크) 로 재시작 생존","\"\"\"","import json","import pika","from pika.exceptions import UnroutableError, NackError","","","def make_channel() -> pika.adapters.blocking_connection.BlockingChannel:","    \"\"\"confirm 모드가 켜진 채널을 만든다","","    Returns:","        publisher confirms 가 활성화된 채널","    \"\"\"","    conn = pika.BlockingConnection(","        pika.ConnectionParameters(host=\"localhost\")","    )","    ch = conn.channel()","    ch.confirm_delivery()   # ← 이 채널의 모든 발행은 확인을 받는다","    return ch","","","def publish_reliably(ch, order: dict) -> bool:","    \"\"\"확인·mandatory 를 적용해 안전하게 발행한다","","    Args:","        ch: confirm 모드 채널","        order: 발행할 주문 dict","","    Returns:","        True 면 브로커가 확실히 수신","","    Raises:","        NackError: 브로커 내부 오류로 거절(nack) — 재발행 대상","        UnroutableError: 어떤 큐로도 못 감(mandatory return)","    \"\"\"","    try:","        ch.basic_publish(","            exchange=\"orders\",","            routing_key=\"order.created\",","            body=json.dumps(order),","            properties=pika.BasicProperties(delivery_mode=2),  # 영속화","            mandatory=True,   # 라우팅 실패 시 return","        )","        return True           # 여기 오면 브로커가 확실히 받았다","    except UnroutableError:","        print(\"[unroutable] 바인딩된 큐가 없음 → 설정 점검\")","        return False","    except NackError:","        print(\"[nack] 브로커가 거절 → 잠시 후 재발행\")","        return False","","","# ── 결론 ────────────────────────────────────────","#   confirms = 프로듀서 측 at-least-once 의 필수 조건","#   (ack 는 컨슈머 측, confirms 는 프로듀서 측)"],
+    'verify_and_operate.sh': ["#!/usr/bin/env bash","# verify_and_operate.sh — 발행/소비 신뢰성을 운영에서 눈으로 확인","#","# 핵심 확인 지표:","#   - messages_unacknowledged : ack 안 된(처리 중) 메시지 수","#   - messages_ready          : 아직 전달 안 된 대기 메시지 수","#   - DLX 큐 적재량            : 폐기(requeue=false)된 메시지","set -euo pipefail","","# ── 1. 큐 + DLX 선언 (idempotent · rabbitmqadmin v1 문법, v2 는 --name 형식) ──","rabbitmqadmin declare exchange name=orders type=direct durable=true","rabbitmqadmin declare exchange name=dlx.exchange type=direct durable=true","rabbitmqadmin declare queue name=orders.queue durable=true \\","  arguments='{\"x-dead-letter-exchange\":\"dlx.exchange\"}'","rabbitmqadmin declare queue name=dlq.orders durable=true","rabbitmqadmin declare binding source=orders destination=orders.queue \\","  routing_key=order.created","rabbitmqadmin declare binding source=dlx.exchange destination=dlq.orders \\","  routing_key=order.created","","# ── 2. 테스트 메시지 발행 ─────────────────────────","rabbitmqadmin publish exchange=orders routing_key=order.created \\","  payload='{\"order_id\":42,\"amount\":19900}'","","# ── 3. 신뢰성 지표 관찰 ──────────────────────────","# ack 를 늦게 보내면 unacked 가 올라간다 → 컨슈머 병목 신호","rabbitmqctl list_queues name messages_ready messages_unacknowledged","","# 예상 출력:","#   name          ready   unacked","#   orders.queue  0       1        <- 처리 중(ack 대기)","#   dlq.orders    0       0","","# ── 4. DLX 로 격리된 실패 메시지 확인 ─────────────","# consumer 가 basic_nack(requeue=false) 하면 여기로 쌓인다","rabbitmqadmin get queue=dlq.orders count=5 ackmode=ack_requeue_true","","# ── 5. 멱등성 자가 점검 (핵심 개념) ───────────────","# at-least-once 이므로 같은 message_id 가 두 번 올 수 있다.","# 컨슈머는 처리 전 아래처럼 중복을 걸러야 한다(멱등):","#","#   # Redis SETNX: 처음이면 1, 이미 있으면 0","#   if redis-cli SETNX \"processed:$MESSAGE_ID\" 1 | grep -q 1; then","#     process_payment \"$BODY\"   # 최초 1회만 실제 처리","#   else","#     echo \"duplicate $MESSAGE_ID — skip (멱등)\"","#   fi","#","# 이 한 줄이 \"두 번 처리\"를 \"한 번 처리 + 안전한 스킵\"으로 바꾼다.","","echo \"[done] 발행/소비 신뢰성 점검 완료\""],
+  };
+
+  // 세계 좌표: Producer(왼쪽 위) → orders → orders.queue → 갈림길 → worker 두 대(오른쪽 아래). 뒤쪽에 DLX → dlq.orders
+  const RMQ = ['#ffe6d1', '#ffc79c', '#f7a76b'];   // RabbitMQ 브로커 부품 색 (I-1-1 과 같음)
+  const PX = -50, PE = 20, EX0 = 110, EX1 = 180, EM = 145, QX0 = 240, QX1 = 380, FX = 425, CX = 470, CW = 64, QY = [-80, 80];
+  const DY = -230, DX0 = 230, DX1 = 290, DQ0 = 310, DQ1 = 410, RX = 580, RY = -165;
+  const R = {
+    pub: [[PE, 0], [EM, 0], [QX0 + 10, 0]],
+    toEx: [[PE, -12], [EX0 + 4, -12]],
+    ret: [[EX0 + 4, -12], [PE, -12]],
+    conf: [[QX0 + 10, 14], [PE, 14]],
+    dlv: (i) => [[QX1 - 16, 0], [FX, 0], [FX, QY[i]], [CX + 8, QY[i]]],
+    back: (i) => [[CX + 8, QY[i]], [FX, QY[i]], [FX, 0], [QX1 - 16, 0]],
+    dead: [[260, -20], [260, DY], [DQ0 + 10, DY]],
+    chk: [[CX + 32, QY[0] - CW / 2], [CX + 32, RY], [RX - 26, RY]],
+  };
+
+  const S0 = { rd: 0, un: 0, dl: 0, cf: null, h1: 0, h2: 0 };
+  const BASE = ['prod', 'ex', 'q', 'lines', 'c1'];
+  const TWO = [...BASE, 'c2', 'l2'];
+  const DLX = [...BASE, 'dlx', 'dlq'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'RabbitMQ', topicId: 'rabbitmq', part: 'Part I. RabbitMQ 기초 (AMQP 핵심)', id: 'I-1-4', kick: 'Part I. RabbitMQ 기초 (AMQP 핵심) · 챕터 4 / 4',
+      title: 'Producer / Consumer + ack', sub: '메시지는 언제 큐에서 지워질까. ack가 그 순간을 정한다.',
+      chips: ['입문'], back: '../index.html', old: '../part1/I-1-4.html', next: './II-1-1.html',
+    },
+    hud: [
+      { k: 'rd', label: '대기 (ready)', fmt: 'int' },
+      { k: 'un', label: '미확인 (unacked)', fmt: 'int', tone: (v) => (v >= 1.5 ? 'bad' : '') },
+      { k: 'dl', label: 'dlq.orders', fmt: 'int', tone: (v) => (v >= 0.5 ? 'bad' : '') },
+      { k: 'cf', label: '발행 확인' },
+    ],
+    init: S0,
+    viewBox: [-250, -190, 1010, 540],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '메시지'], ['#c5e9b7', 'ack · confirm'], ['#f8bdbd', '유실 · nack · return'], [RMQ[1], 'Exchange'], ['#c2d5f7', '앱 (Producer · Consumer)']],
+    code: CODE,
+    learn: [['auto-ack와 manual ack의 차이', 3], ['nack의 두 갈래와 DLX', 4], ['prefetch로 일을 고르게 나누기', 7], ['confirms와 멱등으로 완성하는 at-least-once', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // 연결선
+      const ln = (id, paths, cls) => { const g = node(id, el('g', { class: 'n' }, L.link)); paths.forEach((p) => link(g, p, cls)); return g; };
+      ln('lines', [[[PE, 0], [QX0, 0]], [[QX1, 0], [FX, 0], [FX, QY[0]], [CX, QY[0]]]]);
+      ln('l2', [[[FX, 0], [FX, QY[1]], [CX, QY[1]]]]);
+      ln('dlL', [[[260, -20], [260, DY], [DQ0, DY]]], 'dash');
+      ln('rL', [R.chk], 'dash');
+
+      // Producer
+      const prod = node('prod', server(L.node, { x: PX, y: -35, w: PE - PX, d: 70, h: 80, tone: 'app' }));
+      faceText(prod, { at: [PX + 8, 35, 32], face: 'left', text: 'Producer', size: 13, fit: 54 });
+      label(prod, { at: [PX + 35, 0, 80], text: 'order-svc', cls: 'mono halo', dy: -46 });
+
+      // Exchange orders (direct)
+      const ex = node('ex', el('g', { class: 'n' }, L.node));
+      box(ex, { x: EX0, y: -40, w: EX1 - EX0, d: 80, h: 54, tone: RMQ });
+      faceText(ex, { at: [EX0 + 8, 40, 30], face: 'left', text: 'Exchange', size: 12, fit: 56 });
+      label(ex, { at: [EM, 0, 54], text: 'orders', cls: 'mono halo', dy: -44 });
+
+      // Queue orders.queue (머리는 오른쪽)
+      const q = node('q', el('g', { class: 'n' }, L.node));
+      box(q, { x: QX0, y: -20, w: QX1 - QX0, d: 40, h: 6, tone: 'mute' });
+      faceText(q, { at: [QX0 + 8, 14, 6], face: 'top', text: 'orders.queue', size: 12, fit: 96 });
+      const qc = [];
+      for (let k = 3; k >= 0; k--) { const c = box(q, { x: QX1 - 34 - k * 32, y: -13, w: 26, d: 26, h: 18, z: 6, tone: 'user', noShadow: true }); c.classList.add('off'); qc[k] = c; }
+
+      // DLX → dlq.orders (뒤쪽)
+      const dlx = node('dlx', el('g', { class: 'n' }, L.node));
+      box(dlx, { x: DX0, y: DY - 22, w: DX1 - DX0, d: 44, h: 36, tone: RMQ });
+      faceText(dlx, { at: [DX0 + 8, DY + 22, 12], face: 'left', text: 'DLX', size: 13 });
+      label(dlx, { at: [DX0 + 30, DY, 36], text: 'dlx.exchange', cls: 'mono halo', dy: -34 });
+      const dlq = node('dlq', el('g', { class: 'n' }, L.node));
+      box(dlq, { x: DQ0, y: DY - 18, w: DQ1 - DQ0, d: 36, h: 6, tone: 'mute' });
+      faceText(dlq, { at: [DQ0 + 6, DY + 13, 6], face: 'top', text: 'dlq.orders', size: 11, fit: 60 });
+      const dc = [];
+      for (let k = 1; k >= 0; k--) { const c = box(dlq, { x: DQ1 - 32 - k * 30, y: DY - 12, w: 24, d: 24, h: 16, z: 6, tone: 'bad', noShadow: true }); c.classList.add('off'); dc[k] = c; }
+
+      // Consumer 두 대 + 손에 든(미확인) 메시지 칸 3개씩
+      const hands = QY.map((y, i) => {
+        const g = node(i ? 'c2' : 'c1', server(L.node, { x: CX, y: y - CW / 2, w: CW, d: CW, h: 70, tone: 'app' }));
+        faceText(g, { at: [CX + 6, y + CW / 2, 28], face: 'left', text: 'Consumer', size: 12, fit: CW - 12 });
+        label(g, { at: [CX + CW, y + CW / 2, 0], text: i ? 'worker-2 · 느림' : 'worker-1 · 빠름', cls: 'halo', anchor: 'start', dx: 10, dy: 14 });
+        const hs = [];
+        for (let k = 0; k < 3; k++) { const h = box(g, { x: CX + 19, y: y - 13, w: 26, d: 26, h: 18, z: 72 + k * 21, tone: 'user', noShadow: true }); h.classList.add('off'); hs.push(h); }
+        return hs;
+      });
+
+      // 중복 확인 저장소 (Redis SETNX)
+      const rs = node('redis', cyl(L.node, { x: RX, y: RY, r: 26, h: 44, tone: 'cache', bands: [0.5] }));
+      label(rs, { at: [RX, RY, 44], text: 'processed:{id}', cls: 'mono halo', dy: -22 });
+
+      spot('ex', [EM, 0], 60); spot('q', [310, 0], 84); spot('c1', [CX + CW / 2, QY[0]], 56); spot('c2', [CX + CW / 2, QY[1]], 56);
+      spot('prod', [-15, 0], 60); spot('dlq', [320, DY], 100); spot('redis', [RX, RY], 46);
+
+      // 꼬리표
+      tag('push', { at: [FX, QY[0] / 2, 0], text: '브로커가 밀어 준다 (push)', dx: -150, dy: -70, tone: 'brand' });
+      tag('noack', { at: [CX + 32, QY[0], 100], text: 'ack 안 함 → unacked', dx: 60, dy: -40, tone: 'bad' });
+      tag('auto', { at: [CX + 32, QY[0], 70], text: 'auto_ack=True', dx: 70, dy: -40, tone: 'mono' });
+      tag('lost', { at: [CX + 32, QY[0], 40], text: '처리 중 죽음 → 메시지 없음', dx: 30, dy: 90, hand: true, tone: 'bad' });
+      tag('manual', { at: [CX + 32, QY[0], 70], text: '처리 끝 → basic_ack', dx: 70, dy: -40, tone: 'brand' });
+      tag('del', { at: [310, 0, 6], text: 'ack를 받아야 삭제', dx: -40, dy: 70 });
+      tag('rq', { at: [FX, 0, 0], text: 'requeue=True → 큐로', dx: 70, dy: 60, tone: 'mono' });
+      tag('dead', { at: [260, -110, 0], text: 'requeue=False → DLX', dx: -150, dy: -20, tone: 'bad' });
+      tag('stuck', { at: [CX + 32, QY[0], 115], text: 'ack 없음 → 계속 묶임', dx: 70, dy: -30, tone: 'bad' });
+      tag('timeout', { at: [CX + 32, QY[0], 40], text: '30분 초과 → 채널 종료 · 큐로', dx: 30, dy: 90, hand: true, tone: 'bad' });
+      tag('rr', { at: [FX, QY[0] / 2, 0], text: '번갈아 밀어 준다', dx: 60, dy: -90, tone: 'mute' });
+      tag('hoard', { at: [CX, QY[1], 100], text: '느린 쪽에 쌓인다', dx: -120, dy: 10, tone: 'bad' });
+      tag('qos', { at: [CX, QY[1], 80], text: 'basicQos(1) · 1개씩', dx: -120, dy: 10, tone: 'mono' });
+      tag('fair', { at: [CX + 32, QY[0], 95], text: 'ack 빠른 쪽이 더 받는다', dx: 80, dy: -40, hand: true, tone: 'brand' });
+      tag('conf', { at: [-15, 0, 80], text: 'confirm ack = 브로커가 맡았다', dx: -110, dy: 20, tone: 'brand' });
+      tag('ret', { at: [EM, 0, 54], text: '받을 큐 없음 → return', dx: 70, dy: -70, tone: 'bad' });
+      tag('dup', { at: [CX + 32, QY[0], 95], text: '같은 메시지가 또 온다', dx: -80, dy: -50, tone: 'bad' });
+      tag('nx', { at: [RX, RY, 44], text: 'SETNX 0 → 건너뜀', dx: -40, dy: -60, hand: true, tone: 'brand' });
+      tag('ready', { at: [310, 0, 6], text: 'ready · unacked 를 본다', dx: -40, dy: 70, tone: 'mono' });
+      tag('dlqN', { at: [DQ1, DY, 6], text: 'DLQ가 늘면 원인부터', dx: 70, dy: -30, tone: 'bad' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        pub: { path: R.pub, rate: 0.6, speed: 260, tone: 'user' },
+        d1: { path: R.dlv(0), rate: 0.8, speed: 220, tone: 'user', back: true, backTone: 'ok' },
+        d2: { path: R.dlv(1), rate: 0.25, speed: 220, tone: 'user', back: true, backTone: 'ok' },
+        cf: { path: R.conf, rate: 0.6, speed: 260, tone: 'ok' },
+      });
+
+      const seen = { rd: -1, h1: -1, h2: -1, dl: -1 };
+      const fill = (arr, key, v) => {
+        const n = v[key] == null ? 0 : Math.round(v[key]);
+        if (n !== seen[key]) { arr.forEach((c, k) => c.classList.toggle('off', k >= n)); seen[key] = n; }
+      };
+      return {
+        draw(v) { fill(qc, 'rd', v); fill(hands[0], 'h1', v); fill(hands[1], 'h2', v); fill(dc, 'dl', v); },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '발행', title: 'Producer는 exchange에 던지고 끝낸다',
+        body: ['publish_order는 연결을 열고 exchange <b>orders</b>, 큐 orders.queue, 둘을 잇는 binding(order.created)을 선언한 뒤 basic_publish를 부릅니다. 인자는 exchange와 routing key, 본문입니다.', 'exchange가 key에 맞는 binding을 찾아 메시지를 orders.queue에 넣습니다. 아직 아무도 구독하지 않아서 메시지는 대기(ready) 상태로 쌓입니다.'],
+        code: ['basic_flow.py', 24, 45, [34, 35, 36, 39, 40, 41]],
+        v: S0, show: BASE, tags: [], spot: 'q', flows: [],
+        board: { h: 'basic_publish', l: 'exchange     orders\nrouting_key  order.created\nbody         {"order_id": 42, ...}' },
+        run: async (api) => {
+          await api.wait(400);
+          for (let k = 0; k < 3; k++) {
+            await api.shoot({ path: R.pub, tone: 'user', speed: 300 }); if (!api.alive()) return;
+            api.set({ rd: k + 1 }, 200);
+          }
+        } },
+      { g: '원리', nm: '구독', title: '구독하면 브로커가 밀어 준다',
+        body: ['consume은 basic_consume으로 orders.queue를 구독합니다. 이제 Consumer가 묻지 않아도 브로커가 메시지를 <b>밀어 줍니다</b>(push). 콜백 on_message가 메시지마다 불립니다.', '이 예제는 ack를 보내지 않습니다. pika의 기본은 manual ack라서, 받은 메시지는 큐에서 지워지지 않고 미확인(unacked)으로 남습니다.'],
+        code: ['basic_flow.py', 48, 59, [54, 56, 58, 59]],
+        v: { ...S0, rd: 3 }, show: BASE, tags: ['push', 'noack'], spot: 'c1', flows: [],
+        board: { h: '구독 직후', l: 'ready    3 → 0\nunacked  0 → <span class="bad">3</span>\nack      아직 안 보냄' },
+        run: async (api) => {
+          api.hide('noack');
+          await api.wait(400);
+          for (let k = 0; k < 3; k++) {
+            api.set({ rd: 2 - k }, 150);
+            await api.shoot({ path: R.dlv(0), tone: 'user', speed: 320 }); if (!api.alive()) return;
+            api.set({ h1: k + 1, un: k + 1 }, 150);
+          }
+          api.show('noack');
+        } },
+      { g: '문제', nm: 'auto-ack', title: 'auto-ack는 보내는 순간 지운다',
+        body: ['auto_ack=True로 구독하면 브로커는 메시지를 보내자마자 큐에서 지웁니다. 확인을 기다리지 않으니 빠르고 unacked도 0입니다.', '문제는 process_payment 도중 Consumer가 죽을 때입니다. 메시지는 이미 큐에 없고 Consumer 메모리에만 있다가 함께 사라집니다. 결제 같은 일에는 <b>쓰면 안 됩니다</b>.'],
+        call: ['주의', 'auto-ack는 "적어도 한 번"이 아니라 "많아야 한 번"입니다. 잃어도 되는 메시지에만 씁니다.'],
+        code: ['ack_modes.py', 14, 24, [17, 18, 19, 23]],
+        v: { ...S0, rd: 1 }, show: BASE, tags: ['auto', 'lost'], spot: 'c1', flows: [],
+        board: { h: 'auto_ack=True', l: 'deliver  → 즉시 삭제\nunacked  항상 0\ncrash    → <span class="bad">메시지 증발</span>' },
+        run: async (api) => {
+          api.hide('lost');
+          await api.wait(500);
+          api.set({ rd: 0 }, 150);
+          await api.shoot({ path: R.dlv(0), tone: 'user', speed: 300 }); if (!api.alive()) return;
+          api.set({ h1: 1 }, 100);
+          await api.wait(900); if (!api.alive()) return;
+          api.burst([CX + 32, QY[0], 70]); api.set({ h1: 0 }, 100); api.show('lost');
+        } },
+      { g: '해법', nm: 'manual ack', title: '처리가 끝난 뒤에 ack를 보낸다',
+        body: ['auto_ack=False(기본값)로 구독하고, 처리가 끝난 뒤 delivery_tag를 담아 basic_ack를 보냅니다. 브로커는 ack를 받은 뒤에야 메시지를 지웁니다.', '그 사이 Consumer가 죽어 채널이 닫히면 미확인 메시지는 <b>큐로 돌아가</b> 다른 Consumer에게 다시 갑니다. 그래서 manual ack가 기본이자 안전한 선택입니다.'],
+        code: ['ack_modes.py', 27, 48, [31, 34, 35, 47]],
+        v: { ...S0, rd: 1 }, show: BASE, tags: ['manual', 'del'], spot: 'c1', flows: [],
+        board: { h: 'manual ack', l: 'deliver      → unacked 1\nprocess_payment()\nbasic_ack    → <span class="ok">삭제</span>' },
+        run: async (api) => {
+          await api.wait(400);
+          api.set({ rd: 0 }, 150);
+          await api.shoot({ path: R.dlv(0), tone: 'user', speed: 300 }); if (!api.alive()) return;
+          api.set({ h1: 1, un: 1 }, 150);
+          await api.wait(1000); if (!api.alive()) return;
+          api.set({ h1: 0 }, 100);
+          await api.shoot({ path: R.back(0), tone: 'ok', speed: 300 }); if (!api.alive()) return;
+          api.burst([QX1 - 16, 0, 6], 'ok'); api.set({ un: 0 }, 200);
+        } },
+      { g: '원리', nm: 'nack 두 갈래', title: '실패는 다시 넣거나 DLX로 보낸다',
+        body: ['일시 오류면 basic_nack(requeue=True)로 큐에 되돌려 다시 받습니다. 스키마가 깨진 것처럼 고칠 수 없는 메시지는 requeue=False로 버리는데, 큐에 x-dead-letter-exchange가 걸려 있으면 <b>DLX</b>를 거쳐 dlq.orders에 쌓입니다.', 'requeue=True만 계속하면 같은 메시지가 끝없이 돕니다. quorum 큐는 이를 막으려고 RabbitMQ 4.0부터 delivery-limit 기본값 20을 두고, 넘으면 dead-letter합니다.'],
+        code: ['ack_modes.py', 36, 41, [38, 41]],
+        v: { ...S0, rd: 1 }, show: [...DLX, 'dlL'], tags: ['rq', 'dead'], spot: null, flows: [],
+        board: { h: 'basic_nack', l: 'requeue=True   → 같은 큐 (재시도)\nrequeue=False  → DLX → DLQ\nquorum 큐      delivery-limit 20' },
+        run: async (api) => {
+          await api.wait(400);
+          api.set({ rd: 0 }, 100);
+          await api.shoot({ path: R.dlv(0), tone: 'user', speed: 320 }); if (!api.alive()) return;
+          api.set({ h1: 1, un: 1 }, 100); await api.wait(500); api.set({ h1: 0 }, 100);
+          await api.shoot({ path: R.back(0), tone: 'cache', speed: 320 }); if (!api.alive()) return;
+          api.set({ rd: 1, un: 0 }, 150); await api.wait(500); api.set({ rd: 0 }, 100);
+          await api.shoot({ path: R.dlv(0), tone: 'user', speed: 320 }); if (!api.alive()) return;
+          api.set({ h1: 1, un: 1 }, 100); await api.wait(500); api.set({ h1: 0 }, 100);
+          await api.shoot({ path: R.back(0), tone: 'bad', speed: 320 }); if (!api.alive()) return;
+          api.set({ un: 0 }, 100);
+          await api.shoot({ path: R.dead, tone: 'bad', speed: 280 }); if (!api.alive()) return;
+          api.set({ dl: 1 }, 200); api.burst([DQ1 - 20, DY, 6]);
+        } },
+      { g: '주의', nm: 'ack 누락', title: 'ack를 잊으면 메시지가 묶인다',
+        body: ['예외 처리 한 갈래에서 ack도 nack도 부르지 않으면 그 메시지는 unacked로 남습니다. prefetch 한도까지 차면 그 Consumer는 더는 받지 못합니다.', 'RabbitMQ 4.x에는 consumer timeout(기본 <b>30분</b>)이 있어서, 그 시간 안에 ack가 없으면 채널을 닫거나 컨슈머를 취소하고 메시지를 큐로 돌려 보냅니다. 4.3부터는 이 검사가 quorum 큐에만 적용됩니다. 채널이 닫히면 미확인 메시지는 늘 큐로 돌아갑니다.'],
+        call: ['주의', '모든 분기에서 ack나 nack을 부릅니다. 예외 한 갈래만 빠져도 메시지가 묶입니다.'],
+        code: ['ack_modes.py', 51, 55, [52, 53, 54, 55]],
+        v: { ...S0, h1: 3, un: 3 }, show: BASE, tags: ['stuck', 'timeout'], spot: 'c1', flows: [],
+        board: { h: 'ack 누락', l: 'unacked 3 · 새 배달 없음\n30분 초과 → 채널 종료\n→ <span class="hi">ready 3</span> 로 돌아옴' },
+        run: async (api) => {
+          api.hide('timeout');
+          await api.wait(2200); if (!api.alive()) return;
+          api.burst([CX + 32, QY[0], 70]); api.set({ h1: 0 }, 100); api.show('timeout');
+          await api.shoot({ path: R.back(0), tone: 'user', speed: 320 }); if (!api.alive()) return;
+          api.set({ rd: 3, un: 0 }, 300);
+        } },
+      { g: '문제', nm: '쏠림', title: '느린 Consumer에게 일이 쌓인다',
+        body: ['Consumer가 둘이면 브로커는 메시지를 번갈아 밀어 줍니다. 처리 속도는 보지 않습니다. prefetch 한도를 걸지 않으면 느린 worker-2 손에도 메시지가 계속 쌓입니다.', 'worker-1은 금방 ack하고 놀고 있는데, worker-2는 <b>미확인 메시지</b>를 잔뜩 쥐고 하나씩 처리합니다. 전체 처리 시간은 느린 쪽이 정합니다.'],
+        code: ['PrefetchConsumer.java', 1, 8, [5, 6, 7]],
+        v: { ...S0, rd: 4 }, show: TWO, tags: ['rr', 'hoard'], spot: 'c2', flows: [],
+        board: { h: 'prefetch 없음', l: 'worker-1  받으면 바로 ack · 쉼\nworker-2  <span class="bad">unacked 2</span> · 밀림' },
+        run: async (api) => {
+          api.hide('hoard');
+          await api.wait(400);
+          for (let k = 0; k < 4; k++) {
+            const i = k % 2;
+            api.set({ rd: 3 - k }, 100);
+            await api.shoot({ path: R.dlv(i), tone: 'user', speed: 360 }); if (!api.alive()) return;
+            if (i) api.set({ h2: (k + 1) / 2, un: (k + 1) / 2 }, 100);
+            else api.shoot({ path: R.back(0), tone: 'ok', speed: 360 });
+          }
+          api.show('hoard');
+        } },
+      { g: '해법', nm: 'prefetch 1', title: 'prefetch로 미확인 개수를 막는다',
+        body: ['basicQos(1)은 이 Consumer가 미확인 메시지를 <b>1개까지만</b> 들게 합니다. ack를 보내야 다음 메시지를 받으니, 빨리 끝내는 worker-1이 더 많이 받습니다.', 'Java의 basicQos(int)는 global=false라서 컨슈머마다 한도가 걸립니다. autoAck=false여야 prefetch가 의미를 가집니다. 예제의 튜닝 가이드는 처리 시간이 들쭉날쭉하면 1~5, 고르고 빠르면 20~100을 권합니다.'],
+        code: ['PrefetchConsumer.java', 28, 47, [30, 31, 38, 47]],
+        v: { ...S0, rd: 4 }, show: TWO, tags: ['qos', 'fair'], spot: null, flows: [],
+        board: { h: 'basicQos(1)', l: 'worker-1  3건  (ack 빠름)\nworker-2  1건  (처리 중)\nunacked   Consumer마다 최대 1' },
+        run: async (api) => {
+          api.hide('fair');
+          await api.wait(400);
+          api.set({ rd: 3 }, 100);
+          await api.shoot({ path: R.dlv(1), tone: 'user', speed: 360 }); if (!api.alive()) return;
+          api.set({ h2: 1, un: 1 }, 100);
+          for (let k = 0; k < 3; k++) {
+            api.set({ rd: 2 - k }, 100);
+            await api.shoot({ path: R.dlv(0), tone: 'user', speed: 360 }); if (!api.alive()) return;
+            api.set({ h1: 1, un: 2 }, 100); await api.wait(250); api.set({ h1: 0, un: 1 }, 100);
+            await api.shoot({ path: R.back(0), tone: 'ok', speed: 420 }); if (!api.alive()) return;
+          }
+          api.show('fair');
+        } },
+      { g: '해법', nm: 'confirms', title: 'Producer도 확인을 받는다',
+        body: ['ack는 Consumer 쪽 확인입니다. Producer 쪽은 confirm_delivery()로 채널을 confirm 모드로 바꿉니다. 브로커는 메시지를 맡으면 Producer에게 <b>ack</b>를 보냅니다. durable 큐로 가는 영속 메시지(delivery_mode=2)는 디스크에 쓴 뒤, quorum 큐는 과반 복제본이 받은 뒤입니다.', 'mandatory=True를 주면 받을 큐가 하나도 없을 때 조용히 버리지 않고 basic.return으로 돌려줍니다. pika는 이를 UnroutableError로, 브로커의 nack은 NackError로 올립니다.'],
+        code: ['publisher_confirms.py', 42, 56, [47, 48, 50, 51, 54]],
+        v: S0, show: BASE, tags: ['conf', 'ret'], spot: 'prod', flows: [],
+        board: { h: 'confirm 모드', l: '큐 도착     → <span class="ok">ack</span>\n큐 없음     → <span class="bad">return</span>\n브로커 오류 → nack · 재발행' },
+        run: async (api) => {
+          api.hide('conf'); api.hide('ret'); api.set({ cf: '대기' }, 100);
+          await api.wait(400);
+          await api.shoot({ path: R.pub, tone: 'user', speed: 320 }); if (!api.alive()) return;
+          api.set({ rd: 1 }, 100);
+          await api.shoot({ path: R.conf, tone: 'ok', speed: 320 }); if (!api.alive()) return;
+          api.set({ cf: 'ack' }, 100); api.burst([-15, 0, 80], 'ok'); api.show('conf');
+          await api.wait(700); if (!api.alive()) return;
+          await api.shoot({ path: R.toEx, tone: 'user', speed: 320 }); if (!api.alive()) return;
+          await api.shoot({ path: R.ret, tone: 'bad', speed: 320 }); if (!api.alive()) return;
+          api.set({ cf: 'return' }, 100); api.show('ret');
+        } },
+      { g: '주의', nm: '중복', title: '적어도 한 번이면 두 번도 온다',
+        body: ['confirms와 manual ack를 합치면 메시지를 잃지 않는 <b>at-least-once</b>가 됩니다. 대신 처리는 끝났는데 ack가 가기 전에 연결이 끊기면, 같은 메시지가 다시 옵니다.', '그래서 Consumer는 멱등해야 합니다. 예제는 처리 전에 Redis SETNX로 processed:{message_id}를 찍습니다. 1이 돌아오면 처음이니 처리하고, 0이면 이미 처리한 것이니 건너뛰고 ack만 보냅니다.'],
+        code: ['verify_and_operate.sh', 38, 49, [39, 42, 43, 44, 46]],
+        v: { ...S0, rd: 1 }, show: [...BASE, 'redis', 'rL'], tags: ['dup', 'nx'], spot: 'redis', flows: [],
+        board: { h: 'SETNX processed:42', l: '1번째  → 1 → 처리\nack 유실 → 재배달\n2번째  → 0 → <span class="ok">건너뜀 + ack</span>' },
+        run: async (api) => {
+          api.hide('dup'); api.hide('nx');
+          await api.wait(300);
+          for (let k = 0; k < 2; k++) {
+            api.set({ rd: 0 }, 100);
+            await api.shoot({ path: R.dlv(0), tone: 'user', speed: 360 }); if (!api.alive()) return;
+            api.set({ h1: 1, un: 1 }, 100);
+            if (k) api.show('dup');
+            await api.shoot({ path: R.chk, tone: k ? 'bad' : 'ok', speed: 360 }); if (!api.alive()) return;
+            api.burst([RX, RY, 44], k ? 'warn' : 'ok');
+            if (!k) { await api.wait(400); api.burst([CX + 32, QY[0], 70]); api.set({ h1: 0, un: 0, rd: 1 }, 200); await api.wait(500); }
+          }
+          api.show('nx'); api.set({ h1: 0 }, 100);
+          await api.shoot({ path: R.back(0), tone: 'ok', speed: 360 }); if (!api.alive()) return;
+          api.set({ un: 0 }, 200);
+        } },
+      { g: '정리', nm: '운영 지표', title: 'ready와 unacked, 그리고 DLQ를 본다',
+        body: ['운영에서는 rabbitmqctl list_queues로 큐마다 ready와 unacked를 봅니다. ready가 쌓이면 Consumer가 모자라고, unacked가 오래 높으면 Consumer가 느리거나 ack를 빠뜨린 것입니다.', 'dlq.orders가 늘면 고칠 수 없는 메시지가 생긴 것입니다. rabbitmqadmin get으로 꺼내 원인을 보고, 고친 뒤 다시 발행합니다.'],
+        call: ['정리', 'Producer는 confirms, Consumer는 manual ack와 prefetch, 실패는 DLX, 중복은 멱등으로 막습니다.'],
+        code: ['verify_and_operate.sh', 25, 36, [27, 31, 36]],
+        v: { ...S0, rd: 0, un: 1, h1: 1, dl: 1, cf: 'ack' }, show: [...DLX, 'dlL', 'c2', 'l2'], tags: ['ready', 'dlqN'], spot: null, flows: ['pub', 'cf'],
+        board: { h: '한 장 요약', l: 'producer  confirms + mandatory\nconsumer  manual ack + prefetch\n실패      nack → DLX → dlq.orders\n중복      멱등 (SETNX)' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
