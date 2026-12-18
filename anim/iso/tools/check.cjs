@@ -20,6 +20,11 @@ const URL = `http://localhost:8766/${name}.html`;
   await page.goto(URL + '#s=0', { waitUntil: 'networkidle', timeout: 60000 });
   try { await page.waitForFunction(() => window.__iso && window.__iso.steps, null, { timeout: 30000 }); } // 부하가 크면 늦게 뜬다
   catch (e) { console.log(errs.length ? '페이지 오류로 시작하지 못함: ' + JSON.stringify(errs) : '시간 초과(페이지 오류 없음, 부하 탓이면 다시 돌린다)'); console.log('문제 합계: 1'); await browser.close(); return; }
+  // 메인 스레드가 풀려 프레임이 실제로 도는지 확인(rAF 두 번)한 뒤 잰다. 오래 멈추면 그 자체가 문제다
+  const t0 = Date.now();
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const stall = Date.now() - t0;
+  if (stall > 15000) console.log(`첫 프레임까지 ${(stall / 1000).toFixed(1)}초 멈춤 (참고: 동시 부하 탓일 수 있음. 혼자 다시 돌려도 길면 무거운 계산을 줄인다)`);
   await page.waitForTimeout(1500);
   const n = await page.evaluate(() => window.__iso.steps.length);
   let total = 0;

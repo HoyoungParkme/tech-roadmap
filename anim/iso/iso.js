@@ -69,7 +69,9 @@
   /* 다시 칠하기: box·server·cyl 모두 */
   // 묶음 g(직접 만든 'n' 그룹)를 받으면 안에 든 상자들을 모두 칠한다
   const shapesIn = (g) => (g._faces ? [g] : [...g.querySelectorAll('g')].filter((x) => x._faces));
+  let touchHook = null; // lesson.js 의 resetRun 이 칠하기 전 모양을 기록하려고 건다(구조 분해로 꺼낸 paint 에도 걸리게 함수 안에서 부른다)
   function paint(g, tone) {
+    if (touchHook && g) touchHook(g);
     if (!g._faces) { for (const x of shapesIn(g)) paint(x, tone); return; }
     const t = Array.isArray(tone) ? tone : TONES[tone];
     const f = g._faces;
@@ -78,9 +80,25 @@
   }
   /* 점선 ↔ 실선 바꾸기: on 이면 점선(속 빈 칸), 아니면 실선(tone 으로 칠함). box·cyl·panel 모두 */
   function dashed(g, on, tone) {
+    if (touchHook && g) touchHook(g);
     if (!g._faces) { for (const x of shapesIn(g)) dashed(x, on, tone); return; }
     for (const f of Object.values(g._faces || {})) if (f) f.classList.toggle('dash', !!on);
     if (!on && tone) paint(g, tone);
+  }
+
+  const fitQ = new Map();
+  let fitQueued = false;
+  function queueFit(job) {
+    fitQ.set(job.t, job);
+    if (fitQueued) return;
+    fitQueued = true;
+    queueMicrotask(() => {
+      fitQueued = false;
+      const jobs = [...fitQ.values()]; fitQ.clear();
+      for (const j of jobs) j.t.setAttribute('font-size', j.base);
+      const ws = jobs.map(j => { try { return j.t.getBBox().width; } catch (e) { return 0; } });
+      jobs.forEach((j, i) => { if (ws[i] > j.fit) j.t.setAttribute('font-size', (j.base * j.fit / ws[i]).toFixed(2)); });
+    });
   }
 
   /* 면 위의 글자: face = 'left'(앞 왼쪽 면, x 방향으로 읽힘) | 'right'(앞 오른쪽 면) | 'top'(윗면). at 은 글자 시작점(세계 좌표) */
@@ -90,10 +108,11 @@
     const t = el('text', { class: 'face-t ' + (/[가-힣]/.test(o.text) ? 'sans ' : '') + (o.cls || ''), transform: `matrix(${M.join(',')},${sx.toFixed(1)},${sy.toFixed(1)})`, 'font-size': o.size || 11, 'text-anchor': o.anchor || null }, par);
     t.textContent = o.text;
     // fit: 세계 길이(면의 폭). 글자가 더 길면 글자 크기를 줄여 맞춘다
-    const fitNow = () => { if (!o.fit) return; t.setAttribute('font-size', o.size || 11); try { const w = t.getBBox().width; if (w > o.fit) t.setAttribute('font-size', ((o.size || 11) * o.fit / w).toFixed(2)); } catch (e) { /* 그려지기 전 */ } };
+    // 여러 글자를 한 번에 잰다: 모두 기본 크기로 쓰고 → 모두 읽고 → 줄일 것만 쓴다(글자마다 레이아웃을 다시 하지 않게)
+    const fitNow = () => { if (o.fit) queueFit({ t, base: o.size || 11, fit: o.fit }); };
     fitNow();
     if (o.fit && document.fonts) document.fonts.ready.then(fitNow); // 웹 글꼴이 늦게 오면 다 받은 뒤 다시 맞춘다
-    t._say = (text) => { t.textContent = text; fitNow(); }; // 면 글자 바꾸기 (fit 이 있으면 다시 맞춘다)
+    t._say = (text, fit) => { t.textContent = text; if (fit != null) o.fit = fit; fitNow(); }; // 면 글자 바꾸기 (fit 이 있으면 다시 맞춘다, 둘째 인자로 새 폭)
     return t;
   }
 
@@ -152,6 +171,31 @@
   /* 바닥 위 연결선 */
   function link(par, path, cls) {
     return el('polyline', { class: 'link ' + (cls || ''), points: pts(path.map((p) => P(p[0], p[1], p[2] || 0))) }, par);
+  }
+
+  /* 화살표(포인터·가리킴): path 는 세계 좌표 점 2개 이상, 끝점에 화살촉. 노드 위에 보이려면 L.fx 에 그린다.
+     o.arc: 점 2개일 때 가운데를 화면 위로 이만큼(px) 띄운 곡선. o.cls: 'bad' | 'brand' | 'soft' | 'dash'. o.head: 촉 크기(px, 기본 9)
+     돌려받은 g._set(새 path) 로 다시 그린다(가리키는 곳이 바뀔 때) */
+  function arrow(par, path, o = {}) {
+    const g = el('g', { class: 'arrow ' + (o.cls || '') }, par);
+    const line = el('path', { class: 'link ' + (o.cls || '') }, g);
+    const head = el('polygon', { class: 'arrow-head' }, g);
+    if (o.color) { line.style.stroke = o.color; head.style.fill = o.color; } // 아무 색(예: '#ea580c')
+    const f = (q) => q[0].toFixed(1) + ',' + q[1].toFixed(1);
+    g._set = (p) => {
+      const s = p.map((q) => P(q[0], q[1], q[2] || 0));
+      const e = s[s.length - 1];
+      let tail, d;
+      if (o.arc && s.length === 2) {
+        const c = [(s[0][0] + e[0]) / 2, (s[0][1] + e[1]) / 2 - o.arc];
+        d = `M${f(s[0])} Q${f(c)} ${f(e)}`; tail = c;
+      } else { d = 'M' + s.map(f).join(' L'); tail = s[s.length - 2]; }
+      const a = Math.atan2(e[1] - tail[1], e[0] - tail[0]), h = o.head || 9;
+      line.setAttribute('d', d);
+      head.setAttribute('points', [e, [e[0] - h * Math.cos(a - 0.42), e[1] - h * Math.sin(a - 0.42)], [e[0] - h * Math.cos(a + 0.42), e[1] - h * Math.sin(a + 0.42)]].map(f).join(' '));
+    };
+    g._set(path);
+    return g;
   }
 
   /* 꼬리표: 세계 좌표 at 에 점을 찍고 (dx, dy) 떨어진 곳에 알약 글자 */
@@ -334,8 +378,9 @@
   /* 무대 글자: 세계 좌표 at 에 바로 선 글자(축 눈금·구역 이름 등). 꼬리표가 아니라 점검의 꼬리표 개수에 들지 않는다 */
   function label(par, o) {
     const [x, y] = P(o.at[0], o.at[1], o.at[2] || 0);
-    const t = el('text', { class: 'stage-t ' + (o.cls || ''), x: (x + (o.dx || 0)).toFixed(1), y: (y + (o.dy || 0)).toFixed(1), 'text-anchor': o.anchor || 'middle' }, par);
+    const t = el('text', { class: 'stage-t ' + (o.cls || ''), x: (x + (o.dx || 0)).toFixed(1), y: (y + (o.dy || 0)).toFixed(1), 'text-anchor': o.anchor || 'middle', 'font-size': o.size || null }, par);
     t.textContent = o.text;
+    t._say = (text) => { t.textContent = text; }; // faceText 와 같은 모양으로 글자 바꾸기
     return t;
   }
 
@@ -347,5 +392,5 @@
     kids.sort((a, b) => k(a) - k(b)).forEach((g) => par.appendChild(g));
   }
 
-  window.ISO = { P, unP, el, TONES, mixTone, box, panel, reshape, paint, dashed, faceText, label, mover, sortDepth, server, cyl, pawn, link, tag, spot, Flows, Tween, grid };
+  window.ISO = { P, unP, el, TONES, mixTone, box, panel, reshape, paint, dashed, onTouch: (fn) => { touchHook = fn; }, faceText, label, mover, sortDepth, server, cyl, pawn, link, arrow, tag, spot, Flows, Tween, grid };
 })();

@@ -202,6 +202,22 @@
     /* 단계 적용 */
     let cur = 0, token = 0, paused = false, hudOff = [];
     const now = () => performance.now();
+    // step.view 가 { fit: ['노드id', ...], pad: 30 } 이면 그 노드·꼬리표들을 감싸는 틀을 기본 viewBox 비율로 잡는다
+    function viewOf(v) {
+      if (!v) return C.viewBox;
+      if (Array.isArray(v)) return v;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const id of v.fit || []) {
+        const g = N[id] || T[id] || S[id];
+        if (!g) continue;
+        try { const b = g.getBBox(); if (!b.width && !b.height) continue; x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.width); y1 = Math.max(y1, b.y + b.height); } catch (e) { /* 그려지기 전 */ }
+      }
+      if (!isFinite(x0)) return C.viewBox;
+      const pad = v.pad == null ? 30 : v.pad, r = C.viewBox[2] / C.viewBox[3];
+      let w = x1 - x0 + pad * 2, h = y1 - y0 + pad * 2;
+      if (w / h > r) h = w / r; else w = h * r;
+      return [(x0 + x1) / 2 - w / 2, (y0 + y1) / 2 - h / 2, w, h];
+    }
     // 카메라: viewBox 를 부드럽게 옮긴다 (확대·이동)
     let cam = C.viewBox.slice(), camAnim = 0;
     function camTo(vb, ms) {
@@ -227,7 +243,7 @@
         const t = T[id], want = s.say && id in s.say ? String(s.say[id]) : null;
         if (want !== null) { if (t._orig == null) t._orig = t.textContent ? [...t.querySelectorAll('tspan')].map((x) => x.textContent).join('\n') : ''; t._say(want); }
         else if (t._orig != null) { t._say(t._orig); t._orig = null; }
-        if (t._origTone != null && !(s.say && id in s.say)) { t.classList.remove('bad', 'brand', 'mute'); if (t._origTone) t.classList.add(...t._origTone.split(' ')); t._origTone = null; }
+        if (t._origTone != null && !(s.say && id in s.say)) { t.classList.remove('bad', 'brand', 'mute', ...(t._addTone || [])); t._addTone = null; if (t._origTone) t.classList.add(...t._origTone.split(' ')); t._origTone = null; }
       }
       for (const id in N) N[id].classList.toggle('off', !(s.show || []).includes(id));
       for (const id in N) N[id].classList.toggle('dim', (s.dim || []).includes(id)); // step.dim: 흐리게 둘 노드
@@ -238,7 +254,7 @@
         T[id].classList.toggle('off', !on);
       }
       for (const id in S) S[id].classList.toggle('off', s.spot !== id);
-      camTo(s.view || C.viewBox, instant ? 0 : 900); // step.view: 이 단계의 화면 틀(카메라). 없으면 기본 viewBox
+      camTo(viewOf(s.view), instant ? 0 : 900); // step.view: 이 단계의 화면 틀(카메라). 없으면 기본 viewBox
       F.clearAll();
       (s.flows || []).forEach((f) => { if (!FLOW[f]) console.error('없는 흐름', f); else F.set(f, FLOW[f]); });
       if (instant) V.jump(s.v || {}); else V.go(s.v || {}, 1300, now());
@@ -248,9 +264,7 @@
     const touched = new Map();
     let recording = false; // enter() 가 끝난 뒤(= run 과 타이머)에 ISO.paint·ISO.dashed 로 칠한 것도 기록한다
     if (C.resetRun) {
-      const p0 = ISO.paint, d0 = ISO.dashed;
-      ISO.paint = (g, t) => { if (recording) keep(g); return p0(g, t); };
-      ISO.dashed = (g, on, t) => { if (recording) keep(g); return d0(g, on, t); };
+      ISO.onTouch((g) => { if (recording) keep(g); });
     }
     function keep(g) {
       if (!C.resetRun || !g) return;
@@ -300,7 +314,7 @@
         set: (vals, ms = 900) => { if (my === token) V.go(vals, ms, now()); },
         node: (id, on) => { if (my === token) N[id].classList.toggle('off', !on); },
         flow: (id, on = true) => { if (my === token) { if (on && FLOW[id]) F.set(id, typeof on === 'object' ? { ...FLOW[id], ...on } : FLOW[id]); else F.set(id, null); } },
-        say: (id, text, tone) => { if (my === token) { const g = T[id]; if (tone) { if (g._origTone == null) g._origTone = ['bad', 'brand', 'mute'].filter((c) => g.classList.contains(c)).join(' '); g.classList.remove('bad', 'brand', 'mute'); if (tone !== 'plain') g.classList.add(tone); } if (g._orig == null) g._orig = [...g.querySelectorAll('tspan')].map((x) => x.textContent).join('\n'); g._say(text); } }, // 다음 단계에서 원래 글로 돌아간다
+        say: (id, text, tone) => { if (my === token) { const g = T[id]; if (tone) { if (g._origTone == null) g._origTone = ['bad', 'brand', 'mute'].filter((c) => g.classList.contains(c)).join(' '); g.classList.remove('bad', 'brand', 'mute'); g.classList.remove(...(g._addTone || [])); g._addTone = tone === 'plain' ? [] : tone.split(/\s+/).filter(Boolean); g.classList.add(...g._addTone); } if (g._orig == null) g._orig = [...g.querySelectorAll('tspan')].map((x) => x.textContent).join('\n'); g._say(text); } }, // 다음 단계에서 원래 글로 돌아간다
         // mover 를 지금 자리에서 to([dx,dy,dz])까지 ms 동안 미끄러지게 옮긴다 (끝나면 resolve)
         slide: (m, to, ms = 700) => Array.isArray(to[0]) // 점 여러 개면 길이에 비례해 차례로 옮긴다
           ? (async () => {

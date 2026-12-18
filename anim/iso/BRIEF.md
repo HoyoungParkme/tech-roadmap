@@ -101,3 +101,23 @@
 - 계기판 값이 칸보다 길면 틀이 글자를 12px 까지 줄인다. 그래도 넘치면 check 가 "· 주의: 계기판 값이 칸을 넘침" 을 띄운다.
 - 상자나 판 위에 올린 것을 고리로 가리킬 때는 ctx.spot(id, at, r, { front: true }) 로 노드 위 층에 그린다(기본은 노드 아래 바닥 층이라 상자에 가려진다).
 - 패킷(shoot·FLOW)의 tone·backTone 도 이름 대신 [윗면, 왼쪽, 오른쪽] 색 배열을 받는다.
+
+## 추가 (12-18)
+- **화살표 부품** `ISO.arrow(L.fx, [[x,y,z], [x,y,z], ...], { arc: 60, cls: 'bad', head: 9 })` — 끝점에 화살촉. 포인터·가리킴은 이걸 L.fx 에 그려 노드 위로 보이게 한다. 점 2개 + arc 면 화면 위로 띄운 곡선. 가리키는 곳이 바뀌면 `g._set(새 path)`. link 에도 `bad`·`brand` 색이 생겼다.
+- resetRun 은 이제 `const { paint } = ISO` 로 꺼내 쓴 paint·dashed 도 기록한다(직접 바꾼 style·class 는 여전히 안 됨 → enter 에서 다시 그린다).
+- faceText `fit` 은 한 번에 몰아서 재므로 많이 써도 된다.
+- 글자 규칙: tag·faceText·label 은 일반 글자(`<` 그대로), board(h·l·rows)·body 는 HTML(`&lt;` 로 쓴다). board.l 은 공백을 그대로 지키며(pre-wrap) 카드가 좁으면 줄이 바뀐다. 정렬용 공백을 길게 넣으면 줄이 깨지니 짧게 쓴다(열 구분 기능은 없다).
+- `ISO.dashed(g, false, tone)` 의 tone 은 실선으로 돌아갈 때 다시 칠할 색이다.
+- check.cjs 의 "첫 프레임까지 N초 멈춤"은 참고 줄이다(새 브라우저 첫 로드·동시 부하에서 흔함). 문제 합계에 들지 않는다.
+- faceText·label·arrow 에 class `off` 를 붙이면 이제 숨는다(투명도 전환). label 도 `t._say('새 글')` 로 글자를 바꾼다.
+- faceText `t._say('글', 새폭)` — 둘째 인자로 fit 폭을 바꿀 수 있다(reshape 로 면이 줄었을 때).
+- `step.view` 는 세계 좌표가 아니라 화면(viewBox) 좌표 [x, y, w, h] 다. 세계 점의 화면 위치는 `ISO.P(x, y, z)` 로 구해 잡는다.
+- label 에 `size`(px) 옵션이 생겼다.
+- arrow 에 `color: '#ea580c'` 처럼 아무 색을 줄 수 있다.
+- run 콜백은 `run(api)` 하나만 받는다. 장면 손잡이는 `api.scene` 으로 꺼낸다.
+- **카메라 자동 틀**: `step.view: { fit: ['노드id', '꼬리표id', ...], pad: 30 }` 로 주면 그것들을 감싸는 틀을 기본 viewBox 비율로 잡는다(손 계산 불필요). 그 단계에 보이는 것만 넣는다(숨은 꼬리표는 자리가 어긋날 수 있음).
+- `api.say(id, 글, 'bad mono')` 처럼 tone 에 여러 단어를 줘도 된다(다음 단계에서 모두 원래대로).
+- `step.show` 에 없는 노드는 그 단계에서 자동으로 숨는다. 계속 보일 노드는 모든 단계의 show 에 넣는다(공용 배열 BASE 를 펼쳐 쓰면 편하다).
+- run 안에서 `api.hide(id)`·`api.show(id)` 는 꼬리표 전용이다. 노드를 켜고 끄려면 `api.node(id, true|false)`.
+- **step 예약 키**(장마다 쓰는 자기 필드 이름으로 쓰지 않는다): g nm title body board boardPos code call v hudOff show dim tags spot say flows view run enter instant force. 자기 데이터는 `my: {...}` 처럼 따로 묶는다.
+- 면 글자 크기 기준: 무대 배율이 대략 0.9px/단위라 `size ≥ 11` 로 쓰고, fit 폭은 글자 수 × 6.6 이상 잡아야 8px 아래로 줄지 않는다.
