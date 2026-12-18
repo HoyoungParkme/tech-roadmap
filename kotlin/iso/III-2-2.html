@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>구조화된 동시성과 취소 · Kotlin</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Kotlin III-2-2. 구조화된 동시성과 취소 */
+(() => {
+  const { el, box, link, faceText, paint, dashed, mover, reshape, arrow } = ISO;
+
+  // 기존 챕터의 코드 (kotlin/part3/III-2-2.html 에서 그대로. 고친 줄: JobTree.kt 4–6줄 주석(아래 트리 주석과 맞춤),
+  // CancelPropagation.kt 13줄(a·b 순서), TimeoutAndUse.kt 3줄(예외 이름))
+  const CODE = {
+    'Leak.kt': ['// 안 좋은 예 — GlobalScope 직접 사용','fun Activity.loadProfile() {','    GlobalScope.launch {                  // ⚠ 부모 없음','        val profile = api.getProfile()    // 5초 걸림','        runOnUiThread { renderProfile(profile) }  // 액티비티 죽으면?','    }','}','','// 문제','//   - 액티비티가 onDestroy 되어도 코루틴은 계속 실행','//   - profile 받아왔는데 renderProfile 호출 시 NPE 가능','//   - 사용자가 1분간 여러 화면을 빠르게 넘기면 → 누수 N개','','// 원인','//   GlobalScope 는 앱 전체 생명주기를 따른다','//   → 시작은 쉬워도 "정확한 종료 시점" 을 알 수 없음'],
+    'JobTree.kt': ['class OrderViewModel : ViewModel() {','    // viewModelScope = ViewModel onCleared 시 자동 취소','    fun load(userId: Long) {','        viewModelScope.launch {              // 자식 Job (부모는 viewModelScope)','            val user   = async { loadUser(userId) }   // 손자 1','            val orders = async { loadOrders(userId) } // 손자 2','            display(user.await(), orders.await())','        }','    }','}','','// 트리 구조','//   viewModelScope.coroutineContext[Job]   ← 부모','//     └─ launch{}.coroutineContext[Job]    ← 자식','//          ├─ async{}.coroutineContext[Job] ← 손자 1','//          └─ async{}.coroutineContext[Job] ← 손자 2','','// ViewModel 이 cleared → 부모 Job cancel → 자식/손자 모두 cancel','// 코드 어디에서도 명시적으로 cancel 호출 안 함'],
+    'CancelPropagation.kt': ['val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)','','val parentJob = scope.launch {','    val a = launch { repeat(1000) { delay(100); println("a $it") } }','    val b = launch { repeat(1000) { delay(100); println("b $it") } }','    a.join(); b.join()','}','','delay(350)','parentJob.cancel()                    // 부모 취소','parentJob.join()                      // 종료 대기','// → a, b 모두 CancellationException 으로 중단','// → 출력: a 0, b 0, a 1, b 1, a 2, b 2, (취소) — a·b 순서는 바뀔 수 있음','','// 형제 실패도 전파','scope.launch {                        // 부모','    launch {                          // 자식 X','        delay(50)','        throw IOException("X 실패")    // 💥','    }','    launch {                          // 자식 Y','        delay(500)                    // 도착 못함 — X 가 실패 → 같이 취소','        println("Y 완료")','    }','}'],
+    'Cooperative.kt': ['// 1) 잘못된 예 — 취소 안 됨','val bad = scope.launch {','    var i = 0','    while (i < 1_000_000_000) {       // CPU 루프, suspend 함수 없음','        compute(i++)                  // → cancel 호출해도 무시','    }','}','','// 2) 협력적으로 — ensureActive 또는 yield','val good = scope.launch {','    var i = 0','    while (i < 1_000_000_000) {','        ensureActive()                // cancel 됐으면 CancellationException','        compute(i++)','        if (i % 1000 == 0) yield()    // 협조 + 다른 코루틴 기회','    }','}','','// 3) 자원 정리 — try/finally','launch {','    val conn = openConnection()','    try {','        readData(conn)','    } finally {','        // finally 안에서 suspend 하려면 NonCancellable','        withContext(NonCancellable) { conn.closeAsync() }','    }','}'],
+    'TimeoutAndUse.kt': ['suspend fun fetchWithTimeout(): String =','    withTimeout(2000) {                  // 2초 안에 끝나야','        api.slowCall()                   // 넘으면 TimeoutCancellationException','    }','','// 예외 대신 null','suspend fun fetchOrNull(): String? =','    withTimeoutOrNull(2000) { api.slowCall() }','','// Closeable.use { } — try-with-resources','suspend fun readFile(path: String): String =','    File(path).inputStream().use { inp ->','        inp.bufferedReader().readText()','    }                                    // use 가 close() 자동 호출','','// 종합 — Scope + Timeout + use + Dispatchers','class ReportService(private val scope: CoroutineScope) {','    suspend fun generate(reportId: Long): Report =','        withContext(Dispatchers.IO) {','            withTimeout(5000) {','                Database.connect().use { db ->','                    db.query("SELECT … WHERE id=$reportId")','                        .map { Report.fromRow(it) }','                        .first()','                }','            }','        }','}'],
+  };
+
+  const KT = ['#ece4ff', '#cdb9fb', '#b39cf2'];
+
+  // 세계 좌표: 왼쪽 위(주인) → 오른쪽 아래(자식들)로 내려가는 Job 트리
+  const OWN = { x: -150, y: -70, w: 60, d: 60, h: 70 };   // Activity / ViewModel
+  const ROOT = { x: -60, y: -65, w: 50, d: 50, h: 40 };   // Scope 의 Job
+  const KID = { x: 40, y: -62, w: 46, d: 44, h: 34 };     // launch
+  const GC = [{ x: 140, y: -110, w: 40, d: 40, h: 28 }, { x: 140, y: -10, w: 40, d: 40, h: 28 }]; // 손자 둘
+  const API = { x: 280, y: -70, w: 50, d: 50, h: 36 };
+  const LOOP = [[200, -230], [340, -230], [340, -170], [200, -170], [200, -230]]; // CPU 루프 궤도
+  const GATE = 270;                                       // ensureActive 검문소 x (궤도 위쪽 변)
+  const CONN = { x: 370, y: -232, w: 40, d: 40, h: 30 };
+  const DB = { x: 140, y: -110, w: 50, d: 40, h: 30 };    // use { } 로 닫히는 자원 (손자1 자리)
+  const TMR = { x: 30, y: 4, w: 14, d: 14 };              // 시간 막대
+  const R = {
+    own: [[OWN.x + OWN.w, -40], [ROOT.x, -40]],
+    root: [[ROOT.x + ROOT.w, -40], [KID.x, -40]],
+    g0: [[KID.x + KID.w, -40], [110, -40], [110, -90], [GC[0].x, -90]],
+    g1: [[KID.x + KID.w, -40], [110, -40], [110, 10], [GC[1].x, 10]],
+    api: [[KID.x + KID.w, -30], [API.x, -30]],
+    apiBack: [[API.x, -50], [OWN.x + OWN.w, -50]],
+    cancelLoop: [[ROOT.x + 25, ROOT.y], [ROOT.x + 25, -200], [200, -200]],
+    toConn: [[340, -212], [CONN.x, -212]],
+  };
+  const TREE = ['own', 'root', 'kid', 'gcs', 'tree'];
+  let E = null;
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'Kotlin', topicId: 'kotlin', part: 'Part III. 코루틴 (Coroutines)', id: 'III-2-2', kick: 'Part III. 코루틴 (Coroutines) · 챕터 4 / 4',
+      title: '구조화된 동시성과 취소', sub: '시작한 코루틴은 누군가 끝까지 책임진다. 부모가 멈추면 자식도 멈춘다.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-2-2.html', next: './IV-1-1.html',
+    },
+    hud: [
+      { k: 'alive', label: '살아 있는 코루틴', fmt: 'int', tone: (v, c) => (c.leak && v >= 1 ? 'bad' : '') },
+      { k: 'out', label: '출력', fmt: (v) => String(v) },
+      { k: 'left', label: '남은 시간', fmt: 'ms', tone: (v) => (v <= 0 ? 'bad' : '') },
+    ],
+    init: { alive: 1, out: '—', left: null, leak: 0 },
+    viewBox: [-262, -210, 840, 430],
+    boardPos: 'bl',
+    legend: [['#cdb9fb', '코루틴 (Job)'], ['#c2d5f7', '화면 · ViewModel'], ['#fde0a8', '요청 · 데이터'], ['#c5e9b7', '정리 완료'], ['#f8bdbd', '취소 · 실패']],
+    code: CODE,
+    learn: [['부모 없는 코루틴이 새는 이유', 0], ['Job 트리와 취소 전파', 2], ['협력적 취소와 정리 코드', 6], ['withTimeout과 use로 시간·자원 묶기', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const g = (id, layer) => node(id, el('g', { class: 'n' }, layer || L.node));
+      const label = (b, o, text, fit) => faceText(b, { at: [o.x + 4, o.y + o.d, Math.max(6, o.h / 3)], face: 'left', text, size: 11, fit: fit || o.w - 8 });
+
+      // 바닥 고리
+      spot('own', [-120, -40], 56); spot('kid', [63, -40], 50); spot('gcs', [160, -40], 96); spot('loop', [270, -200], 100);
+      spot('conn', [390, -212], 40); spot('tmr', [37, 11], 30); spot('db', [165, -90], 44); spot('root', [-35, -40], 46);
+
+      // 연결선
+      const tree = g('tree', L.link);
+      [R.root, R.g0, R.g1].forEach((p) => link(tree, p, 'soft'));
+      const ownL = g('ownLink', L.link);
+      link(ownL, R.own, 'soft');
+      const apiL = g('apiLink', L.link);
+      link(apiL, R.api, 'soft');
+      const ioP = g('ioP', L.floor);
+      box(ioP, { x: 22, y: -122, w: 182, d: 140, h: 3, tone: ['#eaf2ff', '#d6e4fb', '#c2d5f7'] });
+
+      // 주인(Activity·ViewModel), Scope Job, launch, async 둘
+      const own = g('own');
+      const ownB = box(own, { ...OWN, tone: 'app' });
+      const ownT = label(ownB, OWN, 'Activity');
+      const root = g('root');
+      const rootB = box(root, { ...ROOT, tone: KT });
+      const rootT = label(rootB, ROOT, 'scope');
+      const kid = g('kid');
+      const kidB = box(kid, { ...KID, tone: KT });
+      const kidT = label(kidB, KID, 'launch');
+      const gcs = g('gcs');
+      const gcB = GC.map((o) => box(gcs, { ...o, tone: KT }));
+      const gcT = gcB.map((b, i) => label(b, GC[i], 'async'));
+      const api = g('api');
+      label(box(api, { ...API, tone: 'mute' }), API, 'api');
+      // 새는 코루틴들 (화면을 넘길 때마다 하나씩)
+      const leaks = g('leaks');
+      [[210, 40], [240, 60], [200, 80]].forEach(([x, y]) => box(leaks, { x, y, w: 18, d: 18, h: 16, tone: 'bad' }));
+
+      // CPU 루프 궤도와 검문소, 연결(conn)
+      const loop = g('loop', L.floor);
+      for (let i = 0; i < 4; i++) {
+        const [a, b] = [LOOP[i], LOOP[i + 1]];
+        box(loop, { x: Math.min(a[0], b[0]) - 6, y: Math.min(a[1], b[1]) - 6, w: Math.abs(b[0] - a[0]) + 12, d: Math.abs(b[1] - a[1]) + 12, h: 3, tone: 'mute', noShadow: true });
+      }
+      const gate = g('gate');
+      box(gate, { x: GATE - 3, y: -244, w: 6, d: 6, h: 26, tone: 'ok' });
+      box(gate, { x: GATE - 3, y: -222, w: 6, d: 6, h: 26, tone: 'ok' });
+      const gateTop = box(gate, { x: GATE - 4, y: -244, z: 26, w: 8, d: 28, h: 6, tone: 'ok', noShadow: true });
+      const conn = g('conn');
+      const connB = box(conn, { ...CONN, tone: 'user' });
+      label(connB, CONN, 'conn');
+      const connLink = g('connLink', L.link);
+      link(connLink, R.toConn, 'soft');
+      const cancelL = g('cancelLink', L.link);
+      link(cancelL, R.cancelLoop, 'dash');
+
+      // 시간 막대 (withTimeout) 와 뚜껑 달린 자원 (use)
+      const tmr = g('tmr');
+      box(tmr, { x: TMR.x - 3, y: TMR.y - 3, w: TMR.w + 6, d: TMR.d + 6, h: 3, tone: 'mute' });
+      const bar = box(tmr, { x: TMR.x, y: TMR.y, z: 3, w: TMR.w, d: TMR.d, h: 80, tone: 'user', noShadow: true });
+      const dbG = g('db');
+      const dbB = box(dbG, { ...DB, tone: 'user' });
+      const dbT = label(dbB, DB, 'file');
+      const lid = mover(L.node);
+      box(lid, { x: DB.x - 2, y: DB.y - 2, z: DB.h, w: DB.w + 4, d: DB.d + 4, h: 6, tone: 'mute', noShadow: true });
+      node('lid', lid.outer);
+
+      // 꼬리표
+      tag('noParent', { at: [ROOT.x + 25, ROOT.y + 25, ROOT.h], text: '부모 Job 없음', dx: -20, dy: -60, tone: 'bad' });
+      tag('net', { at: [API.x, API.y + 25, 20], text: 'getProfile() · 5초', dx: 40, dy: -60, tone: 'mono' });
+      tag('global', { at: [KID.x + 23, KID.y + 22, KID.h], text: 'GlobalScope.launch', dx: 10, dy: -70, tone: 'mono' });
+      tag('dead', { at: [OWN.x + 30, OWN.y + 30, OWN.h], text: 'onDestroy 뒤에도 실행 중', dx: -10, dy: -36, tone: 'bad' });
+      tag('npe', { at: [OWN.x + OWN.w, OWN.y + 40, 40], text: 'renderProfile → NPE 가능', dx: 70, dy: 60, tone: 'bad' });
+      tag('leakN', { at: [230, 70, 16], text: '화면 넘길 때마다 하나씩 샘', dx: -70, dy: -60, tone: 'bad' });
+      tag('tree', { at: [KID.x + 23, KID.y + 22, KID.h], text: '부모가 자식을 안다', dx: 0, dy: -70, hand: true, tone: 'brand' });
+      tag('noCode', { at: [110, -40, 0], text: 'launch·async가 알아서 연결', dx: 70, dy: 70, tone: 'mono' });
+      tag('cleared', { at: [OWN.x + 30, OWN.y + 30, OWN.h], text: 'onCleared → 부모 취소', dx: -10, dy: -36, tone: 'bad' });
+      tag('sup', { at: [ROOT.x + 25, ROOT.y + 25, ROOT.h], text: 'SupervisorJob', dx: -40, dy: -60, tone: 'mono' });
+      tag('tick', { at: [GC[0].x + 20, GC[0].y + 20, GC[0].h], text: '100ms마다 출력', dx: 40, dy: -50, tone: 'mono' });
+      tag('cancelT', { at: [KID.x + 23, KID.y + 22, KID.h], text: 'parentJob.cancel()', dx: -20, dy: -70, tone: 'bad mono' });
+      tag('fail', { at: [GC[0].x + 20, GC[0].y + 20, GC[0].h], text: 'X: IOException · 50ms', dx: 40, dy: -50, tone: 'bad mono' });
+      tag('noY', { at: [GC[1].x + 40, GC[1].y + 20, GC[1].h], text: '"Y 완료" 출력 안 됨', dx: 70, dy: 20, tone: 'bad' });
+      tag('handler', { at: [ROOT.x + 25, ROOT.y + 25, ROOT.h], text: '잡지 않은 예외 → 핸들러로', dx: -40, dy: -60, tone: 'mute' });
+      tag('ignore', { at: [340, -200, 3], text: 'cancel 와도 계속 돈다', dx: -60, dy: 70, tone: 'bad' });
+      tag('noSusp', { at: [200, -230, 3], text: 'suspend 지점 없음', dx: -40, dy: -50, tone: 'mono' });
+      tag('gate', { at: [GATE, -230, 32], text: 'ensureActive() 검문', dx: -20, dy: -50, tone: 'brand mono' });
+      tag('yield', { at: [340, -200, 3], text: 'yield() · 1000번에 한 번 양보', dx: -90, dy: 70, tone: 'mono' });
+      tag('finally', { at: [CONN.x + 20, CONN.y + 20, CONN.h], text: 'finally → NonCancellable', dx: -20, dy: -50, tone: 'brand mono' });
+      tag('tmr', { at: [TMR.x - 3, TMR.y + 7, 3], text: 'withTimeout(2000)', dx: -90, dy: -70, tone: 'mono' });
+      tag('tce', { at: [TMR.x + 7, TMR.y + 7, 10], text: 'TimeoutCancellationException', dx: 110, dy: 50, tone: 'bad mono' });
+      tag('orNull', { at: [API.x + 25, API.y + 25, API.h], text: 'withTimeoutOrNull → null', dx: 40, dy: -60, tone: 'mono' });
+      tag('use', { at: [DB.x + 25, DB.y + 20, DB.h + 6], text: 'use { } 끝 → close()', dx: 40, dy: -50, tone: 'brand mono' });
+      tag('io', { at: [22, -122, 3], text: 'withContext(Dispatchers.IO)', dx: -60, dy: -40, tone: 'mono' });
+      tag('block', { at: [DB.x + 50, DB.y + 40, 10], text: '블로킹 호출은 시간 초과로 못 끊음', dx: 90, dy: 50, tone: 'bad' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        net: { path: R.api, rate: 0.5, speed: 90, tone: 'user' },
+        spin: { path: LOOP, rate: 1.1, speed: 200, tone: KT, front: true, size: 10 },
+      });
+
+      E = {
+        ownB, ownT, rootB, rootT, kidB, kidT, gcB, gcT, connB, bar, dbB, dbT, lid, gateTop,
+        reset(s) {
+          const st = s.st || {};
+          ownT._say(st.own || 'ViewModel'); rootT._say(st.root || 'scope'); kidT._say(st.kid || 'launch');
+          gcT.forEach((t, i) => t._say((st.gc || ['async', 'async'])[i]));
+          [ownB].forEach((b) => dashed(b, false, 'app'));
+          [rootB, kidB, ...gcB].forEach((b) => dashed(b, false, KT));
+          if (st.rootGhost) dashed(rootB, true);
+          if (st.kidBad) paint(kidB, 'bad');
+          dashed(connB, false, 'user'); paint(dbB, 'user'); dbT._say(st.db || 'file');
+          lid.to(0, st.lidOpen ? 18 : 0, st.lidOpen ? 24 : 0);
+        },
+      };
+
+      let nh = -1;
+      return {
+        draw(v) {
+          const left = v.left == null ? 1 : Math.max(0, v.left / (v.leftMax || 2000));
+          const h = Math.round(80 * left);
+          if (h !== nh) { reshape(bar, { h: Math.max(1, h) }); ISO.paint(bar, left < 0.2 ? 'bad' : 'user'); nh = h; }
+        },
+        enter(s) { E.reset(s); },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: 'GlobalScope', title: '시작은 했는데 끝낼 사람이 없다',
+        body: ['Activity에서 <b>GlobalScope.launch</b>로 코루틴을 띄웁니다. 5초 걸리는 프로필 요청을 보내고, 결과로 화면을 그립니다.', 'GlobalScope로 띄운 코루틴에는 부모 Job이 없습니다. 이 작업을 멈출 책임자가 아무도 없다는 뜻입니다. 그래서 kotlinx.coroutines는 GlobalScope를 @DelicateCoroutinesApi로 표시해 쓸 때 경고를 냅니다.'],
+        code: ['Leak.kt', 1, 7, [3, 4, 5]],
+        v: { alive: 1, out: '—', left: null, leak: 1 }, hudOff: ['out', 'left'], st: { own: 'Activity', root: '없음', kid: 'launch', rootGhost: true },
+        show: ['own', 'root', 'kid', 'api', 'apiLink'], tags: ['noParent', 'global', 'net'], spot: 'kid', flows: ['net'],
+        board: { h: 'GlobalScope.launch', l: '부모 Job: <span class="bad">없음</span>\n수명: 앱 전체\n누가 취소? <span class="bad">아무도</span>' } },
+      { g: '문제', nm: '누수', title: '화면이 죽어도 코루틴은 계속 돈다',
+        body: ['요청 중에 사용자가 화면을 닫으면 Activity는 onDestroy되지만 코루틴은 그대로 돕니다. 5초 뒤 profile이 오면 <b>사라진 화면</b>에 renderProfile을 부르려다 NPE가 날 수 있습니다.', '사용자가 화면을 빠르게 여러 번 넘기면 그때마다 하나씩 새어 누수가 쌓입니다. GlobalScope는 앱 전체 생명주기를 따르니, 시작은 쉬워도 정확한 종료 시점을 알 수 없습니다.'],
+        code: ['Leak.kt', 9, 16, [10, 11, 12, 15, 16]],
+        v: { alive: 4, out: '—', left: null, leak: 1 }, hudOff: ['out', 'left'], st: { own: 'Activity', root: '없음', rootGhost: true },
+        show: ['own', 'root', 'kid', 'api', 'apiLink', 'leaks'], tags: ['dead', 'leakN'], spot: 'own', flows: ['net'], boardPos: 'tr',
+        board: { h: '남는 것', l: '닫힌 화면 참조\n끝나지 않는 요청\n살아 있는 코루틴 4개 (예시)' },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          dashed(E.ownB, true); api.say('dead', 'onDestroy · 화면 닫힘');
+          await api.wait(700); if (!api.alive()) return;
+          api.say('dead', 'onDestroy 뒤에도 실행 중');
+          await api.shoot({ path: R.apiBack, tone: 'ok', speed: 220 }); if (!api.alive()) return;
+          api.burst([OWN.x + 30, OWN.y + 30, OWN.h]); api.show('npe');
+        } },
+      { g: '원리', nm: 'Job 트리', title: 'launch·async는 부모-자식 Job으로 묶인다',
+        body: ['CoroutineScope 안에서 launch나 async를 부르면 자동으로 <b>부모-자식 Job</b> 관계가 생깁니다. viewModelScope의 Job이 부모, launch가 자식, 그 안의 async 둘이 손자입니다.', '부모 Job은 자식을 모두 알고, 자식이 모두 끝나야 부모도 끝납니다. 이 연결을 만드는 코드는 따로 없습니다. 주석의 트리가 실행 중 coroutineContext[Job]의 계층 그대로입니다.'],
+        code: ['JobTree.kt', 1, 16, [4, 5, 6, 13, 14, 15, 16]],
+        v: { alive: 4, out: '—', left: null, leak: 0 }, hudOff: ['out', 'left'], st: { own: 'ViewModel', root: 'scope', kid: 'launch', gc: ['async 1', 'async 2'] },
+        show: [...TREE, 'ownLink'], tags: ['tree', 'noCode'], spot: 'gcs', flows: [],
+        board: { h: 'Job 계층', l: 'viewModelScope Job  ← 부모\n└ launch          ← 자식\n  ├ async          ← 손자 1\n  └ async          ← 손자 2' } },
+      { g: '원리', nm: '자동 정리', title: 'ViewModel이 사라지면 트리 전체가 취소된다',
+        body: ['ViewModel이 <b>onCleared</b>되면 viewModelScope의 부모 Job이 취소되고, 취소가 자식과 손자까지 내려갑니다. cancel을 부르는 코드는 어디에도 없습니다.', 'viewModelScope와 lifecycleScope는 화면 생명주기에 맞춰 이렇게 스스로 정리됩니다. 앞 장면의 GlobalScope와 다른 점이 바로 이것입니다.'],
+        call: ['핵심', '시작한 모든 코루틴은 그것을 시작한 범위가 끝나기 전에 끝납니다. 이것이 구조화된 동시성입니다.'],
+        code: ['JobTree.kt', 18, 19, [18, 19]],
+        v: { alive: 4, out: '—', left: null, leak: 0 }, hudOff: ['out', 'left'], st: { own: 'ViewModel', root: 'scope', kid: 'launch', gc: ['async 1', 'async 2'] },
+        show: [...TREE, 'ownLink'], tags: ['cleared'], spot: 'root', flows: [],
+        board: { h: '취소가 내려가는 길', l: 'onCleared()\n→ viewModelScope Job <span class="bad">cancel</span>\n→ launch <span class="bad">cancel</span>\n→ async × 2 <span class="bad">cancel</span>' },
+        run: async (api) => {
+          await api.wait(600); if (!api.alive()) return;
+          dashed(E.ownB, true); api.burst([OWN.x + 30, OWN.y + 30, OWN.h]);
+          await api.shoot({ path: R.own, tone: 'bad', speed: 260 }); if (!api.alive()) return;
+          paint(E.rootB, 'bad'); api.set({ alive: 3 }, 300);
+          await api.shoot({ path: R.root, tone: 'bad', speed: 260 }); if (!api.alive()) return;
+          paint(E.kidB, 'bad'); api.set({ alive: 2 }, 300);
+          await Promise.all([R.g0, R.g1].map((p) => api.shoot({ path: p, tone: 'bad', speed: 260 }))); if (!api.alive()) return;
+          E.gcB.forEach((b) => dashed(b, true)); [E.rootB, E.kidB].forEach((b) => dashed(b, true)); api.set({ alive: 0 }, 300);
+        } },
+      { g: '원리', nm: 'cancel()', title: 'parentJob.cancel()은 아래로 내려간다',
+        body: ['SupervisorJob을 가진 scope에서 parentJob을 띄우고, 그 안에서 자식 a와 b가 100ms마다 출력하며 1,000번 돕니다.', '350ms 뒤 <b>parentJob.cancel()</b>을 부르면 취소가 a와 b로 내려갑니다. 둘은 다음 delay 지점에서 CancellationException을 받고 멈춥니다. 출력은 각각 0, 1, 2까지 세 번이고 남은 997번은 돌지 않습니다.'],
+        code: ['CancelPropagation.kt', 1, 13, [3, 4, 5, 9, 10, 12, 13]],
+        v: { alive: 3, out: '—', left: null, leak: 0 }, hudOff: ['left'], st: { own: 'main', root: 'scope', kid: 'parent', gc: ['a', 'b'] },
+        show: [...TREE], tags: ['sup', 'tick', 'cancelT'], spot: 'kid', flows: [],
+        board: { h: '출력 (a·b 순서는 바뀔 수 있음)', l: 'a 0  b 0      100ms\na 1  b 1      200ms\na 2  b 2      300ms\n<span class="bad">cancel</span>          350ms' },
+        run: async (api) => {
+          for (let k = 0; k < 3; k++) {
+            await api.wait(700); if (!api.alive()) return;
+            GC.forEach((o) => api.burst([o.x + 20, o.y + 20, o.h], 'ok'));
+            api.set({ out: `a ${k} · b ${k}` }, 0);
+          }
+          await api.wait(500); if (!api.alive()) return;
+          paint(E.kidB, 'bad'); api.burst([KID.x + 23, KID.y + 22, KID.h]);
+          await Promise.all([R.g0, R.g1].map((p) => api.shoot({ path: p, tone: 'bad', speed: 260 }))); if (!api.alive()) return;
+          E.gcB.forEach((b) => dashed(b, true)); dashed(E.kidB, true); api.set({ alive: 0, out: '각 3번 후 취소' }, 300);
+        } },
+      { g: '주의', nm: '형제 실패', title: '자식 하나가 실패하면 형제와 부모도 멈춘다',
+        body: ['이번에는 부모 아래 자식 X가 50ms 뒤 IOException을 던집니다. 예외는 부모로 올라가고, 부모는 <b>형제 Y를 취소</b>한 뒤 자신도 실패합니다. 500ms를 기다리던 Y의 "Y 완료"는 찍히지 않습니다.', 'scope가 SupervisorJob이라 이 실패는 scope의 다른 자식에게는 번지지 않습니다. 다만 아무도 잡지 않은 예외는 CoroutineExceptionHandler로 가고, 핸들러가 없으면 Android에서는 앱이 종료됩니다.'],
+        code: ['CancelPropagation.kt', 15, 25, [17, 18, 19, 21, 22, 23]],
+        v: { alive: 3, out: '—', left: null, leak: 0 }, hudOff: ['left'], st: { own: 'main', root: 'scope', kid: '부모', gc: ['X', 'Y'] },
+        show: [...TREE], tags: ['fail', 'noY', 'handler'], spot: 'gcs', flows: [],
+        board: { h: '50ms에 일어난 일', l: 'X   <span class="bad">IOException</span>\n→ 부모 launch 실패\n→ Y <span class="bad">취소</span> (500ms 못 채움)\nscope(SupervisorJob)는 무사' },
+        run: async (api) => {
+          await api.wait(800); if (!api.alive()) return;
+          paint(E.gcB[0], 'bad'); api.burst([GC[0].x + 20, GC[0].y + 20, GC[0].h]);
+          await api.shoot({ path: [...R.g0].reverse(), tone: 'bad', speed: 260 }); if (!api.alive()) return;
+          paint(E.kidB, 'bad'); api.set({ alive: 2 }, 300);
+          await api.shoot({ path: R.g1, tone: 'bad', speed: 260 }); if (!api.alive()) return;
+          dashed(E.gcB[1], true); dashed(E.kidB, true); api.set({ alive: 0, out: '"Y 완료" 없음' }, 300);
+        } },
+      { g: '문제', nm: 'CPU 루프', title: 'suspend 지점이 없는 루프는 취소를 못 듣는다',
+        body: ['코루틴 취소는 <b>협력적</b>입니다. delay 같은 suspend 함수는 들어갈 때 취소를 확인하지만, compute만 도는 CPU 루프에는 확인할 지점이 없습니다.', 'cancel을 불러도 이 루프는 10억 번을 끝까지 돕니다. 취소 신호는 Job에 표시만 되고, 코드가 그 표시를 읽지 않습니다.'],
+        code: ['Cooperative.kt', 1, 7, [2, 4, 5]],
+        v: { alive: 1, out: '—', left: null, leak: 0 }, hudOff: ['out', 'left'], st: { root: 'scope', kid: 'bad' },
+        show: ['root', 'loop', 'cancelLink'], tags: ['ignore', 'noSusp'], spot: 'loop', flows: ['spin'],
+        board: { h: 'while (i < 1_000_000_000)', l: 'compute(i++)\ncompute(i++)\n…\n취소 확인: <span class="bad">없음</span>' },
+        run: async (api) => {
+          await api.wait(900); if (!api.alive()) return;
+          await api.shoot({ path: R.cancelLoop, tone: 'bad', speed: 260 }); if (!api.alive()) return;
+          api.burst([200, -200, 3]);
+        } },
+      { g: '해법', nm: 'ensureActive', title: '루프 안에 검문소를 둔다',
+        body: ['반복마다 <b>ensureActive()</b>를 부르면 취소됐는지 확인하고, 취소됐으면 CancellationException을 던져 루프를 빠져나옵니다.', 'yield()는 취소 확인에 더해 같은 디스패처의 다른 코루틴에게 차례를 넘깁니다. 원본처럼 1,000번에 한 번만 불러도 충분합니다.'],
+        code: ['Cooperative.kt', 9, 17, [13, 15]],
+        v: { alive: 1, out: '—', left: null, leak: 0 }, hudOff: ['out', 'left'], st: { root: 'scope', kid: 'good' },
+        show: ['root', 'loop', 'gate', 'cancelLink'], tags: ['gate', 'yield'], spot: 'loop', flows: ['spin'],
+        board: { h: '확인하는 함수', l: 'ensureActive()  확인만\nyield()         확인 + 양보\nisActive        직접 검사' },
+        run: async (api) => {
+          await api.wait(1200); if (!api.alive()) return;
+          await api.shoot({ path: R.cancelLoop, tone: 'bad', speed: 260 }); if (!api.alive()) return;
+          api.flow('spin', false); paint(E.gateTop, 'bad');
+          await api.wait(600); if (!api.alive()) return;
+          api.burst([GATE, -230, 30]); api.say('gate', '취소 확인 → 루프 탈출', 'bad');
+        } },
+      { g: '해법', nm: 'finally', title: '정리 코드는 NonCancellable로 감싼다',
+        body: ['연결을 열고 try 안에서 씁니다. 취소로 중단돼도 <b>finally</b>는 반드시 실행됩니다.', '그런데 이미 취소된 코루틴에서 suspend 함수를 부르면 곧바로 CancellationException이 납니다. finally 안에서 conn.closeAsync() 같은 suspend 정리를 하려면 withContext(NonCancellable)로 감싸야 끝까지 닫힙니다.'],
+        code: ['Cooperative.kt', 19, 28, [21, 22, 24, 26]],
+        v: { alive: 1, out: '—', left: null, leak: 0 }, hudOff: ['out', 'left'], st: { root: 'scope', kid: 'launch' },
+        show: ['root', 'loop', 'conn', 'connLink', 'cancelLink'], tags: ['finally'], spot: 'conn', flows: ['spin'],
+        board: { h: 'finally 안의 suspend', l: 'conn.closeAsync()\n→ <span class="bad">바로 취소됨</span>\nwithContext(NonCancellable) {\n conn.closeAsync()\n} → <span class="ok">끝까지 닫힘</span>' },
+        run: async (api) => {
+          await api.wait(1000); if (!api.alive()) return;
+          await api.shoot({ path: R.cancelLoop, tone: 'bad', speed: 260 }); if (!api.alive()) return;
+          api.flow('spin', false); api.burst([200, -200, 3]);
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.toConn, tone: 'ok', speed: 200 }); if (!api.alive()) return;
+          api.burst([CONN.x + 20, CONN.y + 20, CONN.h], 'ok'); paint(E.connB, 'ok'); api.say('finally', 'conn 닫힘');
+        } },
+      { g: '해법', nm: 'withTimeout', title: 'withTimeout은 시간이 다 되면 취소한다',
+        body: ['withTimeout(2000) 안의 호출이 2초를 넘기면 블록이 <b>TimeoutCancellationException</b>으로 취소됩니다. CancellationException의 하위 타입이라, 잡지 않으면 바깥 코루틴도 함께 끝납니다.', '실패를 값으로 다루고 싶으면 withTimeoutOrNull을 씁니다. 시간을 넘기면 예외 대신 null을 돌려주므로 반환 타입이 String?이 됩니다.'],
+        code: ['TimeoutAndUse.kt', 1, 8, [2, 3, 8]],
+        v: { alive: 1, out: '—', left: 2000, leftMax: 2000, leak: 0 }, hudOff: ['out'], st: { kid: 'slowCall' },
+        show: ['kid', 'tmr', 'api', 'apiLink'], tags: ['tmr', 'orNull'], spot: 'tmr', flows: ['net'],
+        board: { h: '시간을 넘기면', l: 'withTimeout       → 예외\nwithTimeoutOrNull → <span class="hi">null</span>' },
+        run: async (api) => {
+          await api.wait(300); if (!api.alive()) return;
+          api.set({ left: 0 }, 3200);
+          await api.wait(3300); if (!api.alive()) return;
+          api.flow('net', false); paint(E.kidB, 'bad'); api.burst([KID.x + 23, KID.y + 22, KID.h]); api.show('tce');
+        } },
+      { g: '해법', nm: 'use { }', title: 'use { }는 블록이 끝나면 닫아 준다',
+        body: ['Closeable의 확장 함수 <b>use { }</b>는 Java의 try-with-resources와 같습니다. 블록이 정상으로 끝나든 예외가 나든 마지막에 close()를 부릅니다.', 'close를 직접 부를 필요가 없고, 취소로 블록이 중단돼도 닫힙니다. 다만 readText처럼 블로킹하는 파일 읽기는 suspend를 붙여도 Thread를 막으니 Dispatchers.IO에서 돌립니다.'],
+        code: ['TimeoutAndUse.kt', 10, 14, [12, 13, 14]],
+        v: { alive: 1, out: '—', left: null, leak: 0 }, hudOff: ['out', 'left'], st: { kid: 'readFile', db: 'file', lidOpen: true },
+        show: ['kid', 'db', 'lid', 'tree'], tags: ['use'], spot: 'db', flows: [],
+        board: { h: 'use 블록', l: 'inputStream().use { inp →\n readText()\n} ← 여기서 <span class="ok">close()</span>' },
+        run: async (api) => {
+          await api.wait(600); if (!api.alive()) return;
+          for (let k = 0; k < 2; k++) { await api.shoot({ path: [[DB.x, -90], [110, -90], [110, -40], [KID.x + KID.w, -40]], tone: 'user', speed: 260 }); if (!api.alive()) return; }
+          await api.slide(E.lid, [0, 0, 0], 600); if (!api.alive()) return;
+          paint(E.dbB, 'ok'); api.burst([DB.x + 25, DB.y + 20, DB.h + 6], 'ok');
+        } },
+      { g: '정리', nm: '세 겹', title: 'IO로 옮기고, 시간을 걸고, use로 닫는다',
+        body: ['generate는 세 겹으로 감쌉니다. withContext(Dispatchers.IO)로 옮기고, withTimeout(5000)으로 한도를 걸고, Database.connect()를 <b>use</b>로 감쌉니다. 결과를 Report로 바꿔 돌려주면서 블록을 빠져나갈 때 db가 닫힙니다. 시간 초과로 끝나도 마찬가지입니다.', '한 가지 함정이 있습니다. 시간 초과도 협력적 취소라서, suspend 지점 없이 블로킹하는 JDBC 호출은 5초가 지나도 끊지 못합니다. 그런 호출은 runInterruptible로 감싸거나 드라이버의 쿼리 타임아웃을 함께 겁니다.'],
+        call: ['정리', '부모가 자식을 책임지고, 취소는 아래로 내려가며, 정리는 finally·use·NonCancellable이 맡습니다.'],
+        code: ['TimeoutAndUse.kt', 16, 28, [19, 20, 21, 22, 25]],
+        v: { alive: 1, out: '—', left: 5000, leftMax: 5000, leak: 0 }, hudOff: ['out'], st: { kid: 'generate', db: 'db', lidOpen: true },
+        show: ['kid', 'db', 'lid', 'tree', 'tmr', 'ioP'], tags: ['io', 'block'], spot: null, flows: [],
+        board: { h: '세 겹의 안전장치', head: true, rows: [['겹', '막는 것'], ['Dispatchers.IO', 'Main 스레드 막힘'], ['withTimeout(5000)', '끝없는 대기 (협력적)'], ['use { }', '닫지 않은 연결']] },
+        run: async (api) => {
+          await api.wait(500); if (!api.alive()) return;
+          api.set({ left: 3500 }, 2200);
+          for (let k = 0; k < 2; k++) { await api.shoot({ path: [[DB.x, -90], [110, -90], [110, -40], [KID.x + KID.w, -40]], tone: 'user', speed: 220 }); if (!api.alive()) return; }
+          await api.slide(E.lid, [0, 0, 0], 600); if (!api.alive()) return;
+          paint(E.dbB, 'ok'); api.burst([DB.x + 25, DB.y + 20, DB.h + 6], 'ok');
+        } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

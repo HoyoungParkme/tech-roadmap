@@ -121,3 +121,11 @@
 - run 안에서 `api.hide(id)`·`api.show(id)` 는 꼬리표 전용이다. 노드를 켜고 끄려면 `api.node(id, true|false)`.
 - **step 예약 키**(장마다 쓰는 자기 필드 이름으로 쓰지 않는다): g nm title body board boardPos code call v hudOff show dim tags spot say flows view run enter instant force. 자기 데이터는 `my: {...}` 처럼 따로 묶는다.
 - 면 글자 크기 기준: 무대 배율이 대략 0.9px/단위라 `size ≥ 11` 로 쓰고, fit 폭은 글자 수 × 6.6 이상 잡아야 8px 아래로 줄지 않는다.
+- `learn`·`title`·`body`·board 는 HTML 로 들어간다. `Box<T>` 처럼 꺾쇠는 `Box&lt;T&gt;` 로 쓴다(안 그러면 <T> 가 사라진다).
+- (12-18 고침) `label({size})` 는 이제 실제로 먹는다(전에는 .stage-t CSS 가 덮어 12.5px 고정). 우회로 넣은 el.style.fontSize 는 그대로 둬도 된다.
+- 원 숫자(①②③)는 mono 글꼴에서 깨진다. "1." 처럼 쓴다.
+- HUD 숫자 값은 천 단위 쉼표가 붙는다(4000 → 4,000). 포트·연도처럼 쉼표가 없어야 하면 문자열로 넣는다.
+- faceText face 'right' 는 글자가 -y 방향(앞→뒤)으로 읽힌다. 기준점은 앞쪽 끝(y 큰 쪽)에 둔다.
+- 꼬리표(tag)는 at+dx 가 글상자 가운데다. dx·dy 는 화면 px 라서 step.view 로 확대하면 같은 값이라도 더 멀리 간다.
+- resetRun 은 단계를 떠날 때 run 이 칠한 색을 되돌린다. draw 에서 "이미 칠함" 캐시를 두면 되돌린 뒤 어긋나므로 캐시하지 말고 매번 칠하거나 실제 색을 비교한다.
+- (12-18) check.cjs 는 시작 실패(시간 초과·연결 거부)면 스스로 한 번 더 돌린다. 출력은 끝난 뒤 한꺼번에 나온다.

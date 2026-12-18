@@ -243,7 +243,7 @@
         const t = T[id], want = s.say && id in s.say ? String(s.say[id]) : null;
         if (want !== null) { if (t._orig == null) t._orig = t.textContent ? [...t.querySelectorAll('tspan')].map((x) => x.textContent).join('\n') : ''; t._say(want); }
         else if (t._orig != null) { t._say(t._orig); t._orig = null; }
-        if (t._origTone != null && !(s.say && id in s.say)) { t.classList.remove('bad', 'brand', 'mute', ...(t._addTone || [])); t._addTone = null; if (t._origTone) t.classList.add(...t._origTone.split(' ')); t._origTone = null; }
+        if (t._origTone != null) { /* step.say 는 글만 바꾸므로 색은 늘 되돌린다 */ t.classList.remove('bad', 'brand', 'mute', ...(t._addTone || [])); t._addTone = null; if (t._origTone) t.classList.add(...t._origTone.split(' ')); t._origTone = null; }
       }
       for (const id in N) N[id].classList.toggle('off', !(s.show || []).includes(id));
       for (const id in N) N[id].classList.toggle('dim', (s.dim || []).includes(id)); // step.dim: 흐리게 둘 노드

@@ -1,6 +1,17 @@
 // 아이소 레슨 점검: 단계마다 1440×900 화면을 찍고, 꼬리표 겹침·무대 밖·설명 카드 겹침·콘솔 오류·모바일 가로 넘침을 센다.
 // 사용: node anim/iso/tools/check.cjs <페이지 경로 예: redis/iso/II-1-1> [찍을 폴더]
 // 필요: 8766 포트로 tech-roadmap 을 띄운 서버 (python -m http.server 8766 --directory <tech-roadmap>)
+// 시작 실패(부하로 인한 시간 초과·연결 거부)는 한 번 더 돌린다. 본 검사는 자식 프로세스에서 한다
+if (!process.env.ISO_CHECK_CHILD) {
+  const { spawnSync } = require('child_process');
+  for (let i = 0; i < 2; i++) {
+    const r = spawnSync(process.execPath, [__filename, ...process.argv.slice(2)], { env: { ...process.env, ISO_CHECK_CHILD: '1' }, encoding: 'utf8', maxBuffer: 64e6 });
+    const o = (r.stdout || '') + (r.stderr || '');
+    const flaky = !/문제 합계: \d/.test(o) || /시작하지 못함|시간 초과\(페이지|TimeoutError|ERR_CONNECTION_REFUSED/.test(o);
+    if (!flaky || i === 1) { process.stdout.write(r.stdout || ''); process.stderr.write(r.stderr || ''); process.exit(r.status == null ? 1 : r.status); }
+    console.log('(검사를 시작하지 못해 한 번 더 돌린다)');
+  }
+}
 const path = require('path');
 const fs = require('fs');
 const PW = process.env.PW_PATH || 'C:\\Users\\edgar\\AppData\\Local\\npm-cache\\_npx\\9833c18b2d85bc59\\node_modules\\playwright-core';
