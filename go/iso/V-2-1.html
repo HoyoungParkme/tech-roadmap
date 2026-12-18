@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>운영 — 로깅/메트릭/헬스체크 · Go</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Go V-2-1. 운영 — 사용자 → LB → 파드 api-1·api-2 → DB 가 바닥 줄, 뒤(위) 줄에 Loki 로그 더미 · Prometheus · Jaeger, 왼쪽 위 kubelet 이 프로브를 보낸다 */
+(() => {
+  const { el, box, server, cyl, pawn, link, label } = ISO;
+
+  // 기존 챕터의 코드 (go/part5/V-2-1.html 에서). 고친 줄: logging.go 26
+  const CODE = {
+    'why_observability.go': ['// 관측성이 없는 서버 — 장애 시 아무것도 모른다','func handler(w http.ResponseWriter, r *http.Request) {','    user := findUser(r)          // 여기서 느려지면? 모른다','    fmt.Println("요청 처리됨")    // => 요청 처리됨  (누가? 얼마나 걸렸나?)','    w.Write(user)','}','','// 문제점','//  - print 로그: 컨테이너 재시작하면 사라진다','//  - 검색 불가: "user 42 의 요청만" 골라낼 수 없다','//  - 지표 없음: p99 응답시간 / 초당 요청수 모른다','//  - 상태 불명: 이 인스턴스가 살아있는지 LB 가 모른다','','// 목표: 아래 세 가지를 코드로 심는다','//  1) 구조적 로깅   2) 메트릭 노출   3) 헬스체크'],
+    'logging.go': ['package main','','import (','    "context"','    "log/slog"','    "os"',')','','// JSON 핸들러 + 최소 레벨 INFO 로 전역 로거 구성','func setupLogger() *slog.Logger {','    h := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{','        Level: slog.LevelInfo,','    })','    return slog.New(h)','}','','func main() {','    log := setupLogger()','','    // 키-값 필드로 로깅 — 문자열 이어붙이기 금지','    log.Info("request handled",','        "method", "GET", "path", "/users",','        "status", 200, "dur_ms", 12)','    // => {"time":"…","level":"INFO","msg":"request handled","method":"GET",...}','','    // With 로 요청 단위 필드를 자식 로거에 상속','    reqLog := log.With("req_id", "a1b2")','    reqLog.Warn("slow query", "dur_ms", 340)','','    _ = context.Background()','}'],
+    'metrics.go': ['package main','','import (','    "net/http"','    "github.com/prometheus/client_golang/prometheus"','    "github.com/prometheus/client_golang/prometheus/promhttp"',')','','// 라벨은 유한 집합만! (method, route, status)','var reqTotal = prometheus.NewCounterVec(','    prometheus.CounterOpts{Name: "http_requests_total"},','    []string{"method", "route", "status"},',')','','var reqDur = prometheus.NewHistogramVec(','    prometheus.HistogramOpts{','        Name:    "request_duration_seconds",','        Buckets: prometheus.DefBuckets,   // p50/p99 계산용','    },','    []string{"route"},',')','','func init() {','    prometheus.MustRegister(reqTotal, reqDur)','}','','func main() {','    // Prometheus 가 주기적으로 긁어가는 엔드포인트','    http.Handle("/metrics", promhttp.Handler())','    http.ListenAndServe(":8080", nil)','    // => GET /metrics 200  (Prometheus scrape)','}'],
+    'health.go': ['package main','','import (','    "context"','    "database/sql"','    "net/http"','    "time"',')','','var db *sql.DB','','// liveness: 가볍게 — 프로세스가 응답하면 OK','func healthz(w http.ResponseWriter, r *http.Request) {','    w.WriteHeader(http.StatusOK)','    w.Write([]byte("ok"))          // => 200 ok','}','','// readiness: 실제 의존성(DB)을 확인','func readyz(w http.ResponseWriter, r *http.Request) {','    ctx, cancel := context.WithTimeout(r.Context(), time.Second)','    defer cancel()','    if err := db.PingContext(ctx); err != nil {','        w.WriteHeader(http.StatusServiceUnavailable)','        w.Write([]byte("db down"))  // => 503, LB 가 트래픽 제외','        return','    }','    w.WriteHeader(http.StatusOK)   // => 200, 트래픽 받기 시작','}'],
+    'shutdown.go': ['package main','','import (','    "context"','    "log/slog"','    "net/http"','    "os"','    "os/signal"','    "syscall"','    "time"',')','','func main() {','    srv := &http.Server{Addr: ":8080"}','    go srv.ListenAndServe()          // 별도 goroutine 으로 서빙','','    // SIGTERM / SIGINT 를 채널로 대기','    stop := make(chan os.Signal, 1)','    signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)','    <-stop                            // => 신호 올 때까지 블록','','    // 최대 25초 동안 진행 중 요청 마무리','    ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)','    defer cancel()','    if err := srv.Shutdown(ctx); err != nil {','        slog.Error("forced shutdown", "err", err)','    }','    // => 진행 중 요청 완료 후 종료 (유실 0건)','}'],
+    'tracing.go': ['package main','','import (','    "context"','    "go.opentelemetry.io/otel"',')','','// 각 함수가 span 을 열어 trace_id 로 이어진다','func handleOrder(ctx context.Context) {','    tracer := otel.Tracer("order-service")','    ctx, span := tracer.Start(ctx, "handleOrder")','    defer span.End()','','    charge(ctx)   // 같은 trace_id 를 물고 내려간다','}','','func charge(ctx context.Context) {','    tracer := otel.Tracer("payment-service")','    _, span := tracer.Start(ctx, "charge")','    defer span.End()','    // => Jaeger: handleOrder → charge (300ms) 한눈에','}','','// 현장 4대 함정 (다시 못박기)','//  1) 민감정보 로깅 금지','//  2) 라벨 카디널리티 폭발 금지','//  3) readiness 없이 배포 금지','//  4) graceful shutdown 미처리 금지'],
+  };
+
+  const GO = ['#d9f4fb', '#a6e2f1', '#7fd0e6'];
+  const PROM = ['#ffe9dc', '#fbc9a8', '#f4a77c'];
+  const PA = [220, -60], PB = [220, 60], LB = [40, 0], DB = [420, 0];
+  const R = {
+    reqA: [[-120, 0], [120, 0], [120, -60], [193, -60]],
+    reqB: [[-120, 0], [120, 0], [120, 60], [193, 60]],
+    dbA: [[247, -60], [330, -60], [330, 0], [394, 0]],
+    dbB: [[247, 60], [330, 60], [330, 0], [394, 0]],
+    log: [[210, -87, 20], [210, -240, 20], [100, -240, 20], [100, -300, 20]],
+    scrape: [[300, -305], [300, -200], [235, -200], [235, -87]],
+    probe: [[-18, -150], [190, -150], [190, -87]],
+    trace: [[247, -75], [480, -75], [480, -218]],
+  };
+  // Loki 에 쌓이는 로그 줄의 레벨 (INFO 초록 · WARN 노랑 · ERROR 빨강)
+  const LV = ['ok', 'user', 'bad', 'ok', 'ok', 'user', 'ok', 'ok'];
+  const BASE = ['users', 'lb', 'pa', 'pb', 'db', 'links'];
+  const OBS = [...BASE, 'loki', 'prom', 'jaeger', 'obsLinks'];
+  const V0 = { fmt: 'print 문자열', live: null, ready: null, grace: null, logs: 0, series: 6 };
+  const VL = { ...V0, fmt: 'JSON · slog' };
+  const VH = { ...VL, logs: 4, live: '200 ok', ready: '200' };
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Go', topicId: 'go', part: 'Part V. 실전 — MSA / gRPC / 운영', id: 'V-2-1', kick: 'Part V. 실전 — MSA / gRPC / 운영 · 챕터 3 / 4',
+      title: '운영 — 로깅/메트릭/헬스체크', sub: '안 보이면 못 고친다. 로그 · 메트릭 · 추적 · 프로브 · 종료 순서를 코드로 심는다.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-2-1.html', next: './V-2-2.html',
+    },
+    hud: [
+      { k: 'fmt', label: '로그 형식', tone: (v) => (v === 'print 문자열' ? 'bad' : 'good') },
+      { k: 'live', label: '/healthz' },
+      { k: 'ready', label: '/readyz (api-1)', tone: (v) => (typeof v === 'string' && v[0] === '5' ? 'bad' : '') },
+      { k: 'grace', label: '종료 유예' },
+    ],
+    init: V0,
+    viewBox: [-215, -235, 1030, 540],
+    boardPos: 'bl',
+    resetRun: true,
+    legend: [['#fde0a8', '요청 · WARN'], ['#c5e9b7', '응답 · INFO'], ['#f8bdbd', 'ERROR · 실패'], ['#d9ccf4', 'scrape · 프로브'], ['#a3e1d5', '추적 span']],
+    code: CODE,
+    learn: [['print 대신 slog 구조적 로그', 3], ['Counter · Histogram과 카디널리티', 7], ['liveness와 readiness의 차이', 9], ['graceful shutdown과 분산 추적', 11]],
+
+    build(ctx) {
+      const { L, N, node, tag, spot, FLOW } = ctx;
+      const g = (id, par) => node(id, el('g', { class: 'n' }, par || L.node));
+
+      // 연결선
+      const lk = g('links', L.link);
+      const lkA = link(lk, [[62, 0], [120, 0], [120, -60], [193, -60]]);
+      link(lk, [[120, 0], [120, 60], [193, 60]]);
+      const lkDbA = link(lk, R.dbA);
+      link(lk, R.dbB);
+      const ol = g('obsLinks', L.link);
+      link(ol, R.log.map(([x, y]) => [x, y]), 'soft'); link(ol, R.scrape, 'soft'); link(ol, R.trace, 'soft');
+      link(g('probeLink', L.link), R.probe, 'dash');
+
+      spot('pa', PA, 56); spot('loki', [100, -330], 62); spot('prom', [330, -330], 80); spot('jaeger', [530, -260], 78);
+      spot('k', [-40, -150], 44); spot('card', [300, -440], 80); spot('db', DB, 50);
+
+      // 뒤 줄: 카디널리티 격자 (시계열 하나 = 작은 큐브)
+      const grid = g('grid');
+      const cells = [];
+      for (let j = 0; j < 6; j++) for (let i = 0; i < 12; i++) cells.push({ i, j });
+      cells.sort((a, b) => a.i + a.j - (b.i + b.j));
+      cells.forEach((c) => { c.g = box(grid, { x: 240 + c.i * 11, y: -470 + c.j * 11, w: 8, d: 8, h: 6, tone: 'mute', noShadow: true }); c.k = c.j * 12 + c.i; });
+      label(grid, { at: [372, -404, 0], text: '시계열', dy: 14, anchor: 'start', cls: 'halo' });
+
+      // Loki: 받침 + 로그 줄 슬랩
+      const loki = g('loki');
+      box(loki, { x: 70, y: -360, w: 60, d: 60, h: 14, tone: 'mute' });
+      const slabs = LV.map((t, k) => box(loki, { x: 74, y: -356, w: 52, d: 52, h: 6, z: 14 + k * 7, tone: t, noShadow: true }));
+      label(loki, { at: [130, -300, 0], text: 'Loki (로그)', dy: 16, cls: 'halo' });
+
+      // kubelet
+      const kb = g('k');
+      box(kb, { x: -60, y: -170, w: 40, d: 40, h: 28, tone: 'dark' });
+      label(kb, { at: [-20, -130, 0], text: 'kubelet', dy: 16, cls: 'mono halo' });
+
+      // Prometheus + 히스토그램 막대(모양만)
+      const prom = g('prom');
+      cyl(prom, { x: 300, y: -330, r: 26, h: 54, tone: PROM, bands: [0.5] });
+      [10, 24, 36, 20, 8].forEach((h, k) => box(prom, { x: 345 + k * 14, y: -345, w: 10, d: 10, h, tone: PROM, noShadow: true }));
+      label(prom, { at: [326, -304, 0], text: 'Prometheus', dy: 16, cls: 'halo' });
+
+      // 사용자, LB, 파드, DB
+      const users = g('users');
+      [[-150, -14], [-136, 10], [-160, 14]].forEach(([x, y]) => pawn(users, { x, y }));
+      server(g('lb'), { x: 18, y: -22, w: 44, d: 44, h: 30, tone: 'app' });
+      label(N.lb, { at: [62, 22, 0], text: 'LB', dy: 16, cls: 'mono halo' });
+      const pa = server(g('pa'), { x: 193, y: -87, w: 54, d: 54, h: 64, tone: GO });
+      label(N.pa, { at: [247, -33, 0], text: 'api-1', dy: 16, cls: 'mono halo' });
+      // stdout 에 찍힌 print 줄 (회색, 재시작하면 사라짐)
+      const pr = g('print');
+      for (let k = 0; k < 3; k++) box(pr, { x: 200, y: -80, w: 40, d: 40, h: 5, z: 64 + k * 7, tone: 'mute', noShadow: true });
+      // Jaeger: 받침 + span 막대 두 개(폭포 모양)
+      const jg = g('jaeger');
+      box(jg, { x: 470, y: -300, w: 120, d: 80, h: 6, tone: 'mute' });
+      box(jg, { x: 480, y: -290, w: 100, d: 14, h: 8, z: 6, tone: 'cache', noShadow: true });
+      box(jg, { x: 505, y: -266, w: 75, d: 14, h: 8, z: 6, tone: 'user', noShadow: true });
+      label(jg, { at: [590, -220, 0], text: 'Jaeger (추적)', dy: 16, cls: 'halo' });
+      server(g('pb'), { x: 193, y: 33, w: 54, d: 54, h: 64, tone: GO });
+      label(N.pb, { at: [247, 33, 0], text: 'api-2', dx: 10, dy: 4, anchor: 'start', cls: 'mono halo' });
+      const dbc = cyl(g('db'), { x: DB[0], y: DB[1], r: 26, h: 46, tone: 'db', bands: [0.5] });
+      label(N.db, { at: [446, 26, 0], text: 'DB', dy: 14, cls: 'mono halo' });
+
+      // 꼬리표
+      tag('print', { at: [220, -60, 85], text: '"요청 처리됨" (누가? 얼마나?)', dx: 40, dy: -60, tone: 'mono' });
+      tag('lost', { at: [193, -60, 40], text: '재시작하면 사라짐', dx: -110, dy: -30, hand: true, tone: 'bad' });
+      tag('qLog', { at: [100, -330, 70], text: '무슨 일이 있었나', dx: -60, dy: -30 });
+      tag('qMet', { at: [300, -330, 54], text: '얼마나 자주 · 빠른가', dx: 30, dy: -50 });
+      tag('qTr', { at: [590, -260, 14], text: '어디서 느려졌나', dx: -10, dy: 70 });
+      tag('json', { at: [100, -330, 30], text: 'level · msg · 필드', dx: -110, dy: 0, tone: 'mono' });
+      tag('lvl', { at: [220, -60, 64], text: 'Level: INFO 이상만', dx: 60, dy: -40, tone: 'mono' });
+      tag('kv', { at: [100, -330, 30], text: 'status=200 dur_ms=12', dx: -130, dy: 0, tone: 'mono' });
+      tag('req', { at: [100, -330, 37], text: 'req_id=a1b2 · WARN 340ms', dx: -110, dy: -40, tone: 'brand mono' });
+      tag('secret', { at: [100, -330, 44], text: 'password · token 금지', dx: -110, dy: -40, tone: 'bad' });
+      tag('perm', { at: [70, -330, 20], text: '영구 저장', dx: -90, dy: 10, hand: true, tone: 'bad' });
+      tag('ctr', { at: [300, -330, 54], text: 'http_requests_total ↑', dx: 30, dy: -50, tone: 'mono' });
+      tag('hist', { at: [380, -345, 36], text: 'Histogram 버킷 → p99', dx: 90, dy: -30, tone: 'mono' });
+      tag('scrape', { at: [300, -200, 0], text: 'GET /metrics', dx: 90, dy: 10, tone: 'mono' });
+      tag('val', { at: [300, -330, 54], text: '1,284 · p99 0.21s (예시)', dx: 30, dy: -50, tone: 'brand mono' });
+      tag('card', { at: [300, -440, 6], text: '라벨에 user_id → 폭발', dx: -20, dy: -70, tone: 'bad' });
+      tag('live', { at: [-40, -150, 28], text: '/healthz → 200', dx: 0, dy: -55, tone: 'mono' });
+      tag('ready', { at: [220, -87, 64], text: '/readyz → DB ping 1s', dx: 110, dy: -70, tone: 'mono' });
+      tag('r503', { at: [220, -87, 64], text: '/readyz 503 · LB에서 빠짐', dx: 110, dy: -70, tone: 'bad' });
+      tag('dbcut', { at: [330, -30, 0], text: 'DB 연결 끊김', dx: 70, dy: -30, tone: 'bad' });
+      tag('alive', { at: [-40, -150, 28], text: '/healthz 200 · 재시작 안 함', dx: 0, dy: -55, tone: 'brand mono' });
+      tag('sig', { at: [220, -87, 64], text: 'SIGTERM', dx: 80, dy: -50, tone: 'bad mono' });
+      tag('drain', { at: [193, -60, 30], text: '진행 중 요청 마무리 · 25s', dx: -120, dy: -40, tone: 'mono' });
+      tag('span', { at: [530, -290, 14], text: 'handleOrder', dx: 40, dy: -40, tone: 'mono' });
+      tag('slow', { at: [580, -266, 14], text: 'charge 300ms (예시)', dx: -20, dy: 75, tone: 'bad mono' });
+      tag('tid', { at: [480, -75, 0], text: 'trace_id 전파', dx: 60, dy: 30, tone: 'brand' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        reqA: { path: R.reqA, rate: 0.9, speed: 220, tone: 'user', back: true, backTone: 'ok' },
+        reqB: { path: R.reqB, rate: 0.9, speed: 220, tone: 'user', back: true, backTone: 'ok' },
+        dbA: { path: R.dbA, rate: 0.6, speed: 220, tone: 'user', back: true, backTone: 'ok', size: 7 },
+        dbB: { path: R.dbB, rate: 0.6, speed: 220, tone: 'user', back: true, backTone: 'ok', size: 7 },
+        log: { path: R.log, rate: 0.8, speed: 160, tone: 'ok', size: 7 },
+        logW: { path: R.log, rate: 0.8, speed: 160, tone: 'user', size: 7 },
+        scrape: { path: R.scrape, rate: 0.5, speed: 200, tone: 'db', back: true, backTone: PROM, size: 8 },
+        probe: { path: R.probe, rate: 0.6, speed: 220, tone: 'db', back: true, backTone: 'ok', size: 7 },
+        trace: { path: R.trace, rate: 0.6, speed: 200, tone: 'cache', size: 7 },
+      });
+
+      let nl = -1, ns = -1;
+      return {
+        lkA, lkDbA,
+        draw(v) {
+          const l = Math.round(v.logs);
+          if (l !== nl) { slabs.forEach((s, k) => s.classList.toggle('off', k >= l)); nl = l; }
+          const s = Math.round(v.series);
+          if (s !== ns) { cells.forEach((c) => { c.g.classList.toggle('off', c.k >= s); }); cells.forEach((c) => ISO.paint(c.g, s > 30 ? 'bad' : PROM)); ns = s; }
+        },
+        enter(step) {
+          lkA.classList.toggle('dash', !!step.cutA); lkDbA.classList.toggle('dash', false);
+          ISO.paint(pa, step.paMute ? 'mute' : GO);
+          ISO.paint(dbc, 'db');
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: 'print 한 줄', title: '남는 건 "요청 처리됨" 한 줄',
+        body: ['핸들러에 남는 건 fmt.Println("요청 처리됨") 한 줄입니다. findUser가 느려져도, <b>누가</b> 요청했는지도 남지 않습니다.', '컨테이너가 다시 뜨면 이 출력마저 사라집니다. "user 42의 요청만" 골라낼 수도, p99와 초당 요청 수를 알 수도, 이 인스턴스가 살아 있는지 LB가 알 수도 없습니다.'],
+        code: ['why_observability.go', 1, 12, [3, 4, 9, 10, 11, 12]],
+        v: V0, show: [...BASE, 'print'], tags: ['print', 'lost'], spot: 'pa', flows: ['reqA', 'reqB', 'dbA', 'dbB'],
+        board: { h: '지금 알 수 있는 것', l: '누가 요청했나     <span class="bad">모름</span>\n얼마나 걸렸나     <span class="bad">모름</span>\np99 · 초당 요청   <span class="bad">모름</span>\n살아 있나         <span class="bad">모름</span>' },
+        run: async (api) => {
+          api.hide('lost');
+          await api.wait(3200); if (!api.alive()) return;
+          api.paint('pa', 'bad'); api.burst([220, -60, 64]);
+          await api.wait(500); if (!api.alive()) return;
+          api.node('print', false); api.paint('pa', 'mute'); api.show('lost');
+          await api.wait(900); if (!api.alive()) return;
+          api.paint('pa', GO);
+        } },
+      { g: '원리', nm: '세 기둥', title: '로그 · 메트릭 · 추적',
+        body: ['장애가 나면 "지금 무슨 일이 일어나는가"에 바로 답해야 합니다. 그 답을 주는 세 기둥이 <b>로그·메트릭·추적</b>입니다.', '로그는 무슨 일이 있었는지, 메트릭은 얼마나 자주 얼마나 빠른지, 추적은 요청이 어디서 느려졌는지 알려 줍니다. 배포 직전이 아니라 설계 단계부터 코드에 심습니다.'],
+        code: ['why_observability.go', 14, 15, [14, 15]],
+        v: V0, show: OBS, tags: ['qLog', 'qMet', 'qTr'], spot: null, flows: ['reqA', 'reqB', 'dbA', 'dbB'],
+        board: { h: '세 기둥', head: true, rows: [['기둥', '질문', 'Go 도구'], ['로그', '무슨 일?', 'log/slog'], ['메트릭', '얼마나?', 'client_golang'], ['추적', '어디서 느림?', 'OpenTelemetry']] } },
+      { g: '해법', nm: 'slog JSON', title: 'slog로 JSON 로그를 쓴다',
+        body: ['Go 1.21부터 표준 라이브러리에 <b>log/slog</b>가 있습니다. NewJSONHandler로 os.Stdout에 JSON을 쓰면, 수집기(Loki, ELK)가 필드를 그대로 파싱합니다.', 'HandlerOptions의 Level을 INFO로 두면 Debug 로그는 버려집니다. 로거는 main에서 한 번 만들어 내려보냅니다.'],
+        code: ['logging.go', 1, 18, [5, 11, 12, 18]],
+        v: { ...VL, logs: 1 }, show: OBS, dim: ['prom', 'jaeger'], tags: ['json', 'lvl'], spot: 'loki', flows: ['reqA', 'reqB', 'log'],
+        board: { h: '출력 한 줄', l: '{"time":"…","level":"INFO",\n "msg":"request handled",\n "method":"GET","path":"/users",\n "status":200,"dur_ms":12}' } },
+      { g: '해법', nm: '키-값 · req_id', title: '필드로 남기고 req_id로 묶는다',
+        body: ['메시지 뒤에 "method", "GET"처럼 <b>키-값</b>을 붙입니다. 필드로 떨어지니 status=500만 골라 세거나 dur_ms로 정렬할 수 있습니다.', 'log.With("req_id", "a1b2")로 만든 자식 로거는 이후 모든 줄에 req_id를 붙여, 흩어진 로그를 요청 하나 단위로 모읍니다. 원본 주석은 "context로 상속"이라 했지만 상속은 With가 하고, context는 그 로거나 값을 넘기는 데 씁니다.'],
+        code: ['logging.go', 20, 28, [21, 22, 23, 27, 28]],
+        v: { ...VL, logs: 2 }, show: OBS, dim: ['prom', 'jaeger'], tags: ['kv', 'req'], spot: 'loki', flows: ['reqA', 'reqB', 'log', 'logW'],
+        board: { h: 'Loki에서 고르기', l: '{app="api"} | json\n  | req_id="a1b2"\n→ INFO  request handled\n→ <span class="hi">WARN  slow query 340ms</span>' } },
+      { g: '주의', nm: '민감정보', title: '비밀번호를 로그 필드에 넣지 않는다',
+        body: ['같은 방식으로 ERROR도 남깁니다. 다만 그 필드에 password, token, 카드번호, 주민번호를 넣는 순간 수집기에 <b>영구 저장</b>됩니다.', '구조적 로그는 검색이 쉬운 만큼 유출도 쉽습니다. 민감한 값은 아예 넣지 않거나, slog.LogValuer를 구현한 타입으로 가려서 찍습니다.'],
+        code: ['logging.go', 20, 24, [21, 22, 23]],
+        v: { ...VL, logs: 3 }, show: OBS, dim: ['prom', 'jaeger'], tags: ['secret', 'perm'], spot: 'loki', flows: ['reqA', 'reqB', 'log'],
+        board: { h: '넣으면 안 되는 필드', l: '<span class="bad">password · token\n카드번호 · 주민번호</span>\n→ 수집기에 그대로 남는다' } },
+      { g: '해법', nm: 'Counter · Histogram', title: '숫자는 Counter와 Histogram으로',
+        body: ['메트릭은 시간에 따른 숫자입니다. <b>Counter</b>는 늘기만 하고(총 요청 수), Gauge는 오르내리고(동시 처리 수), Histogram은 응답 시간을 버킷에 담아 p50·p99를 계산하게 합니다.', '평균 응답 시간은 느린 꼬리를 숨기므로 p99를 보려면 Histogram이 필요합니다. 만든 지표는 MustRegister로 등록해야 /metrics에 나옵니다. 빠뜨리면 아무것도 안 나옵니다.'],
+        code: ['metrics.go', 9, 25, [10, 11, 12, 15, 18, 24]],
+        v: { ...VL, logs: 3 }, show: OBS, dim: ['loki', 'jaeger'], tags: ['ctr', 'hist'], spot: 'prom', flows: ['reqA', 'reqB', 'dbA', 'dbB'],
+        board: { h: '세 가지 타입', head: true, rows: [['타입', '예', '값'], ['Counter', 'http_requests_total', '↑만'], ['Gauge', 'in_flight_requests', '↑↓'], ['Histogram', 'request_duration_seconds', '분포']] } },
+      { g: '결과', nm: '/metrics', title: 'Prometheus가 와서 긁어 간다',
+        body: ['promhttp.Handler()를 /metrics에 붙이면 Prometheus가 주기적으로 와서 <b>긁어 갑니다</b>(scrape). 앱이 보내는 게 아니라 Prometheus가 당겨 가는 방식입니다.', 'Counter의 초당 증가율은 rate()로, p99는 버킷으로 histogram_quantile()이 계산합니다. 서비스는 RED(Rate·Errors·Duration), 리소스는 USE(Utilization·Saturation·Errors)로 지표를 고릅니다.'],
+        code: ['metrics.go', 27, 32, [29, 30, 31]],
+        v: { ...VL, logs: 3 }, show: OBS, dim: ['loki', 'jaeger'], tags: ['scrape', 'val'], spot: 'prom', flows: ['reqA', 'reqB', 'scrape'],
+        board: { h: 'GET /metrics (값은 예시)', l: 'http_requests_total{…} 1284\nrequest_duration_seconds_bucket\n  {le="0.25"} …\n→ p99 ≈ 0.21s' } },
+      { g: '주의', nm: '카디널리티', title: '라벨에 user_id를 넣으면 터진다',
+        body: ['라벨 값의 조합마다 시계열이 하나씩 생깁니다. method·route·status처럼 <b>유한한 값</b>만 라벨로 씁니다.', 'user_id나 전체 URL을 라벨에 넣으면 값의 개수만큼 시계열이 곱해져 수백만 개로 터지고 Prometheus 메모리가 바닥납니다. 사용자별 정보는 로그나 추적에 남깁니다.'],
+        code: ['metrics.go', 9, 13, [9, 12]],
+        v: { ...VL, logs: 3, series: 6 }, show: [...OBS, 'grid'], dim: ['loki', 'jaeger'], tags: ['card'], spot: 'card', flows: ['scrape'],
+        board: { h: '시계열 수 = 라벨 값 조합', l: 'method × route × status\n= 유한\n+ user_id\n= <span class="bad">× 사용자 수</span>' },
+        run: async (api) => {
+          await api.wait(1200); if (!api.alive()) return;
+          api.set({ series: 72 }, 3000);
+        } },
+      { g: '원리', nm: 'liveness · readiness', title: '살아 있나와 받을 수 있나는 다르다',
+        body: ['쿠버네티스는 두 가지를 묻습니다. <b>/healthz</b>(liveness)는 "프로세스가 살아 있나"이고, 실패하면 컨테이너를 재시작합니다. 그래서 DB도 캐시도 건드리지 않고 200만 돌려줍니다.', '/readyz(readiness)는 "지금 트래픽을 받아도 되나"이고, 실패하면 재시작 없이 Service 목록에서만 뺍니다. 그래서 DB를 실제로 확인하되, 요청 context에 1초 타임아웃을 걸어 프로브가 매달리지 않게 합니다.'],
+        code: ['health.go', 12, 21, [13, 14, 15, 19, 20]],
+        v: VH, show: [...OBS, 'k', 'probeLink'], dim: ['loki', 'prom', 'jaeger'], tags: ['live', 'ready'], spot: 'k', flows: ['reqA', 'reqB', 'dbA', 'dbB', 'probe'],
+        board: { h: '두 프로브', head: true, rows: [['', '실패하면'], ['/healthz', '컨테이너 재시작'], ['/readyz', '트래픽에서 잠깐 제외']] } },
+      { g: '주의', nm: 'DB 끊김 → 503', title: 'readiness 실패는 "잠깐 빼 줘"다',
+        body: ['api-1의 DB 연결이 끊기면 PingContext가 실패하고 /readyz가 <b>503</b>을 돌려줍니다. LB는 api-1만 트래픽에서 빼고, /healthz는 여전히 200이라 재시작되지 않습니다. DB가 돌아오면 200으로 바뀌고 트래픽이 다시 들어옵니다.', 'readiness 검사를 liveness에 넣으면 DB가 잠깐 느릴 때 컨테이너를 죽여 장애를 키웁니다. readiness 없이 배포하면 준비 안 된 새 파드로 요청이 흘러 실패합니다.'],
+        code: ['health.go', 22, 28, [22, 23, 24, 27]],
+        v: VH, show: [...OBS, 'k', 'probeLink'], dim: ['loki', 'prom', 'jaeger'], tags: ['alive'], spot: 'pa', flows: ['reqA', 'reqB', 'dbA', 'dbB', 'probe'],
+        board: { h: 'api-1 상태', l: '/healthz  200   → 그대로 둔다\n/readyz   <span class="bad">503</span>   → LB에서 뺀다\nDB 복구  → 200 → 다시 받는다' },
+        run: async (api) => {
+          await api.wait(900); if (!api.alive()) return;
+          const sc = api.scene;
+          sc.lkDbA.classList.add('dash'); api.flow('dbA', false); api.show('dbcut'); api.burst([330, -30, 0]);
+          await api.wait(700); if (!api.alive()) return;
+          api.set({ ready: '503 db down' }, 10); api.show('r503'); api.flow('reqA', false); sc.lkA.classList.add('dash');
+          await api.wait(3800); if (!api.alive()) return;
+          sc.lkDbA.classList.remove('dash'); api.hide('dbcut'); api.flow('dbA');
+          await api.wait(600); if (!api.alive()) return;
+          api.set({ ready: '200' }, 10); api.hide('r503'); sc.lkA.classList.remove('dash'); api.flow('reqA');
+        } },
+      { g: '해법', nm: 'graceful shutdown', title: 'SIGTERM을 받으면 하던 일을 끝내고 내린다',
+        body: ['배포나 스케일인 때 쿠버네티스는 <b>SIGTERM</b>을 보냅니다. 바로 죽으면 처리 중이던 요청이 유실됩니다. 서버는 goroutine에서 돌리고, main은 signal.Notify로 받은 신호를 기다립니다.', '신호가 오면 srv.Shutdown(ctx)이 리스너를 닫고 진행 중 요청이 끝날 때까지 기다립니다. 25초는 기본 terminationGracePeriodSeconds 30초 안에 끝내려고 잡은 값입니다. 실무에서는 그 앞에서 readiness를 503으로 돌려 LB가 먼저 빼게 합니다.'],
+        code: ['shutdown.go', 13, 29, [15, 19, 20, 23, 25]],
+        v: { ...VH, grace: '25s' }, show: [...OBS, 'k', 'probeLink'], dim: ['loki', 'prom', 'jaeger'], tags: ['sig'], spot: 'pa', flows: ['reqA', 'reqB', 'dbA', 'dbB'],
+        board: { h: '종료 순서', l: '1) SIGTERM 받음\n2) readiness 503 → 새 요청 끊기\n3) Shutdown: 진행 중 요청 마무리\n4) DB · 큐 연결 닫고 종료' },
+        run: async (api) => {
+          await api.wait(1000); if (!api.alive()) return;
+          api.burst([220, -60, 64]); api.set({ ready: '503' }, 10); api.flow('reqA', false); api.scene.lkA.classList.add('dash');
+          api.show('drain');
+          await api.wait(2600); if (!api.alive()) return;
+          api.flow('dbA', false);
+          await api.wait(1200); if (!api.alive()) return;
+          api.paint('pa', 'mute');
+          await api.wait(900); if (!api.alive()) return;
+          api.node('pa', false);
+        } },
+      { g: '정리', nm: '분산 추적', title: 'trace_id로 느린 구간을 찾는다',
+        body: ['OpenTelemetry로 함수마다 span을 열고 같은 ctx를 넘기면, 자식 span이 같은 <b>trace_id</b>를 물고 이어집니다. Jaeger 한 화면에서 handleOrder 아래 charge가 300ms(예시)를 먹은 것이 보입니다.', 'TracerProvider와 exporter를 설정하지 않으면 otel.Tracer는 아무것도 기록하지 않습니다. 서비스 경계를 넘을 때는 otelhttp·otelgrpc 계측이 traceparent 헤더로 trace_id를 실어 보냅니다.'],
+        call: ['정리', '민감정보 로깅, 라벨 카디널리티 폭발, readiness 없는 배포, graceful shutdown 생략. 이 넷만 피해도 운영에서 살아남습니다.'],
+        code: ['tracing.go', 8, 28, [11, 12, 14, 19, 21]],
+        v: { ...VH, grace: '25s', logs: 4 }, show: OBS, tags: ['span', 'slow', 'tid'], spot: 'jaeger', flows: ['reqA', 'reqB', 'dbA', 'dbB', 'log', 'scrape', 'trace'],
+        board: { h: '한 요청의 span', l: 'handleOrder  ██████████\n  charge       <span class="bad">███████</span>  300ms\n(값은 예시)' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
