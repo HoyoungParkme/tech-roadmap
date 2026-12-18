@@ -379,6 +379,7 @@
   function label(par, o) {
     const [x, y] = P(o.at[0], o.at[1], o.at[2] || 0);
     const t = el('text', { class: 'stage-t ' + (o.cls || ''), x: (x + (o.dx || 0)).toFixed(1), y: (y + (o.dy || 0)).toFixed(1), 'text-anchor': o.anchor || 'middle', 'font-size': o.size || null }, par);
+    if (o.size) t.style.fontSize = o.size + "px"; // .stage-t CSS 가 font-size 속성을 덮으므로 style 로
     t.textContent = o.text;
     t._say = (text) => { t.textContent = text; }; // faceText 와 같은 모양으로 글자 바꾸기
     return t;
