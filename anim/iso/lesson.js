@@ -308,8 +308,8 @@
         dashed: (id, on, tone) => { if (my === token) { keep(N[id]); ISO.dashed(N[id], on, tone); } }, // 노드 점선↔실선
         wait: (ms) => new Promise((r) => setTimeout(r, ms)),
         shoot: (o) => (my === token ? F.shoot(o) : Promise.resolve()),
-        show: (id) => { if (my === token) { T[id].style.transitionDelay = '0ms'; T[id].classList.remove('off'); T[id]._fit(); } },
-        hide: (id) => { if (my === token) T[id].classList.add('off'); },
+        show: (id) => { if (my !== token) return; if (!T[id] && N[id]) { N[id].classList.remove('off'); return; } T[id].style.transitionDelay = '0ms'; T[id].classList.remove('off'); T[id]._fit(); }, // 꼬리표 id (노드 id 면 node(id,true) 처럼)
+        hide: (id) => { if (my === token) (T[id] || N[id]).classList.add('off'); },
         burst: (at, cls) => { const [x, y] = P(...at); const c = el('circle', { class: 'burst ' + (cls || ''), cx: x, cy: y, r: 16 }, L.fx); setTimeout(() => c.remove(), 800); },
         set: (vals, ms = 900) => { if (my === token) V.go(vals, ms, now()); },
         node: (id, on) => { if (my === token) N[id].classList.toggle('off', !on); },

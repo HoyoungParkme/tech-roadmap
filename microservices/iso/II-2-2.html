@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Circuit Breaker + Bulkhead · Microservices</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Microservices II-2-2. Circuit Breaker + Bulkhead — 느려진 payment 하나가 order 스레드를 다 묶고 frontend 까지 쓰러뜨린다. 차단기·격벽·timeout·retry 를 하나씩 끼워 막는다 */
+(() => {
+  const { el, box, server, cyl, link, faceText, label } = ISO;
+
+  // 기존 챕터의 코드 (microservices/part2/II-2-2.html). 고친 줄: cascade-failure.java 22·24·26·27, resilience4j-cb.java 8·41·42·45, bulkhead-isolation.java 49·54
+  const CODE = {
+    'cascade-failure.java': ["// ❌ 보호 없음 — Cascade Failure 시나리오","","@Service","public class OrderService {","    private final PaymentClient paymentClient;","","    public OrderResult place(Cmd cmd) {","        // payment-service 가 살아있다는 가정으로 호출","        var result = paymentClient.charge(cmd);  // ⚠ timeout 도 없음","        return /* ... */;","    }","}","","// 시나리오: payment-service 가 갑자기 응답 3초씩 지연","","// t=0s   order 200 req/s 들어옴","//        → 들어오는 족족 스레드가 payment 호출, 3초씩 대기","//","// t=1s   스레드 풀(Tomcat 기본 200) 200 / 200","//        필요한 스레드 = 200 req/s × 3초 = 600개","//","//        넘치는 요청은 큐에서 대기 (max-connections 기본 8192)","//        처리량 = 200개 / 3초 ≈ 67 req/s","//        → 대기열이 초당 133건씩 불어남 (대기 시간도 증가)","//","// t=5s   도착 1000건 중 완료 200건, 600건은 큐에서 대기","//        새 요청은 9초 대기 + 3초 호출 — order 도 사실상 죽음","//","// t=10s  frontend 가 order 호출 → timeout","//        frontend 도 응답 안 함","//","// → 전체 시스템 다운","// → 원인은 payment 하나였는데 전체가 죽음","","// 필요한 것들 (다음 step 부터)","// 1) Timeout — 무한 대기 금지","// 2) Circuit Breaker — 빠른 실패","// 3) Bulkhead — 자원 격리","// 4) Retry — 일시적 오류 흡수"],
+    'resilience4j-cb.java': ["// Resilience4j — Circuit Breaker","// (Hystrix 는 maintenance 모드, Resilience4j 가 후속 표준)","","// application.yml","// resilience4j.circuitbreaker:","//   instances:","//     paymentCB:","//       failureRateThreshold: 50      # 실패율 50% 이상이면 OPEN","//       slowCallDurationThreshold: 2s # 2초 넘으면 slow 로 카운트","//       slowCallRateThreshold: 50","//       waitDurationInOpenState: 10s  # OPEN 후 10초 뒤 HALF-OPEN","//       permittedNumberOfCallsInHalfOpenState: 5","//       slidingWindowSize: 20         # 최근 20개 측정","//       minimumNumberOfCalls: 10","","// 코드","@Service","public class OrderService {","    private final PaymentClient paymentClient;","","    @CircuitBreaker(name = \"paymentCB\", fallbackMethod = \"chargeFallback\")","    public OrderResult place(Cmd cmd) {","        var result = paymentClient.charge(cmd);","        return OrderResult.success(result);","    }","","    // 호출이 실패하거나 CB 가 OPEN 일 때 호출되는 fallback","    public OrderResult chargeFallback(Cmd cmd, Exception ex) {","        log.warn(\"payment CB open, queueing for retry\");","        // 옵션 1) 큐에 넣고 나중에 처리","        outboxRepo.save(new PendingPayment(cmd));","        return OrderResult.pending(cmd.orderId());","        // 옵션 2) 빠른 실패 — return Error","        // 옵션 3) 캐시된 응답 반환","    }","}","","// 3가지 상태","//","// CLOSED   — 정상. 모든 호출 통과. 실패율 측정 중.","// OPEN     — 실패율 50% 이상. 모든 호출 즉시 fallback. (예: 10초)","// HALF-OPEN— 시범 호출 5개의 실패율이 50% 미만이면 CLOSED, 아니면 OPEN.","//","// 효과","// - OPEN 상태에서는 호출 없이 바로 fallback (대기 없음)","// - payment 회복할 시간 확보","// - order 스레드 점유 방지"],
+    'resilience4j-stack.java': ["// Resilience4j 의 5가지 모듈 — 함수형 데코레이터","","// 1. CircuitBreaker","CircuitBreaker cb = CircuitBreaker.ofDefaults(\"payment\");","","// 2. RateLimiter — 초당 호출 제한","RateLimiter rateLimiter = RateLimiter.of(\"payment\",","    RateLimiterConfig.custom()","        .limitForPeriod(100)","        .limitRefreshPeriod(Duration.ofSeconds(1))","        .build());","","// 3. Retry — 일시적 실패 흡수","Retry retry = Retry.of(\"payment\",","    RetryConfig.custom()","        .maxAttempts(3)","        .intervalFunction(IntervalFunction.ofExponentialBackoff(","            Duration.ofMillis(100), 2))   // 시도 3번 = 첫 호출 + 재시도 2번 (대기 100ms, 200ms)","        .retryOnException(e -> e instanceof IOException)","        .build());","","// 4. Bulkhead — 동시 호출 수 제한","Bulkhead bulkhead = Bulkhead.of(\"payment\",","    BulkheadConfig.custom()","        .maxConcurrentCalls(20)","        .maxWaitDuration(Duration.ofMillis(100))","        .build());","","// 5. TimeLimiter — 시간 초과 차단","TimeLimiter timeLimiter = TimeLimiter.of(\"payment\",","    TimeLimiterConfig.custom()","        .timeoutDuration(Duration.ofSeconds(2))","        .build());","","// 합성 — 데코레이터 체이닝","Supplier<PaymentResult> supplier = () -> paymentClient.charge(cmd);","supplier = Decorators.ofSupplier(supplier)","    .withCircuitBreaker(cb)","    .withRateLimiter(rateLimiter)","    .withRetry(retry)","    .withBulkhead(bulkhead)","    .decorate();","","try {","    var result = supplier.get();","} catch (Exception e) {","    // 모든 보호가 실패 시","    return OrderResult.failed();","}","","// Spring Boot 통합 — annotation 으로 간단히","// @CircuitBreaker @Retry @Bulkhead @TimeLimiter","// 또는 application.yml 만으로 설정"],
+    'bulkhead-isolation.java': ["// Bulkhead — 외부 의존성별 스레드 풀 격리","","// ❌ 안티 — 한 풀에 모두 섞임","// Tomcat 기본 200 스레드","// payment 호출이 3초씩 지연 → 200 스레드 다 점유","// product 호출이 들어와도 스레드 없음 → 거부","","// ✅ 격벽 — 의존성별 풀 분리","","// application.yml","// resilience4j.bulkhead:","//   instances:","//     payment:","//       maxConcurrentCalls: 20","//       maxWaitDuration: 100ms","//     product:","//       maxConcurrentCalls: 50","//       maxWaitDuration: 50ms","//     inventory:","//       maxConcurrentCalls: 30","","// 코드","@Service","public class OrderService {","","    @Bulkhead(name = \"payment\", type = Type.SEMAPHORE)","    public PaymentResult charge(Cmd cmd) {","        return paymentClient.charge(cmd);","    }","","    @Bulkhead(name = \"product\", type = Type.SEMAPHORE)","    public ProductDto getProduct(Long id) {","        return productClient.getProduct(id);","    }","","    @Bulkhead(name = \"inventory\", type = Type.SEMAPHORE)","    public InventoryDto checkStock(Long id) {","        return inventoryClient.check(id);","    }","}","","// 동작","// - payment 동시 호출 = 최대 20","// - 21번째 호출은 100ms 대기 후 BulkheadFullException","// - product 와 inventory 는 별도 카운터 — 영향 없음","","// 두 가지 타입","// Type.SEMAPHORE — 가벼움, 같은 스레드에서 카운트","// Type.THREADPOOL — 별도 스레드 풀, CompletableFuture 반환 메서드용","","// 효과","// payment 지연 → payment 풀 20개 점유","// product 호출은 50개 풀 그대로 사용 가능","// → 한 의존성 장애가 다른 호출로 번지지 않음"],
+    'full-resilience-stack.java': ["// 풀 스택 — Timeout + Retry + CB + Bulkhead + Idempotency","","@Service","public class OrderService {","    private final PaymentClient paymentClient;","","    @TimeLimiter(name = \"payment\")","    @CircuitBreaker(name = \"payment\")","    @Retry(name = \"payment\", fallbackMethod = \"fallback\")","    @Bulkhead(name = \"payment\")","    public CompletableFuture<PaymentResult> charge(Cmd cmd) {","        // idempotency key — 같은 요청은 한 번만 처리","        return CompletableFuture.supplyAsync(() ->","            paymentClient.charge(","                cmd, IdempotencyKey.from(cmd.orderId())));","    }","","    public CompletableFuture<PaymentResult> fallback(Cmd cmd, Throwable e) {","        log.warn(\"payment 모든 보호 실패, queue 로\", e);","        outboxRepo.save(new PendingPayment(cmd));","        return CompletableFuture.completedFuture(","            PaymentResult.pending());","    }","}","","// application.yml","resilience4j:","  timelimiter.instances.payment:","    timeoutDuration: 2s","    cancelRunningFuture: true","","  retry.instances.payment:","    maxAttempts: 3","    waitDuration: 100ms","    enableExponentialBackoff: true","    exponentialBackoffMultiplier: 2","    retryExceptions:","      - java.io.IOException","      - java.util.concurrent.TimeoutException","","  circuitbreaker.instances.payment:","    failureRateThreshold: 50","    waitDurationInOpenState: 10s","    slidingWindowSize: 20","","  bulkhead.instances.payment:","    maxConcurrentCalls: 20","    maxWaitDuration: 100ms","","# 호출 흐름 (Spring Boot 기본 순서, 바깥 → 안)","# 1) Retry — 안쪽이 실패하면 다시 (총 3번 시도, idempotent key 필수)","# 2) CircuitBreaker — OPEN 이면 즉시 실패","# 3) TimeLimiter — 2초 안에 끝나야","# 4) Bulkhead — 동시 20개만 (초과 = 100ms 대기 후 실패)","# 5) 재시도까지 다 실패하면 fallback → outbox queue"],
+  };
+
+  // 색: 보호 장치(차단기·데코레이터 층)는 연보라, 격벽 칸은 의존성마다 다른 색
+  const GRD = ['#f3ecff', '#ddd0f7', '#c9b8ee'];
+  const GRD2 = ['#faf6ff', '#e9e0fa', '#d9cbf3'];
+  const PAYC = ['#fff8d6', '#f6e7a4', '#ecd479'];
+
+  // 세계 좌표: frontend(왼쪽) → order(스레드 칸을 얹은 상자) → [보호 장치] → payment · product · inventory(오른쪽 한 줄)
+  const OX = -60, OW = 100, OH = 36;   // order 상자
+  const GX = 110, GW = 100;            // 보호 장치 자리 (x 110..210, y -55..-5)
+  const SX = 300;                      // 뒤쪽 서비스 줄
+  const R = {
+    fe: [[-190, 0], [OX, 0]],
+    pay: [[OX + OW, -30], [240, -30], [240, -110], [SX, -110]],
+    prod: [[OX + OW, 0], [SX, 0]],
+    inv: [[OX + OW, 30], [260, 30], [260, 110], [SX, 110]],
+    out: [[-10, 50], [-10, 128]],
+  };
+  const rev = (p) => p.slice().reverse();
+  const FE_GUARD = [...R.fe, [OX, -30], [GX, -30]]; // frontend → order → 차단기에서 막힘
+  const AT = { pay: [335, -110, 40], prod: [335, 0, 40], inv: [335, 110, 40], order: [-10, 0, OH], guard: [GX + GW / 2, -30, 30], fe: [-225, 0, 40], outbox: [-10, 150, 30] };
+
+  // 스레드 칸 20개 (한 칸 = 스레드 10개). 격벽 단계에서는 payment 2칸 · product 5칸 · inventory 3칸 · 나머지 10칸
+  const BULK = (k) => (k < 2 ? PAYC : k < 7 ? 'app' : k < 10 ? 'cache' : 'mute');
+
+  const BASE = ['fe', 'order', 'threads', 'pay', 'lFe', 'lPay'];
+  const ALL3 = [...BASE, 'prod', 'inv', 'lProd', 'lInv'];
+  const STK = (n) => ['s0', 's1', 's2', 's3', 's4'].slice(0, n);
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Microservices', topicId: 'microservices', part: 'Part Ⅱ. 서비스 간 통신', id: 'II-2-2',
+      kick: 'Part Ⅱ. 서비스 간 통신 · 챕터 4 / 4',
+      title: 'Circuit Breaker + Bulkhead', sub: '느린 서비스 하나가 전체를 끌고 내려가지 않게 끊고, 나누고, 다시 한다.',
+      chips: ['중급'], back: '../index.html', old: '../part2/II-2-2.html', next: './III-1-1.html',
+    },
+    hud: [
+      { k: 'busy', label: 'payment가 잡은 스레드', fmt: (v) => `${Math.round(v)} / 200`, tone: (v) => (v >= 199.5 ? 'bad' : v <= 20.5 ? 'good' : '') },
+      { k: 'pay', label: 'payment 상태', tone: (v) => (/지연|멈춤|오류/.test(v) ? 'bad' : /정상/.test(v) ? 'good' : '') },
+      { k: 'cb', label: 'Circuit Breaker', tone: (v) => (v === 'OPEN' ? 'bad' : v === 'CLOSED' ? 'good' : '') },
+      { k: 'fail', label: '실패율 (최근 20건)', fmt: (v) => `${Math.round(v)}%`, tone: (v) => (v >= 49.5 ? 'bad' : '') },
+    ],
+    init: { busy: 0, pay: '3초 지연', cb: '없음', fail: 0 },
+    viewBox: [-310, -240, 880, 545],
+    boardPos: 'tr',
+    resetRun: true,
+    legend: [['#fde0a8', '요청 · 기다리는 스레드'], ['#c5e9b7', '응답'], ['#a3e1d5', 'fallback · outbox'], ['#f8bdbd', '실패 · 거부'], ['#ddd0f7', '보호 장치']],
+    code: CODE,
+    learn: [['느린 서비스 하나가 전체로 번지는 과정', 0], ['Circuit Breaker의 세 상태', 3], ['Bulkhead로 자원을 나누기', 8], ['Timeout · Retry · 멱등 키를 한 세트로', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const lk = (id, p) => { const g = node(id, el('g', { class: 'n' }, L.link)); link(g, p); return g; };
+      lk('lFe', R.fe); lk('lPay', R.pay); lk('lProd', R.prod); lk('lInv', R.inv); lk('lOut', R.out);
+
+      spot('order', [-10, 0], 75); spot('guard', [GX + GW / 2, -30], 62); spot('pay', [335, -110], 48); spot('fe', [-225, 0], 48);
+
+      // frontend
+      const fe = node('fe', server(L.node, { x: -260, y: -30, w: 70, d: 60, h: 40, tone: 'mute' }));
+      faceText(fe, { at: [-254, 8, 40], face: 'top', text: 'frontend', size: 11, fit: 58 });
+
+      // order + 윗면의 스레드 칸 20개 (4줄 × 5칸)
+      const order = node('order', box(L.node, { x: OX, y: -50, w: OW, d: 100, h: OH, tone: 'app' }));
+      faceText(order, { at: [OX + 6, 50, 11], face: 'left', text: 'order', size: 13, fit: 88 });
+      const thr = node('threads', el('g', { class: 'n' }, L.node));
+      const cubes = [];
+      for (let r = 0; r < 4; r++) for (let c = 0; c < 5; c++) cubes.push(box(thr, { x: OX + 8 + c * 19, y: -44 + r * 22, w: 14, d: 14, h: 12, z: OH, tone: 'mute', noShadow: true }));
+
+      // 기다리는 요청 줄 (frontend → order 선 위)
+      for (let k = 0; k < 6; k++) node('q' + k, box(L.node, { x: OX - 22 - k * 18, y: -6, w: 12, d: 12, h: 12, tone: 'user' }));
+
+      // 뒤쪽 서비스 세 개 (한 줄이라 이름은 윗면에)
+      const svc = (id, y, name) => { const g = node(id, server(L.node, { x: SX, y: y - 28, w: 70, d: 56, h: 40, tone: 'app' })); faceText(g, { at: [SX + 6, y + 8, 40], face: 'top', text: name, size: 12, fit: 58 }); return g; };
+      const pay = svc('pay', -110, 'payment'); const prod = svc('prod', 0, 'product'); const inv = svc('inv', 110, 'inventory');
+
+      // outbox
+      const ob = node('outbox', cyl(L.node, { x: -10, y: 150, r: 22, h: 30, tone: 'cache' }));
+      label(ob, { at: [-10, 150, 0], text: 'outbox', dy: 34, cls: 'mono' });
+
+      // Circuit Breaker 상자 (앞면에 상태)
+      const cb = node('cb', box(L.node, { x: GX, y: -55, w: GW, d: 50, h: 30, tone: 'ok' }));
+      const cbText = faceText(cb, { at: [GX + 6, -5, 9], face: 'left', text: 'CLOSED', size: 13, fit: 88 });
+      // 데코레이터 층 다섯 (아래 = 가장 안쪽)
+      const slabs = [0, 1, 2, 3, 4].map((k) => {
+        const g = node('s' + k, box(L.node, { x: GX, y: -55, w: GW, d: 50, h: 20, z: k * 20, tone: k % 2 ? GRD : GRD2, noShadow: k > 0 }));
+        g._t = faceText(g, { at: [GX + 6, -5, k * 20 + 5], face: 'left', text: '', size: 12, fit: 88 });
+        return g;
+      });
+
+      // 꼬리표
+      tag('noTo', { at: [170, -30, 0], text: '⚠ timeout 없음', dx: -30, dy: 60, tone: 'bad' });
+      tag('slow', { at: AT.pay, text: '응답 3초', dx: 70, dy: -30, tone: 'bad' });
+      tag('need', { at: AT.order, text: '필요 600 · 풀 200', dx: -30, dy: -70, tone: 'bad mono' });
+      tag('q', { at: [-130, 0, 0], text: '큐에서 대기 · 초당 133건씩 늘어남', dx: -20, dy: 70 });
+      tag('down', { at: AT.fe, text: 'frontend도 timeout', dx: -10, dy: -50, tone: 'bad' });
+      tag('root', { at: AT.pay, text: '원인은 payment 하나', dx: 70, dy: -30, hand: true, tone: 'bad' });
+      // 보호 장치 위 꼬리표는 위로 곧게 뺀다 (왼쪽은 스레드 칸, 오른쪽 위는 설명 카드)
+      const UP = { dx: -10, dy: -60 };
+      tag('rule', { at: AT.guard, text: '실패율 50% 이상 → OPEN', ...UP, tone: 'mono' });
+      tag('slowT', { at: AT.pay, text: '2초 넘으면 slow', dx: 70, dy: -30, tone: 'mono' });
+      tag('open', { at: AT.guard, text: '호출하지 않고 바로 fallback', ...UP, tone: 'bad' });
+      tag('fb', { at: AT.outbox, text: 'outbox 저장 → pending', dx: 130, dy: 50, tone: 'brand' });
+      tag('wait', { at: AT.guard, text: '10초 뒤 HALF-OPEN', ...UP, tone: 'mono' });
+      tag('trial', { at: AT.pay, text: '시범 호출 5건', dx: 70, dy: -30 });
+      tag('hyx', { at: [GX + GW / 2, -30, 100], text: 'Hystrix → Resilience4j', ...UP, tone: 'mute' });
+      tag('rl', { at: [GX, -5, 30], text: 'RateLimiter 기본 대기 5초', dx: -110, dy: 40, tone: 'mono' });
+      tag('outer', { at: [GX + GW / 2, -30, 80], text: '나중에 붙인 것 = 바깥', ...UP, tone: 'brand' });
+      tag('inner', { at: [GX, -5, 10], text: '가장 안쪽 → charge()', dx: -110, dy: 50, tone: 'mono' });
+      tag('shared', { at: AT.order, text: '스레드 200개 한 풀', dx: -30, dy: -70, tone: 'mono' });
+      tag('rej', { at: AT.prod, text: 'product 호출도 실패', dx: 150, dy: 40, tone: 'bad' });
+      tag('bulk', { at: [-10, 50, 0], text: 'payment 20 · product 50 · inventory 30', dx: -20, dy: 110, tone: 'mono' });
+      tag('full', { at: [OX + 25, -35, OH + 12], text: 'BulkheadFullException', dx: 60, dy: -90, tone: 'bad mono' });
+      tag('prodOk', { at: AT.prod, text: 'product는 그대로', dx: 150, dy: 40, tone: 'brand' });
+      tag('backoff', { at: [240, -70, 0], text: '대기 100ms → 200ms', dx: 60, dy: 40, tone: 'mono' });
+      tag('idem', { at: AT.pay, text: 'Idempotency-Key: order-1001', dx: 60, dy: -40, tone: 'mono' });
+      tag('cancel', { at: [GX, -5, 50], text: 'Future 취소 ≠ HTTP 호출 중단', dx: -120, dy: 50, tone: 'mute' });
+      tag('order12', { at: [GX + GW / 2, -30, 80], text: 'Retry → CB → TimeLimiter → Bulkhead', dx: -40, dy: -60, tone: 'mono' });
+
+      // 흐름
+      const fl = (path, o) => ({ path, rate: 0.6, speed: 260, tone: 'user', back: true, backTone: 'ok', ...o });
+      Object.assign(FLOW, {
+        fe: fl(R.fe, { rate: 2, speed: 240, back: false }),
+        feOk: fl(R.fe, { rate: 0.8 }),
+        payReq: fl(R.pay, { rate: 1.6, speed: 260, back: false }),
+        paySlow: fl(R.pay, { rate: 0.4, speed: 150 }),
+        pay: fl(R.pay, { rate: 0.6 }),
+        prod: fl(R.prod, { rate: 0.9 }),
+        inv: fl(R.inv, { rate: 0.6 }),
+      });
+
+      // 단계마다 처음 모양으로 칠한다 (step.my: { busy: 칸 수, bulk, tone: { 노드: 색 }, cb, stack: [아래→위 이름] })
+      const base = { fe, order, pay, prod, inv };
+      const baseTone = { fe: 'mute', order: 'app', pay: 'app', prod: 'app', inv: 'app' };
+      return {
+        cubes, cbText,
+        enter(step) {
+          const m = step.my || {};
+          for (const k in base) ISO.paint(base[k], (m.tone && m.tone[k]) || baseTone[k]);
+          cubes.forEach((c, k) => ISO.paint(c, m.bulk ? (k < 2 && k < (m.busy || 0) ? 'user' : BULK(k)) : k < (m.busy || 0) ? 'user' : 'mute'));
+          const st = m.cb || 'CLOSED';
+          ISO.paint(cb, st === 'OPEN' ? 'bad' : st === 'HALF-OPEN' ? 'user' : 'ok'); cbText._say(st);
+          slabs.forEach((s, k) => s._t._say((m.stack || [])[k] || ''));
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '타임아웃 없음', title: 'payment 하나가 느려졌다',
+        body: ['order는 결제를 위해 payment를 동기로 부릅니다. 호출에 timeout이 없어서, payment가 답할 때까지 스레드가 그냥 기다립니다.', 'payment 응답이 3초로 느려졌습니다. 초당 200건이 들어오면 1초 만에 Tomcat 기본 스레드 <b>200개</b>가 모두 payment를 기다립니다.'],
+        code: ['cascade-failure.java', 1, 17, [8, 9, 14, 16, 17]],
+        my: { tone: { pay: 'bad' } },
+        v: { busy: 0, pay: '3초 지연', cb: '없음', fail: 0 }, hudOff: ['fail'], show: BASE, tags: ['noTo', 'slow'], spot: 'order', flows: ['fe', 'payReq'],
+        board: { h: '시나리오 (예시)', l: '유입      200 req/s\npayment   응답 3초\nTomcat    스레드 200 (기본)' },
+        run: async (api) => {
+          await api.wait(600);
+          for (let k = 0; k < 20 && api.alive(); k++) {
+            ISO.paint(api.scene.cubes[k], 'user'); api.set({ busy: (k + 1) * 10 }, 200);
+            await api.wait(230);
+          }
+        } },
+      { g: '문제', nm: '스레드 바닥', title: '스레드가 바닥나고 줄이 늘어난다',
+        body: ['필요한 스레드는 200 req/s × 3초 = 600개인데 풀은 200개입니다. 3초마다 200건씩, 초당 약 67건만 빠져나갑니다.', '나머지는 큐에서 기다립니다. Tomcat은 연결을 기본 8192개까지 받아 두므로 바로 거절하지 않고, 줄이 <b>초당 133건씩</b> 늘어납니다. 기다리는 시간도 그만큼 길어집니다.'],
+        code: ['cascade-failure.java', 19, 24, [19, 20, 22, 23, 24]],
+        my: { busy: 20, tone: { pay: 'bad' } },
+        v: { busy: 200, pay: '3초 지연', cb: '없음', fail: 0 }, hudOff: ['fail'], show: BASE, tags: ['need', 'q'], spot: null, flows: ['fe', 'paySlow'],
+        board: { h: '계산', l: '필요  200 × 3초 = 600 스레드\n처리  200 / 3초 ≈ 67 req/s\n<span class="bad">대기  초당 133건씩 늘어남</span>' },
+        run: async (api) => {
+          for (let k = 0; k < 6 && api.alive(); k++) { await api.wait(650); api.node('q' + k, true); }
+        } },
+      { g: '문제', nm: '도미노', title: '장애가 위로 번진다',
+        body: ['5초 뒤 도착한 1000건 중 끝난 것은 200건이고 600건은 줄에 서 있습니다. 새 요청은 9초를 기다린 뒤에야 3초짜리 호출을 시작합니다. order도 사실상 죽었습니다.', 'order를 부르던 frontend도 timeout으로 멈춥니다. 원인은 payment 하나인데 <b>전체</b>가 내려갑니다. MSA에서 가장 큰 위험인 cascade failure입니다.'],
+        call: ['핵심', '필요한 것은 네 가지입니다. 무한 대기를 막는 Timeout, 빨리 실패하는 Circuit Breaker, 자원을 나누는 Bulkhead, 일시 오류를 흡수하는 Retry입니다.'],
+        code: ['cascade-failure.java', 26, 39, [26, 27, 29, 30, 33, 36, 37, 38, 39]],
+        my: { busy: 20, tone: { pay: 'bad', order: 'bad', fe: 'bad' } },
+        v: { busy: 200, pay: '3초 지연', cb: '없음', fail: 0 }, hudOff: ['fail'], show: [...BASE, 'q0', 'q1', 'q2', 'q3', 'q4', 'q5'], tags: ['down', 'root'], spot: 'fe', flows: [],
+        board: null },
+      { g: '원리', nm: '차단 기준', title: '언제 회로를 열지 정한다',
+        body: ['Circuit Breaker는 전기 차단기처럼 동작합니다. 평소에는 CLOSED로 모든 호출을 통과시키며 실패율을 잽니다. 최근 20건(최소 10건)의 실패율이 50% 이상이면 OPEN으로 바뀝니다.', '2초를 넘긴 호출은 느린 호출로 세고, 느린 호출 비율이 50% 이상이어도 엽니다. 실패만이 아니라 <b>느림</b>도 장애로 봅니다.'],
+        code: ['resilience4j-cb.java', 1, 14, [8, 9, 10, 11, 12, 13, 14]],
+        my: { tone: { pay: 'bad' }, cb: 'CLOSED' },
+        v: { busy: 0, pay: '3초 지연', cb: 'CLOSED', fail: 0 }, show: [...BASE, 'cb'], tags: ['rule', 'slowT'], spot: 'guard', flows: ['feOk', 'paySlow'],
+        board: { h: 'paymentCB 설정', head: true, rows: [['설정', '값'], ['failureRateThreshold', '50%'], ['slowCallDurationThreshold', '2s'], ['waitDurationInOpenState', '10s'], ['slidingWindowSize', '20 (최소 10)'], ['HALF-OPEN 시범 호출', '5']] } },
+      { g: '해법', nm: 'OPEN', title: '회로가 열리면 바로 fallback',
+        body: ['@CircuitBreaker를 붙이면 이 메서드의 호출이 집계됩니다. 최근 20건 중 10건이 실패해 실패율이 50%에 닿으면 회로가 OPEN이 됩니다.', 'OPEN에서는 payment를 부르지 않고 바로 fallback이 돕니다. 여기서는 결제 요청을 outbox에 넣고 pending을 돌려줍니다. 스레드를 <b>잡지 않으니</b> order가 버팁니다.'],
+        code: ['resilience4j-cb.java', 16, 36, [21, 23, 28, 31, 32]],
+        my: { tone: { pay: 'bad' }, cb: 'CLOSED' },
+        v: { busy: 0, pay: '3초 지연', cb: 'CLOSED', fail: 20 }, show: [...BASE, 'cb', 'outbox', 'lOut'], tags: ['fb'], spot: null, flows: [],
+        board: { h: '최근 20건', l: '실패 10 · 성공 10\n실패율 50% ≥ 50% <span class="bad">→ OPEN</span>\nfallback: outbox 저장 → pending' },
+        run: async (api) => {
+          for (let i = 0; i < 4 && api.alive(); i++) {
+            api.shoot({ path: R.pay, tone: 'user', speed: 520 }).then(() => { if (!api.alive()) return; api.burst(AT.pay, 'warn'); api.shoot({ path: rev(R.pay), tone: 'bad', speed: 520 }); });
+            api.set({ fail: 20 + (i + 1) * 7.5 }, 500);
+            await api.wait(500);
+          }
+          await api.wait(1300); if (!api.alive()) return;
+          api.paint('cb', 'bad'); api.scene.cbText._say('OPEN'); api.set({ cb: 'OPEN' }); api.burst(AT.guard); api.show('open');
+          for (let i = 0; i < 2 && api.alive(); i++) {
+            await api.shoot({ path: FE_GUARD, tone: 'user', speed: 480 }); if (!api.alive()) return;
+            api.burst(AT.guard, 'warn');
+            await api.shoot({ path: R.out, tone: 'cache', speed: 400 }); if (!api.alive()) return;
+            await api.shoot({ path: rev(R.fe), tone: 'ok', size: 7, speed: 480 }); if (!api.alive()) return;
+          }
+        } },
+      { g: '결과', nm: 'HALF-OPEN', title: '10초 뒤 몇 건만 흘려 본다',
+        body: ['OPEN으로 10초가 지나면 HALF-OPEN으로 넘어가 5건만 시범으로 흘립니다. 그 5건의 실패율이 50% 미만이면 CLOSED, 아니면 다시 OPEN입니다. 기본 설정에서는 10초 뒤 첫 호출이 올 때 넘어갑니다.', 'OPEN인 동안 payment는 요청 폭주 없이 <b>회복할 틈</b>을 얻고, order는 스레드를 지킵니다.'],
+        code: ['resilience4j-cb.java', 38, 47, [40, 41, 42, 45, 46, 47]],
+        my: { cb: 'OPEN' },
+        v: { busy: 0, pay: '회복 중', cb: 'OPEN', fail: 50 }, show: [...BASE, 'cb'], tags: ['wait'], spot: 'guard', flows: [],
+        board: { h: '세 상태', head: true, rows: [['상태', '호출', '다음'], ['CLOSED', '모두 통과', '실패율 ≥ 50% → OPEN'], ['OPEN', '바로 fallback', '10초 뒤 HALF-OPEN'], ['HALF-OPEN', '5건만', '< 50% → CLOSED']] },
+        run: async (api) => {
+          await api.wait(1800); if (!api.alive()) return;
+          api.paint('cb', 'user'); api.scene.cbText._say('HALF-OPEN'); api.set({ cb: 'HALF-OPEN', pay: '정상' }); api.show('trial');
+          for (let i = 0; i < 5 && api.alive(); i++) {
+            api.shoot({ path: R.pay, tone: 'user', speed: 480 }).then(() => api.alive() && api.shoot({ path: rev(R.pay), tone: 'ok', speed: 480 }));
+            await api.wait(420);
+          }
+          await api.wait(1600); if (!api.alive()) return;
+          api.paint('cb', 'ok'); api.scene.cbText._say('CLOSED'); api.set({ cb: 'CLOSED', fail: 0 }); api.flow('pay'); api.flow('feOk');
+        } },
+      { g: '해법', nm: '모듈 다섯', title: 'Resilience4j가 주는 다섯 가지',
+        body: ['Netflix Hystrix는 2018년부터 유지보수 모드라 새 기능이 없습니다. 지금은 Resilience4j를 씁니다. 함수형 데코레이터로 가볍고, 2.x는 Java 17 이상이 필요합니다.', 'CircuitBreaker, RateLimiter(초당 100), Retry(시도 3번), Bulkhead(동시 20), TimeLimiter(2초)를 따로 만들어 필요한 것만 겹칩니다. RateLimiter는 허가를 기본 <b>5초</b>까지 기다리니 timeoutDuration도 정합니다.'],
+        code: ['resilience4j-stack.java', 1, 33, [4, 9, 10, 16, 17, 18, 19, 25, 26, 32]],
+        my: { stack: ['CircuitBreaker', 'RateLimiter', 'Retry', 'Bulkhead', 'TimeLimiter'] },
+        v: { busy: 0, pay: '정상', cb: 'CLOSED', fail: 0 }, hudOff: ['busy', 'fail'], show: [...BASE, ...STK(5)], tags: ['hyx', 'rl'], spot: 'guard', flows: ['feOk', 'pay'],
+        board: { h: '모듈 다섯', l: 'CircuitBreaker  실패율로 차단\nRateLimiter     초당 100\nRetry           시도 3번 · 100→200ms\nBulkhead        동시 20 · 대기 100ms\nTimeLimiter     2초' } },
+      { g: '원리', nm: '겹쳐 감싸기', title: '나중에 붙인 것이 바깥이다',
+        body: ['Decorators로 supplier 하나에 CircuitBreaker, RateLimiter, Retry, Bulkhead를 차례로 붙입니다. 나중에 붙인 것이 바깥을 감싸므로 호출은 Bulkhead → Retry → RateLimiter → CircuitBreaker 순으로 지납니다.', '순서가 동작을 바꿉니다. Retry가 CircuitBreaker 바깥에 있으면 재시도 하나하나가 실패율에 잡힙니다. Spring Boot에서는 애노테이션과 application.yml로 같은 일을 하고, 순서는 <b>정해진 기본값</b>을 따릅니다.'],
+        code: ['resilience4j-stack.java', 35, 53, [36, 37, 38, 39, 40, 41, 42, 52, 53]],
+        my: { stack: ['CircuitBreaker', 'RateLimiter', 'Retry', 'Bulkhead'] },
+        v: { busy: 0, pay: '정상', cb: 'CLOSED', fail: 0 }, hudOff: ['busy', 'fail'], show: [...BASE, ...STK(4)], tags: ['outer', 'inner'], spot: 'guard', flows: ['feOk', 'pay'],
+        board: { h: '바깥 → 안', l: 'Bulkhead\n  Retry\n    RateLimiter\n      CircuitBreaker\n        paymentClient.charge()' } },
+      { g: '주의', nm: '한 풀', title: '한 풀에 섞이면 같이 죽는다',
+        body: ['order는 payment, product, inventory를 같은 Tomcat 스레드 200개로 부릅니다. payment가 3초씩 지연되면 그 호출이 스레드를 다 차지합니다.', '그러면 멀쩡한 product 호출도 <b>스레드를 못 얻어</b> 기다리다 실패합니다. 느린 의존성 하나가 다른 의존성까지 끌고 내려갑니다.'],
+        code: ['bulkhead-isolation.java', 1, 6, [3, 4, 5, 6]],
+        my: { busy: 6, tone: { pay: 'bad' } },
+        v: { busy: 60, pay: '3초 지연', cb: '없음', fail: 0 }, hudOff: ['fail'], show: ALL3, tags: ['shared'], spot: 'order', flows: ['feOk', 'payReq', 'prod', 'inv'],
+        board: null,
+        run: async (api) => {
+          for (let k = 6; k < 20 && api.alive(); k++) { await api.wait(220); ISO.paint(api.scene.cubes[k], 'user'); api.set({ busy: (k + 1) * 10 }, 200); }
+          if (!api.alive()) return;
+          api.flow('prod', false); api.flow('inv', false); api.show('rej');
+          for (let i = 0; i < 3 && api.alive(); i++) {
+            await api.shoot({ path: R.fe, tone: 'user', speed: 460 }); if (!api.alive()) return;
+            api.burst(AT.order, 'warn');
+            await api.shoot({ path: rev(R.fe), tone: 'bad', speed: 460 }); if (!api.alive()) return;
+          }
+        } },
+      { g: '해법', nm: '격벽', title: '의존성마다 칸을 나눈다',
+        body: ['배의 격벽처럼 칸을 나눕니다. payment는 동시 20개, product는 50개, inventory는 30개까지만 씁니다. 이름이 다르면 카운터도 따로입니다.', 'payment가 20개를 다 쓰면 21번째는 100ms를 기다린 뒤 BulkheadFullException으로 끝납니다. 나머지 스레드는 비어 있어 product는 <b>그대로</b> 돕니다. SEMAPHORE는 호출한 스레드에서 수만 세고, THREADPOOL은 별도 풀에서 돌려 CompletableFuture를 돌려줍니다.'],
+        code: ['bulkhead-isolation.java', 8, 54, [14, 15, 17, 20, 26, 44, 45, 48, 49]],
+        my: { bulk: true, busy: 2, tone: { pay: 'bad' } },
+        v: { busy: 20, pay: '3초 지연', cb: '없음', fail: 0 }, hudOff: ['fail'], show: ALL3, tags: ['bulk', 'prodOk'], spot: 'order', flows: ['feOk', 'paySlow', 'prod', 'inv'],
+        board: { h: '격벽 (스레드 200 안에서)', head: true, rows: [['이름', '동시 호출', '대기'], ['payment', '20', '100ms'], ['product', '50', '50ms'], ['inventory', '30', '0 (기본)']] },
+        run: async (api) => {
+          await api.wait(1500);
+          for (let i = 0; i < 3 && api.alive(); i++) {
+            await api.shoot({ path: R.fe, tone: 'user', speed: 460 }); if (!api.alive()) return;
+            api.burst([OX + 25, -35, OH + 12], 'warn'); api.show('full');
+            await api.wait(300); if (!api.alive()) return;
+            await api.shoot({ path: rev(R.fe), tone: 'bad', speed: 460 }); if (!api.alive()) return;
+          }
+        } },
+      { g: '해법', nm: 'Timeout · Retry', title: '끊고, 다시 하고, 두 번 처리하지 않는다',
+        body: ['TimeLimiter가 2초에 끊고, Retry가 IOException과 TimeoutException일 때만 다시 합니다. 첫 호출 포함 3번까지, 사이 대기는 100ms에서 200ms로 늘립니다.', '결제처럼 두 번 처리되면 안 되는 호출에는 orderId로 만든 <b>idempotency key</b>를 실어 보냅니다. cancelRunningFuture는 Future만 취소하고 supplyAsync 안에서 돌던 HTTP 호출은 끊지 못하므로, HTTP 클라이언트 자체 timeout도 겁니다.'],
+        code: ['full-resilience-stack.java', 1, 39, [9, 12, 15, 29, 30, 33, 34, 35, 36, 38, 39]],
+        my: { stack: ['Bulkhead', 'TimeLimiter', 'CircuitBreaker', 'Retry'] },
+        v: { busy: 0, pay: '일시 오류', cb: 'CLOSED', fail: 0 }, hudOff: ['fail'], show: [...BASE, ...STK(4)], tags: ['backoff', 'idem', 'cancel'], spot: null, flows: [],
+        board: { h: '재시도 (예시)', l: '시도 1  IOException\n        100ms 대기\n시도 2  IOException\n        200ms 대기\n시도 3  <span class="ok">성공</span>' },
+        run: async (api) => {
+          await api.wait(500);
+          for (let i = 0; i < 3 && api.alive(); i++) {
+            await api.shoot({ path: R.pay, tone: 'user', speed: 520 }); if (!api.alive()) return;
+            if (i < 2) {
+              api.burst(AT.pay, 'warn');
+              await api.shoot({ path: rev(R.pay), tone: 'bad', speed: 520 }); if (!api.alive()) return;
+              await api.wait(i === 0 ? 400 : 800); // 100ms · 200ms 대기를 늘려서 보여 준다
+            } else {
+              api.set({ pay: '정상' });
+              await api.shoot({ path: rev(R.pay), tone: 'ok', speed: 520 }); if (!api.alive()) return;
+              await api.shoot({ path: rev(R.fe), tone: 'ok', speed: 480 });
+            }
+          }
+        } },
+      { g: '정리', nm: '통과 순서', title: '네 겹이 한 세트다',
+        body: ['Spring Boot 기본 순서로 호출은 Retry → CircuitBreaker → TimeLimiter → Bulkhead를 지나 payment에 닿습니다. 재시도까지 모두 실패하면 fallback이 요청을 outbox에 넣고 pending을 돌려줍니다.', '하나라도 빠지면 그 지점이 뚫립니다. timeout이 없으면 스레드가 묶이고, Circuit Breaker가 없으면 죽은 서비스를 계속 두드리고, Bulkhead가 없으면 <b>장애가 번집니다</b>.'],
+        call: ['정리', 'Timeout · Circuit Breaker · Bulkhead · Retry는 한 세트입니다. 결제처럼 중요한 호출에는 멱등 키와 outbox를 함께 둡니다.'],
+        code: ['full-resilience-stack.java', 41, 55, [42, 43, 47, 48, 51, 52, 53, 54, 55]],
+        my: { stack: ['Bulkhead', 'TimeLimiter', 'CircuitBreaker', 'Retry'] },
+        v: { busy: 0, pay: '정상', cb: 'CLOSED', fail: 0 }, hudOff: ['fail'], show: [...BASE, ...STK(4), 'outbox', 'lOut'], tags: ['order12'], spot: null, flows: ['feOk', 'pay'],
+        boardPos: 'bl',
+        board: { h: '바깥 → 안 (Spring Boot 기본)', l: 'Retry\n  CircuitBreaker\n    TimeLimiter\n      Bulkhead\n        payment\n<span class="ok">다 실패 → fallback → outbox</span>' },
+        run: async (api) => {
+          await api.wait(2500); if (!api.alive()) return;
+          api.paint('pay', 'bad'); api.set({ pay: '멈춤' }); api.flow('pay', false); api.flow('feOk', false); api.show('fb');
+          for (let i = 0; i < 2 && api.alive(); i++) {
+            await api.shoot({ path: FE_GUARD, tone: 'user', speed: 480 }); if (!api.alive()) return;
+            api.burst(AT.guard, 'warn');
+            await api.shoot({ path: R.out, tone: 'cache', speed: 400 }); if (!api.alive()) return;
+            await api.shoot({ path: rev(R.fe), tone: 'ok', size: 7, speed: 480 }); if (!api.alive()) return;
+          }
+        } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

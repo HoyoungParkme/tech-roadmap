@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Server Streaming — 1 요청 / N 응답 · gRPC</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* gRPC II-1-2. Server Streaming — 요청 하나가 서버에 닿으면 Item 메시지가 줄지어 돌아오고, 끝에 trailers 가 닫는다 */
+(() => {
+  const { el, box, server, cyl, panel, link, faceText, TONES } = ISO;
+
+  // 기존 챕터의 코드 (grpc/part2/II-1-2.html 에서. server_stream.go 26·35줄, stream_python.py 25줄만 고침)
+  const CODE = {
+    'streaming-overview.proto': ["// Step 1. Server Streaming 개요","","// Unary 와 딱 한 글자 차이: 응답 타입 앞의 stream","//","//   rpc GetItem (Req) returns (       Resp);  // 1 요청 / 1 응답","//   rpc ListItems(Req) returns (stream Resp);  // 1 요청 / N 응답","//                                ^^^^^^","","syntax = \"proto3\";","package catalog.v1;","","service Catalog {","  // 요청은 1개, 응답은 stream — 서버가 여러 번 Send","  rpc ListItems(ListItemsRequest) returns (stream Item);","}","","message ListItemsRequest {","  string category = 1;   // 예: \"book\"","  int32  page_size = 2;  // 한 번에 흘릴 청크 크기(선택)","}","","message Item {","  string id    = 1;","  string name  = 2;","  int32  price = 3;","}","","// ─────────────────────────────────────────────","// 왜 스트리밍인가 — 언제 쓰나","// ─────────────────────────────────────────────","//","//  ① 대용량 목록/페이징 : 10만 건을 한 번에 안 담고 청크로","//  ② 실시간 피드/알림   : 이벤트가 생길 때마다 밀어줌","//  ③ 진행 상황 스트림   : 빌드/업로드 진행률 0% → 100%","//  ④ 로그 tail          : tail -f 처럼 새 줄이 나올 때마다","//","// 핵심 이득","//   - 첫 결과가 빨리 온다(TTFB↓): 다 모을 때까지 안 기다림","//   - 메모리 O(1): 서버/클라 모두 한 건씩만 들고 있음","//   - 하나의 HTTP/2 스트림 = DATA 프레임 여러 개 + 종료 EOF","","// 다음 Step: 서버가 stream.Send() 를 반복하는 실제 코드"],
+    'server_stream.go': ["// Step 2. Go 서버 — 응답 스트림 흘려보내기","package main","","import (","    \"fmt\"","    \"log\"","    \"net\"","","    \"google.golang.org/grpc\"","    \"google.golang.org/grpc/codes\"","    \"google.golang.org/grpc/status\"","    pb \"example.com/catalog/v1\"",")","","type catalogServer struct {","    pb.UnimplementedCatalogServer","}","","// ── 핸들러 시그니처가 Unary 와 다르다 ──","//   Unary : GetItem(ctx, req) (*Item, error)","//   Stream: ListItems(req, stream) error   ← 응답은 stream 으로","func (s *catalogServer) ListItems(","    req *pb.ListItemsRequest,","    stream pb.Catalog_ListItemsServer,",") error {","    items := loadFromDB(req.Category)  // 슬라이스 말고 한 건씩 내주는 반복자 (예: iter.Seq2, Go 1.23+)","","    for i, it := range items {","        // (1) 클라이언트가 끊었는지 매 반복 확인","        if err := stream.Context().Err(); err != nil {","            log.Println(\"client canceled:\", err)","            return status.Error(codes.Canceled, \"client gone\")","        }","","        // (2) 응답 1건을 스트림으로 밀어낸다 (메시지 1개 → DATA 프레임에 실림)","        msg := &pb.Item{Id: it.ID, Name: it.Name, Price: it.Price}","        if err := stream.Send(msg); err != nil {","            // Send 실패 = 클라이언트가 끊김. 즉시 종료","            return fmt.Errorf(\"send #%d: %w\", i, err)","        }","    }","","    // (3) nil 을 return 하는 순간이 EOF","    //     gRPC 가 스트림을 닫고 grpc-status:0 트레일러 전송","    return nil","}","","func main() {","    lis, _ := net.Listen(\"tcp\", \":50051\")","    s := grpc.NewServer()","    pb.RegisterCatalogServer(s, &catalogServer{})","    log.Println(\"listening :50051\")","    s.Serve(lis)","}"],
+    'client_stream.go': ["// Step 3. Go 클라이언트 — Recv() 루프로 받기","package main","","import (","    \"context\"","    \"errors\"","    \"fmt\"","    \"io\"","    \"log\"","    \"time\"","","    \"google.golang.org/grpc\"","    \"google.golang.org/grpc/credentials/insecure\"","    pb \"example.com/catalog/v1\"",")","","func main() {","    conn, err := grpc.NewClient(","        \"localhost:50051\",","        grpc.WithTransportCredentials(insecure.NewCredentials()),","    )","    if err != nil { log.Fatal(err) }","    defer conn.Close()","    client := pb.NewCatalogClient(conn)","","    ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)","    defer cancel()","","    // (1) 요청 1개 → 스트림 핸들을 받는다 (아직 데이터 아님)","    stream, err := client.ListItems(ctx, &pb.ListItemsRequest{","        Category: \"book\",","        PageSize: 100,","    })","    if err != nil { log.Fatal(err) }","","    // (2) Recv() 를 EOF 까지 반복 — 한 건씩 즉시 처리","    count := 0","    for {","        item, err := stream.Recv()","        if errors.Is(err, io.EOF) {","            break  // ← 서버가 스트림 정상 종료","        }","        if err != nil {","            log.Fatalf(\"recv 실패: %v\", err)  // 진짜 에러","        }","","        count++","        // 다 모으지 않고 도착하는 즉시 처리(점진 렌더 등)","        fmt.Printf(\"#%d  %s  (%d원)\\n\", count, item.Name, item.Price)","    }","","    fmt.Printf(\"총 %d건 수신 완료\\n\", count)","}"],
+    'stream_python.py': ["# Step 4. Python gRPC — 서버 yield + 클라 for 루프","","import grpc","import catalog_pb2","import catalog_pb2_grpc","from concurrent import futures","from typing import Iterator","","# ─────────────────────────────────────────────","# 1) 서버 — return 대신 yield 로 스트림 송출","# ─────────────────────────────────────────────","","class CatalogService(catalog_pb2_grpc.CatalogServicer):","    \"\"\"목록을 한 건씩 흘려보낸다 — 제너레이터 = 스트림.\"\"\"","","    def ListItems(","        self,","        request: catalog_pb2.ListItemsRequest,","        context: grpc.ServicerContext,","    ) -> Iterator[catalog_pb2.Item]:","        # DB 커서로 한 건씩 — 리스트 통째로 만들지 말 것","        for row in stream_from_db(request.category):","            if not context.is_active():","                return  # 클라이언트가 끊김 → 중단","            # yield 한 번 = Send 한 번 (메시지 1개 → DATA 프레임에 실림)","            yield catalog_pb2.Item(","                id=row.id, name=row.name, price=row.price,","            )","        # 제너레이터가 끝나면 = EOF (자동 종료)","","","def serve() -> None:","    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))","    catalog_pb2_grpc.add_CatalogServicer_to_server(","        CatalogService(), server,","    )","    server.add_insecure_port(\"[::]:50051\")","    server.start()","    server.wait_for_termination()","","","# ─────────────────────────────────────────────","# 2) 클라이언트 — 그냥 for 루프 (EOF 신경 안 씀)","# ─────────────────────────────────────────────","","def main() -> None:","    with grpc.insecure_channel(\"localhost:50051\") as channel:","        stub = catalog_pb2_grpc.CatalogStub(channel)","","        # 요청 1개 → 이터러블 반환","        stream = stub.ListItems(","            catalog_pb2.ListItemsRequest(category=\"book\", page_size=100),","        )","","        count = 0","        for item in stream:          # ← Recv 루프를 대신함","            count += 1","            # 도착 즉시 처리 (다 모으지 않음)","            print(f\"#{count}  {item.name}  ({item.price}원)\")","","        print(f\"총 {count}건 수신 완료\")","","","if __name__ == \"__main__\":","    main()"],
+    'recap.proto': ["// Step 5. Server Streaming 한 장 요약","","// ─────────────────────────────────────────────","// 딱 한 글자: 응답 타입 앞의 stream","// ─────────────────────────────────────────────","//","//   rpc GetItem (Req) returns (       Item);  // Unary","//   rpc ListItems(Req) returns (stream Item);  // Server Stream","","// ─────────────────────────────────────────────","// 송신 / 수신 API 매핑","// ─────────────────────────────────────────────","//","//  역할        |  Go                        |  Python","//  ─────────  +  ───────────────────────  +  ────────────────────","//  서버 송신    |  stream.Send(msg) 반복     |  yield msg","//  서버 종료    |  return nil  (= EOF)       |  제너레이터 종료","//  클라 수신    |  for { stream.Recv() }     |  for item in stream","//  클라 종료    |  err == io.EOF → break     |  for 문 자동 종료","","// ─────────────────────────────────────────────","// 전송 흐름 (하나의 HTTP/2 스트림)","// ─────────────────────────────────────────────","//","//   Client ──HEADERS + DATA(요청 1개)──▶ Server","//   Client ◀──HEADERS · DATA(Item #1)── Server","//   Client ◀──DATA(Item #2)───── Server   ← Send 반복","//   Client ◀──DATA(Item #N)───── Server","//   Client ◀──HEADERS(trailers, grpc-status:0)── Server  // EOF","","// ─────────────────────────────────────────────","// 3 대 함정","// ─────────────────────────────────────────────","//","//  ⚠ 서버에서 리스트를 통째로 만든 뒤 순회 → 메모리 이득 소멸","//    반드시 DB 커서 / 제너레이터로 한 건씩","//","//  ⚠ 매 반복 취소/데드라인 확인 안 함 → 끊긴 클라에 계속 Send","//    stream.Context().Err() / context.is_active()","//","//  ⚠ 재시도 어려움 → 중간 실패 시 재개 지점 설계 필요","//    페이지 토큰 / 커서를 응답에 실어 재개 가능하게","","// ─────────────────────────────────────────────","// 다음 챕터(II-2-1): Client Streaming — N 요청 / 1 응답","// ─────────────────────────────────────────────"],
+  };
+
+  // 세계 좌표: 클라이언트(왼쪽 위) → HTTP/2 연결 → 서버(오른쪽 아래). 서버 뒤에 DB, 서버 위에 메모리 더미, 클라이언트 앞에 화면
+  const W0 = 40, W1 = 360, REQ_Y = -14, RES_Y = 14, WZ = 4;
+  const R = {
+    req: [[W0, REQ_Y, WZ], [W1, REQ_Y, WZ]],
+    res: [[W1, RES_Y, WZ], [W0, RES_Y, WZ]],
+    feed: [[430, -102, 0], [420, -45, 0]],
+  };
+  const IDLE = { req: 0, got: 0, code: null, dl: null, mem: 0, win: 0 };
+  const BASE = ['client', 'server', 'wire', 'lanes', 'screen'];
+  const SV = [405, 0, 100], CL = [0, 0, 90], DB = [430, -130, 56];
+  const DONE = { ...IDLE, req: 1, got: 6, code: 'OK (0)', dl: '30s', mem: 1 };
+
+  // 스트림 한 번: 요청 1개 → Item n개(간격 gap) → trailers. o.pile 이면 서버가 다 모은 뒤 한 덩어리로 보낸다
+  async function stream(api, n, o = {}) {
+    await api.shoot({ path: R.req, tone: 'user', speed: 280 }); if (!api.alive()) return false;
+    api.set({ req: 1 }, 200); api.burst(SV, 'warn');
+    let got = 0; const ps = [];
+    if (o.pile) {
+      for (let i = 1; i <= 8; i++) { api.shoot({ path: R.feed, tone: 'mute', speed: 260 }); api.set({ mem: i }, 200); await api.wait(380); if (!api.alive()) return false; }
+      await api.shoot({ path: R.res, tone: 'ok', speed: 150, size: 24 }); if (!api.alive()) return false;
+      api.set({ got: 8 }, 300); api.burst(CL, 'ok');
+      return api.alive();
+    }
+    for (let i = 0; i < n; i++) {
+      if (o.cancelAt === i) return true;
+      api.shoot({ path: R.feed, tone: 'mute', speed: 300 });
+      api.set({ mem: 1 }, 150);
+      ps.push(api.shoot({ path: R.res, tone: 'ok', speed: o.speed || 260 }).then(() => { if (api.alive()) api.set({ got: ++got }, 120); }));
+      await api.wait(o.gap || 430); if (!api.alive()) return false;
+    }
+    await Promise.all(ps); if (!api.alive()) return false;
+    if (o.eof !== false) {
+      api.set({ mem: 0 }, 300);
+      await api.shoot({ path: R.res, tone: 'dark', speed: 260 }); if (!api.alive()) return false;
+      api.set({ code: 'OK (0)' }, 1); api.burst(CL, 'ok');
+    }
+    return api.alive();
+  }
+
+  ISO.Lesson({
+    meta: {
+      topic: 'gRPC', topicId: 'grpc', part: 'Part II. Streaming — 4가지 RPC 모드', id: 'II-1-2', kick: 'Part II. Streaming — 4가지 RPC 모드 · 챕터 2 / 4',
+      title: 'Server Streaming — 1 요청 / N 응답', sub: '요청은 한 번, 응답은 한 건씩 흘려보낸다.',
+      chips: ['중급'], back: '../index.html', old: '../part2/II-1-2.html', next: './II-2-1.html',
+    },
+    resetRun: true,
+    hud: [
+      { k: 'req', label: '보낸 요청 메시지', fmt: 'int' },
+      { k: 'got', label: '받은 Item (예시)', fmt: 'int' },
+      { k: 'code', label: '상태 (trailers)', tone: (v) => (v && !/^OK/.test(v) ? 'bad' : v ? 'good' : '') },
+      { k: 'dl', label: '데드라인 (스트림 전체)' },
+    ],
+    init: IDLE,
+    viewBox: [-260, -185, 940, 450],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '요청 메시지'], ['#c5e9b7', 'Item 메시지'], ['#2c313b', 'trailers (EOF)'], ['#e6e6e1', 'DB에서 한 건 읽기'], ['#f8bdbd', '막힘 · 취소']],
+    code: CODE,
+    learn: [['stream 한 단어로 바뀌는 계약', 1], ['서버의 Send 반복과 EOF', 3], ['클라이언트 Recv 루프와 io.EOF', 7], ['흐름 제어와 세 가지 함정', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // HTTP/2 연결
+      node('wire', box(L.floor, { x: W0, y: -30, w: W1 - W0, d: 60, h: WZ, tone: 'mute' }));
+      const lanes = node('lanes', el('g', { class: 'n' }, L.link));
+      link(lanes, R.req, 'soft'); link(lanes, R.res, 'soft');
+
+      // 클라이언트 · 서버
+      const cl = node('client', server(L.node, { x: -40, y: -40, w: 80, d: 80, h: 90, tone: 'app' }));
+      const clT = faceText(L.node, { at: [-32, 40, 34], face: 'left', text: 'Go client', size: 12, fit: 66 });
+      const sv = node('server', server(L.node, { x: 360, y: -45, w: 90, d: 90, h: 100, tone: 'cache' }));
+      faceText(L.node, { at: [372, 45, 40], face: 'left', text: 'Catalog', size: 12, fit: 70 });
+
+      // DB 커서: 서버 뒤 원통에서 한 건씩 올라온다
+      const dbg = node('db', el('g', { class: 'n' }, L.node));
+      link(dbg, R.feed, 'soft');
+      cyl(dbg, { x: 430, y: -130, r: 28, h: 56, tone: 'db', bands: [0.33, 0.66] });
+
+      // 서버 메모리: 서버 윗면에 쌓이는 Item (스트리밍이면 1개, 통째면 8개)
+      const memG = node('mem', el('g', { class: 'n' }, L.node));
+      const mem = [];
+      for (let k = 0; k < 8; k++) mem.push(box(memG, { x: 378, y: -27, w: 54, d: 54, h: 8, z: 100 + k * 10, tone: 'ok', noShadow: true }));
+
+      // 클라이언트 화면: 받은 Item 이 한 줄씩 찍힌다 (최근 6줄)
+      const scr = node('screen', el('g', { class: 'n' }, L.node));
+      panel(scr, { x: -150, y: 70, w: 100, h: 104, plane: 'xz', tone: 'dark' });
+      const rows = [];
+      for (let k = 0; k < 6; k++) rows.push(faceText(scr, { at: [-144, 70, 86 - k * 16], face: 'left', text: '', size: 12, fit: 84, cls: 'light' }));
+
+      // HTTP/2 수신 윈도우 (클라이언트 쪽, 4칸)
+      const winG = node('window', el('g', { class: 'n' }, L.node));
+      box(winG, { x: 56, y: 32, w: 84, d: 18, h: 3, tone: 'mute' });
+      const slots = [];
+      for (let i = 0; i < 4; i++) slots.push(box(winG, { x: 60 + i * 20, y: 35, w: 16, d: 12, h: 9, z: 3, tone: 'mute', noShadow: true }));
+
+      // .proto 판
+      const pg = node('proto', el('g', { class: 'n' }, L.node));
+      panel(pg, { x: 100, y: -160, w: 170, h: 104, plane: 'xz', tone: ['#fffbeb', '#fef3c7', '#fde68a'] });
+      [['package catalog.v1;', 84, ''], ['service Catalog {', 66, ''], ['  rpc ListItems(Req)', 48, ''], ['  returns (stream Item);', 30, 'bad'], ['}', 12, '']]
+        .forEach(([t, z, c]) => faceText(pg, { at: [107, -160, z], face: 'left', text: t, size: 11, fit: 152, cls: c }));
+
+      // 바닥 강조 고리
+      spot('client', [0, 0], 70); spot('server', [405, 0], 76); spot('wire', [200, 0], 110); spot('db', [430, -130], 44);
+      spot('screen', [-100, 70], 60); spot('window', [98, 41], 52); spot('proto', [185, -160], 100);
+      ctx.spot('mem', [405, 0], 50, { front: true });
+
+      // 꼬리표
+      tag('client', { at: [-40, 40, 20], text: 'client.ListItems(ctx, req)', dx: -40, dy: 70, tone: 'mono' });
+      tag('server', { at: [450, 0, 60], text: 'ListItems(req, stream) error', dx: 70, dy: 50, tone: 'mono' });
+      tag('pile', { at: [405, 0, 180], text: '전부 모은 뒤 한 번에', dx: 110, dy: -10, hand: true, tone: 'bad' });
+      tag('memOne', { at: [432, 0, 108], text: '메모리엔 한 건씩', dx: 100, dy: -50, tone: 'brand' });
+      tag('db', { at: [458, -130, 40], text: 'DB 커서 · 한 건씩', dx: 70, dy: -40 });
+      tag('screen', { at: [-100, 70, 104], text: '받는 즉시 출력', dx: -20, dy: -30 });
+      tag('first', { at: [-100, 70, 104], text: '첫 건이 바로', dx: 20, dy: -40, hand: true, tone: 'brand' });
+      tag('proto', { at: [185, -160, 104], text: 'streaming-overview.proto', dx: 0, dy: -26, tone: 'brand' });
+      tag('send', { at: [W1, RES_Y, WZ], text: 'stream.Send(msg)', dx: -80, dy: 50, tone: 'mono' });
+      tag('trailer', { at: [200, RES_Y, 4], text: 'trailers · grpc-status: 0', dx: -40, dy: -110, tone: 'mono' });
+      tag('cancel', { at: [0, 0, 90], text: 'ctx 취소', dx: 80, dy: -50, hand: true, tone: 'bad' });
+      tag('canceled', { at: [405, 0, 100], text: 'Context().Err() → Canceled', dx: 60, dy: -90, tone: 'bad mono' });
+      tag('handle', { at: [0, 0, 90], text: 'stream 핸들 · 아직 0건', dx: 60, dy: -60, tone: 'mono' });
+      tag('eof', { at: [-100, 70, 0], text: 'io.EOF → break', dx: 30, dy: 40, tone: 'brand mono' });
+      tag('window', { at: [100, 50, 12], text: 'HTTP/2 수신 윈도우', dx: 150, dy: -10 });
+      tag('sendwait', { at: [405, 0, 110], text: 'Send 대기', dx: 110, dy: -40, hand: true, tone: 'bad' });
+      tag('yield', { at: [450, 0, 60], text: 'yield Item(...)', dx: 70, dy: 50, tone: 'mono' });
+      tag('pyfor', { at: [-40, 40, 20], text: 'for item in stream', dx: -40, dy: 70, tone: 'mono' });
+
+      // 상시 흐름: Item 이 줄지어 돌아오고, 서버 뒤 DB 에서 한 건씩 올라온다
+      Object.assign(FLOW, {
+        items: { path: R.res, rate: 2.2, speed: 240, tone: 'ok' },
+        feed: { path: R.feed, rate: 2.2, speed: 260, tone: 'mute' },
+      });
+
+      let nm = -1, ng = -1, nw = -1;
+      return {
+        enter(s) {
+          const py = s.nm === 'Python';
+          ISO.paint(cl, py ? 'user' : 'app');
+          clT._say(py ? 'Python' : 'Go client');
+          ng = -1;
+        },
+        draw(v) {
+          const m = Math.round(v.mem);
+          if (m !== nm) { mem.forEach((b, k) => b.classList.toggle('off', k >= m)); nm = m; }
+          const g = Math.round(v.got);
+          if (g !== ng) {
+            const top = Math.max(0, g - 6);
+            rows.forEach((t, k) => { const n = top + k + 1; t._say(n <= g ? `#${n} Item` : ''); });
+            ng = g;
+          }
+          const w = Math.round(v.win);
+          if (w !== nw) {
+            slots.forEach((b, i) => { const t = TONES[i < w ? (w >= 4 ? 'bad' : 'ok') : 'mute']; b._faces.top.setAttribute('fill', t[0]); b._faces.left.setAttribute('fill', t[1]); b._faces.right.setAttribute('fill', t[2]); });
+            nw = w;
+          }
+          sv._led.classList.toggle('hot', w >= 4);
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '통째로 보내기', title: '10만 건을 응답 하나에 담으면',
+        body: ['Unary는 결과를 메모리에 다 모은 뒤 응답 하나로 보냅니다. 목록 10만 건, 실시간 피드, 로그 tail처럼 결과가 크거나 끝을 모르면 이 방식이 독이 됩니다.', '서버는 전부 모을 때까지 메모리를 쌓고, 클라이언트는 마지막 건이 준비될 때까지 <b>첫 건도</b> 보지 못합니다. 끝이 없는 피드는 아예 보낼 수가 없습니다.'],
+        code: ['streaming-overview.proto', 3, 7, [5]],
+        v: IDLE, show: [...BASE, 'db', 'mem'], tags: ['pile', 'db', 'screen'], spot: 'server', flows: [],
+        board: { h: 'Unary로 목록 받기', l: '1) 요청 1개\n2) 서버가 전부 읽어 메모리에 모음\n3) <span class="bad">큰 응답 1개</span>\n→ 그제야 첫 건이 보임' },
+        run: async (api) => { await api.wait(400); await stream(api, 0, { pile: true }); } },
+      { g: '원리', nm: 'stream 한 단어', title: '응답 타입 앞에 stream 하나',
+        body: ['Server Streaming은 요청은 그대로 1개이고, 서버가 응답을 여러 메시지로 나눠 차례로 흘려보냅니다. .proto에서 Unary와 다른 곳은 응답 타입 앞의 <b>stream</b> 한 단어뿐입니다.', 'ListItemsRequest의 category로 범위를, page_size로 한 번에 흘릴 양을 힌트로 줍니다. 스트림에 실리는 단위는 바이트가 아니라 Item 메시지 한 건입니다.'],
+        call: ['핵심', '계약 한 단어가 통신 모드를 바꿉니다.'],
+        code: ['streaming-overview.proto', 9, 26, [10, 14, 18, 19, 22]],
+        v: { ...IDLE, dl: '30s' }, show: [...BASE, 'db', 'mem', 'proto'], tags: ['proto', 'send'], spot: 'proto', flows: [],
+        board: { h: 'Unary · Server Streaming', l: 'GetItem  (Req) returns (Item)\nListItems(Req) returns (<span class="hi">stream</span> Item)' },
+        run: async (api) => { await api.wait(400); await stream(api, 6); } },
+      { g: '원리', nm: '용도 · 이득', title: '첫 건이 바로 오고, 메모리는 한 건씩',
+        body: ['대용량 목록, 실시간 피드·알림, 빌드나 업로드 진행률, 로그 tail이 대표 용도입니다.', '다 모을 때까지 기다리지 않으니 <b>첫 결과</b>가 빨리 옵니다(TTFB↓). 서버와 클라이언트 모두 한 건씩만 들고 있어 메모리가 결과 크기와 상관없이 거의 일정합니다. 이 모든 일이 HTTP/2 스트림 하나 위에서 일어납니다.'],
+        code: ['streaming-overview.proto', 28, 40, [32, 33, 34, 35, 38, 39, 40]],
+        v: { ...IDLE, dl: '30s' }, show: [...BASE, 'db', 'mem'], tags: ['first', 'memOne', 'db'], spot: 'screen', flows: [],
+        board: { h: '대표 용도', head: true, rows: [['용도', '예'], ['대용량 목록', '10만 건을 청크로'], ['실시간 피드', '이벤트마다 밀어 줌'], ['진행 상황', '0% → 100%'], ['로그 tail', 'tail -f 처럼']] },
+        run: async (api) => { await api.wait(400); await stream(api, 6); } },
+      { g: '해법', nm: '서버 시그니처', title: '핸들러는 (req, stream) error',
+        body: ['Unary 핸들러는 (ctx, req)를 받아 값을 return했습니다. 스트리밍 핸들러는 (req, stream)을 받고 <b>error만</b> 돌려줍니다. 반환값에 응답 자리가 없고, 응답은 stream으로 나갑니다.', 'Catalog_ListItemsServer라는 타입 이름은 지금 생성기(protoc-gen-go-grpc 1.4 이상, grpc-go 1.64 이상)에서 grpc.ServerStreamingServer[Item]의 별칭이라 옛 코드도 그대로 컴파일됩니다. ctx는 stream.Context()로 꺼냅니다.'],
+        code: ['server_stream.go', 15, 25, [21, 22, 23, 24, 25]],
+        v: { ...DONE, code: null, got: 0 }, show: [...BASE, 'db', 'mem'], tags: ['server', 'db'], spot: 'server', flows: ['items', 'feed'],
+        board: { h: '시그니처 비교', l: 'Unary : GetItem(ctx, req) (*Item, error)\nStream: ListItems(req, stream) <span class="hi">error</span>' } },
+      { g: '해법', nm: 'Send 반복', title: '커서로 한 건 읽고, Send 한 번',
+        body: ['loadFromDB가 10만 건짜리 슬라이스를 만들면 스트리밍의 의미가 사라집니다. 커서처럼 한 건씩 내주는 반복자(Go 1.23의 iter.Seq2 등)로 돌아야 합니다. 원본 주석을 그렇게 고쳤습니다.', 'stream.Send(msg) 한 번이 메시지 하나입니다. 메시지는 5바이트 머리를 달고 HTTP/2 DATA 프레임에 실리며, 크면 여러 프레임으로 나뉩니다. <b>Send는 종료가 아닙니다.</b> 응답을 하나 내보낼 뿐입니다.'],
+        code: ['server_stream.go', 26, 41, [26, 28, 36, 37]],
+        v: { ...IDLE, dl: '30s' }, show: [...BASE, 'db', 'mem'], tags: ['db', 'send', 'memOne'], spot: 'db', flows: [],
+        board: { h: '한 바퀴', l: 'it ← 커서에서 한 건\nmsg := &amp;pb.Item{…}\nstream.Send(msg)  → 메시지 1개\n다음 it …' },
+        run: async (api) => { await api.wait(400); await stream(api, 6, { eof: false }); } },
+      { g: '주의', nm: '취소 확인', title: '끊긴 클라이언트에 계속 보내지 않기',
+        body: ['반복마다 stream.Context().Err()로 클라이언트가 끊었는지 확인하고, 끊겼으면 Canceled로 바로 끝냅니다. 이 확인이 없으면 사라진 상대에게 계속 Send합니다.', 'Send가 돌려주는 error도 무시하지 않습니다. 스트림이 이미 끝났다는 신호이니 즉시 return합니다.'],
+        call: ['주의', '취소 확인은 루프 안에 둡니다. 루프 밖이면 늦습니다.'],
+        code: ['server_stream.go', 28, 40, [30, 31, 32, 37, 38, 39]],
+        v: { ...IDLE, dl: '30s' }, show: [...BASE, 'db', 'mem'], tags: [], spot: 'server', flows: [],
+        board: { h: '끊겼을 때', l: 'ctx.Err() != nil\n→ return status.Error(<span class="bad">codes.Canceled</span>)\nSend 실패\n→ 바로 return' },
+        run: async (api) => {
+          await api.wait(400);
+          if (!(await stream(api, 6, { cancelAt: 3 }))) return;
+          await api.wait(700); if (!api.alive()) return;
+          api.show('cancel'); api.paint('client', 'mute'); api.dashed('wire', true); api.burst(CL);
+          await api.wait(600); if (!api.alive()) return;
+          api.burst(SV); api.show('canceled'); api.set({ code: 'Canceled (1)', mem: 0 }, 1);
+        } },
+      { g: '결과', nm: 'return nil = EOF', title: 'nil을 돌려주는 순간 스트림이 닫힌다',
+        body: ['루프를 다 돌고 핸들러가 nil을 return하면 gRPC가 스트림을 닫고 trailers에 <b>grpc-status: 0</b>을 실어 보냅니다. 따로 close를 부르지 않습니다.', '서버 등록과 Serve는 Unary와 똑같습니다. RegisterCatalogServer로 구현체를 꽂고 :50051에서 받습니다.'],
+        code: ['server_stream.go', 43, 54, [45, 51, 53]],
+        v: { ...IDLE, dl: '30s' }, show: [...BASE, 'db', 'mem'], tags: ['trailer'], spot: 'wire', flows: [],
+        board: { h: 'HTTP/2 스트림 하나', l: '→ HEADERS + DATA(요청)\n← HEADERS · DATA(Item #1)\n← DATA(Item #2 … #N)\n← <span class="hi">HEADERS(trailers)</span>' },
+        run: async (api) => { await api.wait(400); await stream(api, 6); } },
+      { g: '해법', nm: '스트림 열기', title: '돌려받는 건 결과가 아니라 스트림 핸들',
+        body: ['채널과 stub은 Unary와 같습니다. 다른 점은 client.ListItems(ctx, req)가 값이 아니라 <b>스트림 핸들</b>을 준다는 것입니다. 이 시점에는 아직 Item이 오지 않았습니다.', '데드라인 30초는 한 건이 아니라 스트림 전체에 걸립니다. 마지막 메시지까지 받는 시간을 생각해 넉넉히 잡습니다.'],
+        code: ['client_stream.go', 17, 34, [24, 26, 30, 31, 32, 33]],
+        v: { ...IDLE, dl: '30s' }, show: [...BASE, 'db', 'mem'], tags: ['client', 'handle'], spot: 'client', flows: [],
+        board: { h: '이 순간', l: 'stream, err := client.ListItems(…)\n받은 Item   0건\n데드라인     30초 (전체)' },
+        run: async (api) => { await api.wait(500); await api.shoot({ path: R.req, tone: 'user', speed: 280 }); if (!api.alive()) return; api.set({ req: 1 }, 200); api.burst(SV, 'warn'); } },
+      { g: '해법', nm: 'Recv 루프', title: 'Recv를 EOF까지, 받은 즉시 처리',
+        body: ['for 안에서 stream.Recv()를 부르면 다음 메시지가 올 때까지 기다렸다가 하나를 줍니다. 서버가 스트림을 닫으면 Recv는 io.EOF를 돌려줍니다. 이것은 에러가 아니라 <b>정상 종료</b> 신호라서 break로 빠져나옵니다.', '그 밖의 error만 진짜 실패입니다. 받은 건은 다 모으지 않고 바로 출력하니 목록을 점진적으로 그릴 수 있고, 클라이언트 메모리도 한 건씩만 씁니다.'],
+        code: ['client_stream.go', 36, 53, [39, 40, 41, 43, 47, 49]],
+        v: { ...IDLE, dl: '30s' }, show: [...BASE, 'db', 'mem'], tags: ['screen'], spot: 'screen', flows: [],
+        board: { h: 'Recv가 돌려주는 것', l: 'item, nil     → 출력하고 계속\nnil, <span class="ok">io.EOF</span>  → break (정상)\nnil, err      → <span class="bad">진짜 실패</span>' },
+        run: async (api) => { await api.wait(400); if (!(await stream(api, 6))) return; api.show('eof'); } },
+      { g: '원리', nm: '흐름 제어', title: '느린 클라이언트는 Send를 멈춰 세운다',
+        body: ['HTTP/2는 스트림마다 수신 윈도우가 있습니다. 클라이언트가 느리게 읽어 윈도우가 차면, 서버의 Send는 자리가 날 때까지 블로킹됩니다. 이것이 <b>backpressure</b>입니다.', '그래서 서버가 무한정 밀어 넣어 클라이언트 메모리를 터뜨리지 않습니다. 이 조절은 gRPC와 HTTP/2가 알아서 하고, 코드에 따로 쓸 것이 없습니다.'],
+        code: ['recap.proto', 21, 29, [26, 27, 28]],
+        v: { ...IDLE, req: 1, dl: '30s', mem: 1 }, show: [...BASE, 'db', 'mem', 'window'], tags: ['window'], spot: 'window', flows: [],
+        board: { h: '윈도우가 차면', l: '클라이언트가 안 읽음\n→ 윈도우 4 / 4\n→ 서버 Send <span class="bad">대기</span>\n→ 읽으면 다시 흐름' },
+        run: async (api) => {
+          await api.wait(400);
+          for (let i = 1; i <= 4; i++) { await api.shoot({ path: [[W1, RES_Y, WZ], [150, RES_Y, WZ]], tone: 'ok', speed: 300 }); if (!api.alive()) return; api.set({ win: i }, 120); }
+          api.show('sendwait');
+          await api.wait(1800); if (!api.alive()) return;
+          api.hide('sendwait');
+          for (let i = 1; i <= 4; i++) { api.shoot({ path: [[150, RES_Y, WZ], [W0, RES_Y, WZ]], tone: 'ok', speed: 260 }).then(() => api.alive() && api.set({ got: i }, 100)); api.set({ win: 4 - i }, 150); await api.wait(500); if (!api.alive()) return; }
+          api.flow('items', { rate: 1.6 });
+        } },
+      { g: '해법', nm: 'Python', title: 'Python: 서버는 yield, 클라이언트는 for',
+        body: ['Python 서버 핸들러는 return 대신 yield를 쓰는 제너레이터입니다. yield 한 번이 Send 한 번이고, 제너레이터가 끝나면 EOF입니다. 끊김은 context.is_active()로 확인합니다.', '클라이언트는 stub.ListItems(req)가 돌려준 이터러블을 <b>for item in stream</b>으로 돌면 됩니다. io.EOF는 for 문이 알아서 처리합니다. 서버도 DB 커서나 제너레이터로 한 건씩 yield해야 메모리가 일정합니다.'],
+        code: ['stream_python.py', 16, 29, [20, 22, 23, 24, 26]],
+        v: { ...IDLE, dl: '30s' }, show: [...BASE, 'db', 'mem'], tags: ['yield', 'pyfor'], spot: null, flows: [],
+        board: { h: 'Go ↔ Python', head: true, rows: [['역할', 'Go', 'Python'], ['서버 송신', 'Send 반복', 'yield'], ['서버 종료', 'return nil', '제너레이터 끝'], ['클라 수신', 'Recv 루프', 'for item in'], ['클라 종료', 'io.EOF', 'for 자동 종료']] },
+        run: async (api) => { await api.wait(400); await stream(api, 6); } },
+      { g: '정리', nm: '세 가지 함정', title: '정리 — 세 가지 함정',
+        body: ['Server Streaming은 1 요청 · N 응답입니다. 서버는 Send를 반복하고(Python은 yield), 클라이언트는 Recv를 EOF까지 돕니다(Python은 for). 흐름 제어는 HTTP/2 윈도우가 맡습니다.', '함정은 셋입니다. 서버에서 리스트를 통째로 만들면 메모리 이득이 사라지고, 반복마다 취소를 확인하지 않으면 끊긴 클라이언트에 계속 보냅니다. 중간에 끊기면 어디서 다시 받을지 정하도록 페이지 토큰이나 커서를 응답에 실어 둡니다.'],
+        call: ['정리', '다음 장은 방향이 반대인 Client Streaming, N 요청 / 1 응답입니다.'],
+        code: ['recap.proto', 31, 42, [35, 38, 41]],
+        v: DONE, show: [...BASE, 'db', 'mem', 'proto'], tags: ['proto'], spot: null, flows: ['items', 'feed'],
+        board: { h: '함정과 막는 법', head: true, rows: [['함정', '막는 법'], ['리스트 통째', '커서 · 제너레이터'], ['취소 미확인', 'Context().Err() · is_active()'], ['중간 끊김', '페이지 토큰 · 커서로 재개']] } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

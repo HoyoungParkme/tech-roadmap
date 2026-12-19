@@ -393,5 +393,5 @@
     kids.sort((a, b) => k(a) - k(b)).forEach((g) => par.appendChild(g));
   }
 
-  window.ISO = { P, unP, el, TONES, mixTone, box, panel, reshape, paint, dashed, onTouch: (fn) => { touchHook = fn; }, faceText, label, mover, sortDepth, server, cyl, pawn, link, arrow, tag, spot, Flows, Tween, grid };
+  window.ISO = { P, unP, el, TONES, mixTone, box, panel, reshape, paint, dashed, onTouch: (fn) => { touchHook = fn; }, quiet: (fn) => { const h = touchHook; touchHook = null; try { return fn(); } finally { touchHook = h; } }, faceText, label, mover, sortDepth, server, cyl, pawn, link, arrow, tag, spot, Flows, Tween, grid };
 })();

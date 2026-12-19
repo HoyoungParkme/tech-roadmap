@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Server Interceptor · gRPC</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* gRPC III-1-2. Server Interceptor
+   장면: 서버 안의 양파. 가운데 Handler를 인터셉터 담장(Metrics · Auth · Logging · Recovery)이 겹겹이 감싼다.
+   Unary 요청은 왼쪽 위 클라이언트에서 담장의 문을 차례로 지나 들어가고, 응답은 같은 문을 거꾸로 나온다.
+   Stream 요청은 오른쪽 위에서 따로 들어온다(별도 체인). 오른쪽 아래 막대는 Metrics가 쌓는 지연 히스토그램. */
+(() => {
+  const { P, el, box, server, link, faceText, label, dashed, TONES } = ISO;
+
+  // 기존 챕터의 코드 (grpc/part3/III-1-2.html 에서 그대로, 17줄만 고침)
+  const CODE = {
+    'interceptor_concept.go': ["// Step 1. Server Interceptor 개요 — 양파 미들웨어","package main","","// ─────────────────────────────────────────────","// Interceptor = 모든 RPC 앞뒤로 실행되는 공통 코드","// ─────────────────────────────────────────────","//","// 웹 프레임워크 비유:","//   Express     app.use(middleware)","//   Django      MIDDLEWARE = [...]","//   gRPC        grpc.ChainUnaryInterceptor(...)","//","// 횡단 관심사(cross-cutting) 를 핸들러 밖에서 일괄 처리","//   ① 로깅       요청/응답 기록","//   ② 인증       토큰 검증 (authorization 헤더)","//   ③ 메트릭     지연 측정, 호출 카운트","//   ④ 복구       panic → 프로세스 종료 대신 Internal 에러","//   ⑤ 검증       요청 필드 유효성 체크","","// ─────────────────────────────────────────────","// 양파(onion) 실행 순서","// ─────────────────────────────────────────────","//","//   요청 →  Logging  →  Auth  →  Metrics  →  Handler","//                                              │","//   응답 ←  Logging  ←  Auth  ←  Metrics  ←────┘","//","//   바깥 인터셉터가 가장 먼저 시작하고 가장 늦게 끝난다.","//   handler() 호출 전 = 요청 처리, 호출 후 = 응답 처리.","","// ─────────────────────────────────────────────","// 두 종류","// ─────────────────────────────────────────────","//","//   Unary  : 단일 요청/응답","//            func(ctx, req, info, handler)","//","//   Stream : 스트리밍 (client/server/bidi)","//            func(srv, ss, info, handler)","","// gRPC 가 제공하는 인터셉터 타입 시그니처 (다음 Step 에서 구현)","type UnaryServerInterceptor func(","    ctx context.Context,","    req any,","    info *grpc.UnaryServerInfo,   // 어떤 메서드인지","    handler grpc.UnaryHandler,    // 다음 단계(핸들러/인터셉터)",") (resp any, err error)","","// 다음 Step: 실제 로깅 + 지연 + panic 복구 인터셉터 구현"],
+    'logging_interceptor.go': ["// Step 2. Unary 인터셉터 — 로깅 + 지연 + panic 복구","package interceptor","","import (","    \"context\"","    \"log\"","    \"time\"","","    \"google.golang.org/grpc\"","    \"google.golang.org/grpc/codes\"","    \"google.golang.org/grpc/status\"",")","","// LoggingInterceptor — 모든 RPC 의 메서드/지연/결과를 기록","func LoggingInterceptor(","    ctx context.Context,","    req any,","    info *grpc.UnaryServerInfo,","    handler grpc.UnaryHandler,",") (any, error) {","    start := time.Now()","","    // ── handler() 호출 전 = 요청 처리 ──","    log.Printf(\"→ %s 시작\", info.FullMethod)","","    // 다음 단계(체인의 다음 인터셉터 또는 실제 핸들러) 호출","    resp, err := handler(ctx, req)","","    // ── handler() 호출 후 = 응답 처리 ──","    code := status.Code(err)","    log.Printf(\"← %s 종료 code=%s dur=%s\",","        info.FullMethod, code, time.Since(start))","","    return resp, err","}","","// RecoveryInterceptor — 핸들러 panic 을 잡아 서버 보호","func RecoveryInterceptor(","    ctx context.Context,","    req any,","    info *grpc.UnaryServerInfo,","    handler grpc.UnaryHandler,",") (resp any, err error) {","    // defer 로 panic 을 잡는다 → 서버 프로세스가 죽지 않음","    defer func() {","        if r := recover(); r != nil {","            log.Printf(\"‼ panic in %s: %v\", info.FullMethod, r)","            // 클라이언트에는 내부 상세를 숨기고 Internal 로","            err = status.Errorf(codes.Internal, \"internal error\")","        }","    }()","","    return handler(ctx, req)","}","","// MetricsInterceptor — 호출 수 / 지연 히스토그램 기록","func MetricsInterceptor(","    ctx context.Context,","    req any,","    info *grpc.UnaryServerInfo,","    handler grpc.UnaryHandler,",") (any, error) {","    start := time.Now()","    resp, err := handler(ctx, req)","","    // 예: Prometheus 카운터/히스토그램에 관측치 기록","    rpcRequests.WithLabelValues(","        info.FullMethod, status.Code(err).String(),","    ).Inc()","    rpcLatency.WithLabelValues(info.FullMethod).","        Observe(time.Since(start).Seconds())","","    return resp, err","}"],
+    'auth_interceptor.go': ["// Step 3. 인증 인터셉터 — Bearer 토큰 검증 + user 주입","package interceptor","","import (","    \"context\"","    \"strings\"","","    \"google.golang.org/grpc\"","    \"google.golang.org/grpc/codes\"","    \"google.golang.org/grpc/metadata\"","    \"google.golang.org/grpc/status\"",")","","// context 키는 충돌 방지를 위해 별도 타입 사용","type ctxKey string","","const userKey ctxKey = \"user\"","","// 인증이 필요 없는 공개 메서드 화이트리스트","var publicMethods = map[string]bool{","    \"/auth.v1.AuthService/Login\":       true,","    \"/grpc.health.v1.Health/Check\":     true,","}","","func AuthInterceptor(","    ctx context.Context,","    req any,","    info *grpc.UnaryServerInfo,","    handler grpc.UnaryHandler,",") (any, error) {","    // 공개 메서드는 인증 건너뜀","    if publicMethods[info.FullMethod] {","        return handler(ctx, req)","    }","","    // (1) metadata 에서 authorization 추출","    md, ok := metadata.FromIncomingContext(ctx)","    if !ok {","        return nil, status.Error(","            codes.Unauthenticated, \"metadata 없음\")","    }","    authz := md.Get(\"authorization\")","    if len(authz) == 0 {","        return nil, status.Error(","            codes.Unauthenticated, \"authorization 헤더 필요\")","    }","","    // (2) Bearer 토큰 파싱 + 검증","    token := strings.TrimPrefix(authz[0], \"Bearer \")","    user, err := verifyToken(token)","    if err != nil {","        // 검증 실패 → handler 호출 안 함, 여기서 차단","        return nil, status.Error(","            codes.Unauthenticated, \"토큰 검증 실패\")","    }","","    // (3) 검증된 user 를 context 에 주입","    newCtx := context.WithValue(ctx, userKey, user)","","    // (4) 다음 단계로 — 핸들러는 ctx 에서 user 를 꺼내 씀","    return handler(newCtx, req)","}","","// 핸들러에서 사용하는 헬퍼","func UserFromContext(ctx context.Context) (*User, bool) {","    u, ok := ctx.Value(userKey).(*User)","    return u, ok","}"],
+    'server_setup.go': ["// Step 4. 인터셉터 체인 등록 — 순서가 핵심","package main","","import (","    \"log\"","    \"net\"","","    \"google.golang.org/grpc\"","    \"example.com/server/interceptor\"","    pb \"example.com/user/v1\"",")","","func main() {","    lis, err := net.Listen(\"tcp\", \":50051\")","    if err != nil { log.Fatal(err) }","","    // ─────────────────────────────────────","    // ChainUnaryInterceptor — 등록 순서 = 실행 순서","    // ─────────────────────────────────────","    s := grpc.NewServer(","        grpc.ChainUnaryInterceptor(","            interceptor.RecoveryInterceptor, // ① 최외곽","            interceptor.LoggingInterceptor,  // ② 로깅","            interceptor.AuthInterceptor,     // ③ 인증","            interceptor.MetricsInterceptor,  // ④ 메트릭","        ),","        // 스트리밍용은 별도 체인","        grpc.ChainStreamInterceptor(","            interceptor.StreamLoggingInterceptor,","        ),","    )","","    pb.RegisterUserServiceServer(s, &userServer{})","    log.Println(\"listening :50051\")","    s.Serve(lis)","}","","// ─────────────────────────────────────────────","// 실행 순서 (등록: Recovery, Logging, Auth, Metrics)","// ─────────────────────────────────────────────","//","//   요청 →  Recovery → Logging → Auth → Metrics → Handler","//                                                   │","//   응답 ←  Recovery ← Logging ← Auth ← Metrics ←───┘","//","//   • Recovery 가 최외곽 → 안쪽 전부의 panic 을 잡음","//   • Auth 가 실패하면 Metrics/Handler 는 실행 안 됨","//   • 바깥이 먼저 시작하고 가장 늦게 끝난다 (양파)","","// ─────────────────────────────────────────────","// 옛 API vs 체인","// ─────────────────────────────────────────────","//","//   grpc.UnaryInterceptor(one)          // 딱 1개만 (두 번 주면 panic)","//   grpc.ChainUnaryInterceptor(a, b, c) // 여러 개 (권장)","","// 핸들러에서 주입된 user 사용","func (s *userServer) GetUser(","    ctx context.Context, req *pb.GetUserRequest,",") (*pb.User, error) {","    user, _ := interceptor.UserFromContext(ctx) // Auth 가 심음","    log.Printf(\"요청자: %s\", user.ID)","    return &pb.User{Id: req.UserId, Name: \"Alice\"}, nil","}"],
+    'recap_python.py': ["# Step 5. 한 장 정리 — Python 인터셉터 + 함정","","import grpc","import time","import logging","","# ─────────────────────────────────────────────","# Python — grpc.ServerInterceptor 상속","# ─────────────────────────────────────────────","","class LoggingInterceptor(grpc.ServerInterceptor):","    \"\"\"모든 RPC 의 메서드/지연을 기록하는 인터셉터.\"\"\"","","    def intercept_service(self, continuation, handler_call_details):","        method = handler_call_details.method","        start = time.time()","","        # continuation 은 핸들러를 골라 돌려줄 뿐, 아직 실행하지 않는다","        handler = continuation(handler_call_details)","        logging.info(\"→ %s 핸들러 고르기 %.1fms\",","                     method, (time.time() - start) * 1000)","        return handler","","","class AuthInterceptor(grpc.ServerInterceptor):","    \"\"\"authorization metadata 를 검증. 실패 시 요청 거부.\"\"\"","","    def intercept_service(self, continuation, handler_call_details):","        md = dict(handler_call_details.invocation_metadata or [])","        if \"authorization\" not in md:","            def deny(request, context):","                context.abort(","                    grpc.StatusCode.UNAUTHENTICATED,","                    \"authorization 헤더 필요\")","            return grpc.unary_unary_rpc_method_handler(deny)","        return continuation(handler_call_details)","","","# 등록 — interceptors 리스트, 순서 = 바깥→안","def serve() -> None:","    from concurrent import futures","    server = grpc.server(","        futures.ThreadPoolExecutor(max_workers=8),","        interceptors=[LoggingInterceptor(), AuthInterceptor()],","    )","    server.add_insecure_port(\"[::]:50051\")","    server.start()","    server.wait_for_termination()","","","# ─────────────────────────────────────────────","# Unary vs Stream 시그니처 (Go)","# ─────────────────────────────────────────────","#","#   Unary  : func(ctx, req, info, handler) (resp, err)","#   Stream : func(srv, ss, info, handler) error","#            → ss(ServerStream) 로 Send/Recv 가로챔","#","#   grpc.ChainUnaryInterceptor(...)   # unary 체인","#   grpc.ChainStreamInterceptor(...)  # stream 체인 (별도!)","","# ─────────────────────────────────────────────","# 3 대 함정","# ─────────────────────────────────────────────","#","#  ⚠ Unary 와 Stream 은 별도 체인 — 둘 다 등록해야 함","#    unary 만 걸면 스트리밍 RPC 는 인터셉터를 안 탐","#","#  ⚠ 순서 실수 — Recovery 를 안쪽에 두면","#    바깥 인터셉터의 panic 을 못 잡음. 최외곽에 둘 것","#","#  ⚠ 인터셉터 안 무거운 동기 I/O 금지","#    모든 RPC 가 그만큼 느려진다. 캐시/비동기로","","# 다음 챕터(III-2-1): Client Interceptor — 클라 측 미들웨어"],
+  };
+
+  // 양파 한가운데 (CX, 0). 담장 반지름이 클수록 바깥, 높이는 안으로 갈수록 높다
+  const CX = 260, T = 8, GATE = 15, HH = 28; // 담장 두께, 문 반폭, Handler 반폭
+  const RING = {
+    rec: { r: 140, h: 14, name: 'Recovery', tone: 'bad' },
+    log: { r: 112, h: 28, name: 'Logging', tone: 'user' },
+    auth: { r: 84, h: 42, name: 'Auth', tone: 'app' },
+    met: { r: 56, h: 56, name: 'Metrics', tone: 'db' },
+  };
+  const ORDER3 = ['log', 'auth', 'met'], ORDER4 = ['rec', 'log', 'auth', 'met'];
+  const CLI = -40;                                    // 클라이언트 앞 x
+  const R = {
+    unary: [[CLI, 0], [CX - HH, 0]],
+    toAuth: [[CLI, 0], [CX - RING.auth.r, 0]],
+    authBack: [[CX - RING.auth.r, 0], [CLI, 0]],
+    stream: [[CX, -310], [CX, -HH]],
+  };
+  const gateAt = (k) => [CX - RING[k].r + T / 2, 0, 6];
+  const HIST = { x: 430, y: 60 };                     // 지연 히스토그램 자리
+  const PAT = [1, 2, 1, 0, 2, 1, 3, 1, 2, 1, 0, 2];   // 관측치가 떨어지는 칸 차례(그림용)
+
+  const V0 = { n: 3, sn: null, reach: 'Handler', st: 'OK', cnt: 0 };
+  const SP = 260, at = (x) => ((x - CLI) / SP) * 1000; // 패킷이 x 에 닿는 시각(ms)
+  const BASE = ['client', 'lanes', 'log', 'auth', 'met', 'handler'];
+  const FULL = [...BASE, 'rec'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'gRPC', topicId: 'grpc', part: 'Part III. Metadata + Interceptor', id: 'III-1-2', kick: 'Part III. Metadata + Interceptor · 챕터 2 / 4',
+      title: 'Server Interceptor', sub: '로깅·인증·메트릭·복구를 핸들러마다 쓰지 않고 모든 RPC 앞뒤에 한 번에 끼우는 법.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-1-2.html', next: './III-2-1.html',
+    },
+    hud: [
+      { k: 'n', label: 'Unary 인터셉터', fmt: (v) => Math.round(v) + '<small>개</small>' },
+      { k: 'sn', label: 'Stream 체인', fmt: (v) => Math.round(v) + '<small>개</small>', tone: (v) => (v === 0 ? 'bad' : '') },
+      { k: 'reach', label: '요청이 닿은 곳', fmt: (v) => String(v), tone: (v) => (/차단|panic/.test(v) ? 'bad' : '') },
+      { k: 'st', label: '응답 코드', fmt: (v) => String(v), tone: (v) => (v === 'OK' ? 'good' : v ? 'bad' : '') },
+    ],
+    init: V0,
+    resetRun: true,
+    viewBox: [-330, -112, 900, 430],
+    boardPos: 'bl',
+    legend: [['#fde0a8', 'Unary 요청 · Logging'], ['#c5e9b7', '응답'], ['#d9ccf4', 'Stream 요청 · Metrics'], ['#c2d5f7', 'Auth'], ['#f8bdbd', 'Recovery · 거절 · panic']],
+    code: CODE,
+    learn: [['인터셉터가 끼는 자리와 양파 순서', 1], ['로깅 · 복구 · 메트릭을 handler 앞뒤에', 5], ['인증 차단과 ctx로 user 넘기기', 7], ['체인 등록 순서와 3대 함정', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // 줄: 클라이언트 → 양파 문 → Handler, 오른쪽 위에서 Stream 줄
+      const lanes = node('lanes', el('g', { class: 'n' }, L.link));
+      link(lanes, R.unary);
+      const sLane = node('sLane', el('g', { class: 'n' }, L.link));
+      link(sLane, R.stream, 'dash');
+
+      spot('client', [-70, 0], 54); spot('handler', [CX, 0], 44);
+      Object.keys(RING).forEach((k) => spot(k, [CX - RING[k].r + 4, 0], 30));
+      spot('hist', [HIST.x + 40, HIST.y + 8], 64); spot('sGate', [CX, -200], 40);
+
+      // 담장 한 겹: 네 변, -x 변(요청 문)과 -y 변(Stream 문)은 가운데가 열려 있다
+      function ring(id) {
+        const o = RING[id], r = o.r, g = node(id, el('g', { class: 'n' }, L.node));
+        const x0 = CX - r, x1 = CX + r, tone = o.tone;
+        const w = (x, y, ww, dd) => box(g, { x, y, w: ww, d: dd, h: o.h, tone, noShadow: true });
+        w(x0, -r, T, r - GATE); w(x0, GATE, T, r - GATE);                 // 뒤 왼쪽 변 (문)
+        w(x0 + T, -r, r - GATE - T, T); w(CX + GATE, -r, r - GATE, T);    // 뒤 오른쪽 변 (Stream 문)
+        w(x1 - T, -r + T, T, 2 * r - T);                                   // 앞 오른쪽 변
+        w(x0 + T, r - T, 2 * r - 2 * T, T);                                // 앞 왼쪽 변
+        g._name = faceText(g, { at: [x0 + 14, r, 3.5], face: 'left', text: o.name, size: 11, fit: 70, cls: 'mono' });
+        return g;
+      }
+      // 바깥부터 그려야 안쪽 담장이 앞을 가리지 않는다 → 안쪽 담장의 뒤 변이 바깥 앞 변보다 뒤에 있으므로 바깥→안 순서가 맞다
+      const rings = {};
+      ['rec', 'log', 'auth', 'met'].forEach((k) => (rings[k] = ring(k)));
+
+      const handler = node('handler', server(L.node, { x: CX - HH, y: -HH, w: 2 * HH, d: 2 * HH, h: 74, tone: 'cache' }));
+      faceText(handler, { at: [CX - HH + 4, HH, 40], face: 'left', text: 'Handler', size: 11, fit: 2 * HH - 8 });
+
+      const client = node('client', server(L.node, { x: -100, y: -30, w: 60, d: 60, h: 56, tone: 'mute' }));
+      faceText(client, { at: [-96, 30, 30], face: 'left', text: 'client', size: 11, fit: 52 });
+
+      // Stream 문 (StreamLoggingInterceptor) — 별도 체인
+      const sGate = node('sGate', el('g', { class: 'n' }, L.node));
+      box(sGate, { x: CX - 24, y: -206, w: 8, d: 8, h: 40, tone: 'db' });
+      box(sGate, { x: CX + 16, y: -206, w: 8, d: 8, h: 40, tone: 'db' });
+      box(sGate, { x: CX - 26, y: -208, w: 52, d: 12, h: 10, z: 40, tone: 'db', noShadow: true });
+
+      // 지연 히스토그램 (Metrics)
+      const hist = node('hist', el('g', { class: 'n' }, L.node));
+      box(hist, { x: HIST.x - 6, y: HIST.y - 6, w: 96, d: 28, h: 4, tone: 'mute' });
+      const bars = [0, 1, 2, 3].map((k) => box(hist, { x: HIST.x + k * 22, y: HIST.y, w: 16, d: 16, h: 1, z: 4, tone: 'db', noShadow: true }));
+      label(hist, { at: [HIST.x + 44, HIST.y + 22, 0], text: '지연 히스토그램 (버킷별 개수)', dy: 16, size: 11 });
+
+      // 꼬리표
+      tag('client', { at: [-100, 30, 56], text: '클라이언트', dx: -70, dy: 0 });
+      tag('handler', { at: [CX + HH, -HH, 74], text: 'Handler · 비즈니스 로직만', dx: 70, dy: -40 });
+      tag('onion', { at: [CX + RING.rec.r, RING.rec.r, 14], text: '서버 안의 양파', dx: -120, dy: 40, hand: true });
+      tag('in', { at: [CX - RING.log.r, 0, 30], text: '요청 → 바깥부터 안으로', dx: -40, dy: -70, tone: 'mono' });
+      tag('out', { at: [CX - RING.met.r, RING.met.r, 56], text: '응답 ← 안에서 바깥으로', dx: -60, dy: 80, tone: 'mono' });
+      tag('stream', { at: [CX, -300, 0], text: 'Stream RPC · 다른 문', dx: -70, dy: -24 });
+      tag('sig', { at: [CX - RING.met.r, -RING.met.r, 56], text: '(ctx, req, info, handler)', dx: -10, dy: -64, tone: 'mono' });
+      tag('sigS', { at: [CX + 26, -202, 50], text: '(srv, ss, info, handler)', dx: 20, dy: 36, tone: 'mono' });
+      tag('logIn', { at: gateAt('log'), text: '→ GetUser 시작', dx: -60, dy: -70, tone: 'mono' });
+      tag('logOut', { at: [CX - RING.log.r, RING.log.r, 28], text: '← code=OK dur=…', dx: 20, dy: 80, tone: 'mono' });
+      tag('panic', { at: [CX, 0, 74], text: 'panic!', dx: 40, dy: -50, hand: true, tone: 'bad' });
+      tag('recover', { at: [CX - RING.rec.r, RING.rec.r, 14], text: 'defer recover() → Internal', dx: 150, dy: 72, tone: 'bad mono' });
+      tag('named', { at: [CX - RING.rec.r, -RING.rec.r, 14], text: 'named return (resp, err)', dx: -20, dy: -50, tone: 'mono' });
+      tag('inc', { at: [HIST.x + 88, HIST.y, 30], text: 'rpcLatency.Observe(…)', dx: 50, dy: -50, tone: 'mono' });
+      tag('cnt', { at: [CX + RING.met.r, -RING.met.r, 56], text: 'rpcRequests{method, code}.Inc()', dx: 90, dy: -40, tone: 'mono' });
+      tag('deny', { at: gateAt('auth'), text: 'Unauthenticated · 여기서 끝', dx: -70, dy: -80, tone: 'bad' });
+      tag('inner', { at: [CX + HH, HH, 30], text: 'Metrics · Handler 실행 안 됨', dx: 90, dy: 50, tone: 'mute' });
+      tag('user', { at: [CX - RING.auth.r + 30, 0, 10], text: 'ctx + user (WithValue)', dx: 20, dy: -90, tone: 'brand mono' });
+      tag('public', { at: gateAt('auth'), text: 'Login · Health/Check는 통과', dx: -110, dy: -40 });
+      tag('chain', { at: [CX - RING.rec.r, -RING.rec.r, 14], text: '① Recovery ② Logging ③ Auth ④ Metrics', dx: 0, dy: -46, tone: 'mono' });
+      tag('sChain', { at: [CX + 26, -202, 50], text: 'ChainStreamInterceptor', dx: 20, dy: 36, tone: 'mono' });
+      tag('noStream', { at: [CX + 26, -202, 50], text: 'Stream 체인 없음 → 그냥 통과', dx: 0, dy: 36, tone: 'bad' });
+      tag('pyCls', { at: [CX - RING.log.r, -RING.log.r, 28], text: 'ServerInterceptor 상속', dx: -20, dy: -46 });
+      tag('pyCont', { at: gateAt('log'), text: 'continuation → 핸들러를 돌려줄 뿐', dx: -70, dy: -80, tone: 'bad' });
+      tag('pyDeny', { at: [CX - RING.auth.r, RING.auth.r, 42], text: 'deny 핸들러 → abort', dx: 0, dy: 80, tone: 'mono' });
+      tag('slowIO', { at: [CX - RING.log.r, RING.log.r, 28], text: '동기 I/O → 모든 RPC가 느려짐', dx: 90, dy: 80, tone: 'bad' });
+
+      Object.assign(FLOW, {
+        unary: { path: R.unary, rate: 0.9, speed: 230, tone: 'user', back: true, backTone: 'ok', front: true },
+        stream: { path: R.stream, rate: 1.4, speed: 230, tone: 'db', back: true, backTone: 'ok', front: true },
+        slow: { path: R.unary, rate: 0.9, speed: 90, tone: 'user', back: true, backTone: 'ok', front: true },
+      });
+
+      let nb = -1;
+      return {
+        rings,
+        enter(step) {
+          const m = step.my || {};
+          dashed(sGate, !m.streamOn, 'db');                    // Stream 체인이 있으면 실선
+        },
+        draw(v) {
+          const c = Math.round(v.cnt);
+          if (c !== nb) {
+            nb = c;
+            const n = [0, 0, 0, 0];
+            for (let i = 0; i < c; i++) n[PAT[i % PAT.length]]++;
+            bars.forEach((b, k) => ISO.reshape(b, { h: Math.max(1, n[k] * 9) }));
+          }
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '미들웨어 자리', title: '모든 RPC 앞뒤에 끼우는 공통 코드',
+        body: ['로깅, 인증, 메트릭, 패닉 복구, 요청 검증은 모든 RPC에 똑같이 필요합니다. 핸들러마다 넣으면 빠뜨리고 중복됩니다. 이런 <b>횡단 관심사</b>를 핸들러 밖으로 빼낸 것이 Server Interceptor입니다.', 'Express의 app.use, Django의 MIDDLEWARE와 같은 자리입니다. gRPC에서는 grpc.ChainUnaryInterceptor로 겹겹이 감쌉니다. 핸들러에는 <b>비즈니스 로직만</b> 남습니다.'],
+        code: ['interceptor_concept.go', 4, 18, [9, 10, 11, 14, 15, 16, 17, 18]],
+        v: V0, show: BASE, tags: ['client', 'handler', 'onion'], spot: 'handler', flows: ['unary'],
+        board: { h: '같은 자리, 다른 이름', l: 'Express  app.use(middleware)\nDjango   MIDDLEWARE = [...]\ngRPC     <span class="hi">ChainUnaryInterceptor</span>' } },
+      { g: '원리', nm: '양파 순서', title: '요청은 안으로, 응답은 거꾸로 나온다',
+        body: ['요청은 바깥 인터셉터부터 차례로 들어갑니다. Logging → Auth → Metrics를 지나 Handler에 닿습니다.', 'Handler가 끝나면 응답은 들어온 길을 거꾸로 되짚습니다. 그래서 <b>가장 바깥 인터셉터가 가장 먼저 시작하고 가장 늦게 끝납니다</b>. 각 인터셉터에서 handler() 호출 전이 요청 처리, 호출 후가 응답 처리입니다.'],
+        call: ['핵심', '양파 구조: 바깥이 먼저 시작하고 가장 늦게 끝납니다.'],
+        code: ['interceptor_concept.go', 20, 29, [24, 26, 28, 29]],
+        v: V0, show: BASE, tags: ['in', 'out'], spot: null, flows: [],
+        board: { h: '실행 순서', l: '요청  Logging → Auth → Metrics\n      → Handler\n응답  Metrics → Auth → Logging\n      → 클라이언트' },
+        run: async (api) => {
+          const seq = ['log', 'auth', 'met'], dH = at(CX - HH);
+          // 시각표: 들어갈 때 문마다, Handler, 나올 때 문마다(거꾸로)
+          const plan = [...seq.map((k) => [at(CX - RING[k].r), k, '']), [dH, 'H', 'ok'], ...[...seq].reverse().map((k) => [dH + ((RING[k].r - HH) / SP) * 1000, k, 'ok'])];
+          for (let loop = 0; loop < 2; loop++) {
+            await api.wait(300); if (!api.alive()) return;
+            api.shoot({ path: R.unary, tone: 'user', speed: SP, back: true, backTone: 'ok', front: true });
+            let t = 0;
+            for (const [d, k, c] of plan) {
+              await api.wait(d - t); t = d; if (!api.alive()) return;
+              api.burst(k === 'H' ? [CX, 0, 74] : gateAt(k), c || undefined);
+            }
+            await api.wait(900);
+          }
+        } },
+      { g: '원리', nm: 'Unary · Stream', title: '인터셉터는 두 종류, 문도 둘',
+        body: ['단일 요청·응답을 감싸는 <b>Unary</b> 인터셉터는 (ctx, req, info, handler)를 받고 (resp, err)를 돌려줍니다. info에는 어떤 메서드인지(FullMethod)가, handler에는 다음 단계가 들어 있습니다.', '스트리밍 RPC는 <b>Stream</b> 인터셉터가 따로 맡고 시그니처는 (srv, ss, info, handler)입니다. 두 종류는 체인도 따로라서, 한쪽만 걸면 다른 쪽 RPC는 인터셉터를 타지 않습니다.'],
+        code: ['interceptor_concept.go', 31, 47, [35, 36, 38, 39, 42, 43, 44, 45, 46, 47]],
+        v: { ...V0, sn: 1 }, my: { streamOn: true }, show: [...BASE, 'sGate', 'sLane'], tags: ['sig', 'sigS', 'stream'], spot: 'sGate', flows: ['unary', 'stream'],
+        board: { h: '두 시그니처', l: 'Unary  (ctx, req, info, handler)\n       → (resp any, err error)\nStream (srv, ss, info, handler)\n       → error' } },
+      { g: '해법', nm: 'handler 앞뒤', title: 'handler() 한 줄이 요청과 응답을 가른다',
+        body: ['LoggingInterceptor는 시작 시각을 재고 <b>→ 시작</b> 로그를 남긴 뒤 handler(ctx, req)를 부릅니다. 이 한 줄에서 안쪽 체인과 Handler가 모두 실행됩니다.', 'handler()가 돌아오면 응답 구간입니다. status.Code(err)로 상태 코드를 얻고 소요 시간과 함께 <b>← 종료</b> 로그를 남긴 다음, resp와 err를 손대지 않고 돌려줍니다.'],
+        call: ['핵심', 'handler()를 부르지 않으면 안쪽 체인은 통째로 실행되지 않습니다.'],
+        code: ['logging_interceptor.go', 14, 35, [21, 24, 27, 30, 31, 34]],
+        v: V0, show: BASE, tags: ['logIn', 'logOut'], spot: 'log', flows: [],
+        board: { h: '로그 두 줄 (예시)', l: '→ …/UserService/GetUser 시작\n← …/UserService/GetUser 종료\n   code=OK dur=…' },
+        run: async (api) => {
+          for (let loop = 0; loop < 2; loop++) {
+            api.hide('logIn'); api.hide('logOut');
+            await api.wait(400); if (!api.alive()) return;
+            api.shoot({ path: R.unary, tone: 'user', speed: SP, back: true, backTone: 'ok', front: true });
+            await api.wait(at(CX - RING.log.r)); if (!api.alive()) return;
+            api.burst(gateAt('log')); api.show('logIn');
+            await api.wait(((RING.log.r - HH) * 2 / SP) * 1000); if (!api.alive()) return;
+            api.burst(gateAt('log'), 'ok'); api.show('logOut');
+            await api.wait(1400);
+          }
+        } },
+      { g: '해법', nm: 'defer recover', title: 'panic은 Recovery가 받아 Internal로 바꾼다',
+        body: ['grpc-go는 핸들러에서 난 panic을 잡아 주지 않습니다. 그대로 두면 <b>서버 프로세스 전체</b>가 내려갑니다. RecoveryInterceptor는 defer 안에서 recover()를 불러 panic을 붙잡습니다.', '잡은 panic은 로그로 남기고, 클라이언트에는 상세를 숨긴 채 codes.Internal을 돌려줍니다. defer 안에서 반환값을 바꾸려면 <b>named return</b> (resp any, err error)이어야 합니다.'],
+        call: ['주의', 'Recovery가 없으면 panic 한 번에 서버 전체가 멈춥니다.'],
+        code: ['logging_interceptor.go', 37, 54, [43, 45, 46, 49, 53]],
+        v: { ...V0, n: 4 }, show: FULL, tags: ['recover', 'named'], spot: 'rec', flows: [],
+        board: { h: 'panic이 나면', l: 'Handler   <span class="bad">panic</span>\n안쪽 셋   그대로 위로 올라감\nRecovery  recover() → <span class="hi">Internal</span>\n받는 쪽   "internal error"' },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: R.unary, tone: 'user', speed: 300, front: true }); if (!api.alive()) return;
+          api.paint('handler', 'bad'); api.burst([CX, 0, 74]); api.set({ reach: 'Handler panic', st: '…' }, 1);
+          await api.wait(600); if (!api.alive()) return;
+          await api.shoot({ path: [[CX - HH, 0], [CX - RING.rec.r, 0]], tone: 'bad', speed: 300, front: true }); if (!api.alive()) return;
+          api.burst(gateAt('rec'), 'ok');
+          await api.shoot({ path: [[CX - RING.rec.r, 0], [CLI, 0]], tone: 'bad', speed: 300, front: true }); if (!api.alive()) return;
+          api.set({ st: 'Internal' }, 1);
+        } },
+      { g: '해법', nm: '메트릭', title: '메트릭도 한 곳에서 잰다',
+        body: ['MetricsInterceptor도 같은 모양입니다. handler 앞에서 시각을 재고, 돌아오면 메서드 이름과 상태 코드로 <b>요청 수 카운터</b>를 올리고 지연을 히스토그램에 넣습니다.', '핸들러마다 계측 코드를 넣지 않아도 모든 RPC가 같은 기준으로 집계됩니다. 지연 측정은 handler 앞뒤를 감싸는 인터셉터라서 정확히 잴 수 있습니다.'],
+        code: ['logging_interceptor.go', 56, 74, [63, 64, 67, 68, 70, 71]],
+        v: { ...V0, n: 4, cnt: 0 }, show: [...FULL, 'hist'], tags: ['cnt', 'inc'], spot: 'hist', flows: [],
+        board: { h: '한 번 호출되면', l: 'rpcRequests{GetUser, OK}  +1\nrpcLatency{GetUser}.Observe(dur)\n→ 핸들러 코드는 그대로' },
+        run: async (api) => {
+          for (let i = 1; i <= 7; i++) {
+            api.shoot({ path: R.unary, tone: 'user', speed: 360, back: true, backTone: 'ok', front: true });
+            await api.wait(((CX - HH - CLI + RING.met.r - HH) / 360) * 1000); if (!api.alive()) return;
+            api.burst(gateAt('met'), 'ok'); api.set({ cnt: i }, 300);
+            await api.wait(260); if (!api.alive()) return;
+          }
+        } },
+      { g: '해법', nm: 'Auth 차단', title: '인증 실패면 handler를 부르지 않는다',
+        body: ['AuthInterceptor는 metadata.FromIncomingContext로 <b>authorization</b>을 꺼냅니다. md.Get은 슬라이스라 길이부터 보고, 없거나 verifyToken이 실패하면 codes.Unauthenticated를 돌려줍니다.', '이때 handler를 부르지 않고 return하므로 <b>안쪽 Metrics와 Handler는 아예 실행되지 않습니다</b>. 응답은 Auth에서 바로 바깥으로 돌아 나옵니다.'],
+        call: ['핵심', 'return nil, err로 끝내면 안쪽 체인은 실행되지 않습니다.'],
+        code: ['auth_interceptor.go', 36, 55, [37, 42, 43, 45, 50, 51, 53, 54]],
+        v: { ...V0, n: 4, cnt: 7 }, show: [...FULL, 'hist'], tags: ['deny', 'inner'], spot: 'auth', flows: [], dim: ['met', 'handler'],
+        board: { h: '토큰이 없으면', l: 'md.Get("authorization") → []\nreturn nil, status.Error(\n  <span class="bad">codes.Unauthenticated</span>, …)\nhandler(ctx, req)  ← 호출 안 함' },
+        run: async (api) => {
+          for (let loop = 0; loop < 2; loop++) {
+            api.set({ reach: '…', st: '…' }, 1);
+            await api.wait(400); if (!api.alive()) return;
+            await api.shoot({ path: R.toAuth, tone: 'user', speed: 280, front: true }); if (!api.alive()) return;
+            api.burst(gateAt('auth')); api.set({ reach: 'Auth에서 차단' }, 1);
+            await api.shoot({ path: R.authBack, tone: 'bad', speed: 280, front: true }); if (!api.alive()) return;
+            api.set({ st: 'Unauthenticated' }, 1);
+            await api.wait(1200);
+          }
+        } },
+      { g: '해법', nm: 'user 주입', title: '검증한 user는 ctx에 넣어 넘긴다',
+        body: ['검증에 성공하면 context.WithValue로 user를 담은 <b>새 ctx</b>를 만들어 handler(newCtx, req)로 넘깁니다. ctx는 바뀌지 않는 값이라 원래 ctx를 넘기면 user가 전달되지 않습니다. 키는 string이 아니라 전용 타입 ctxKey로 만들어 다른 패키지와 충돌하지 않게 합니다.', 'Login과 Health/Check처럼 토큰 없이 불러야 하는 메서드는 publicMethods에 두고 info.FullMethod로 확인해 <b>검증 없이 통과</b>시킵니다. 핸들러는 UserFromContext로 user를 꺼내 씁니다.'],
+        code: ['auth_interceptor.go', 57, 68, [58, 61, 65, 66]],
+        v: { ...V0, n: 4, cnt: 7 }, show: [...FULL, 'hist'], tags: ['user', 'public'], spot: 'auth', flows: ['unary'],
+        board: { h: '공개 메서드', l: 'publicMethods = {\n  /auth.v1.AuthService/Login\n  /grpc.health.v1.Health/Check\n}\n→ 검증 없이 handler(ctx, req)' } },
+      { g: '해법', nm: '체인 등록', title: '적은 순서가 곧 바깥에서 안쪽 순서',
+        body: ['grpc.NewServer에 <b>ChainUnaryInterceptor</b>(Recovery, Logging, Auth, Metrics)로 등록합니다. 첫 번째가 가장 바깥입니다. Recovery를 맨 앞에 둬야 안쪽 모든 인터셉터의 panic까지 잡습니다.', '스트리밍 RPC는 ChainStreamInterceptor로 따로 겁니다. 옛 API grpc.UnaryInterceptor는 하나만 받고, 서버 옵션으로 두 번 주면 <b>"already set" panic</b>으로 멈춥니다.'],
+        code: ['server_setup.go', 17, 48, [21, 22, 23, 24, 25, 28, 29, 46, 47]],
+        v: { ...V0, n: 4, sn: 1, cnt: 7 }, my: { streamOn: true }, show: [...FULL, 'sGate', 'sLane'], tags: ['chain', 'sChain'], spot: 'rec', flows: ['unary', 'stream'],
+        board: { h: '등록 = 실행 순서', l: 'ChainUnaryInterceptor(\n  ① Recovery   최외곽\n  ② Logging\n  ③ Auth\n  ④ Metrics )' } },
+      { g: '주의', nm: 'Python', title: 'Python의 continuation은 실행이 아니라 고르기',
+        body: ['Python은 grpc.ServerInterceptor를 상속해 <b>intercept_service</b> 하나를 구현합니다. grpc.server(interceptors=[…])에 넣은 순서가 바깥→안입니다. 한 클래스가 Unary와 Stream을 모두 받습니다.', 'Go의 handler 자리에 continuation이 오지만, continuation은 핸들러를 <b>골라 돌려줄 뿐</b> 실행하지 않습니다. 그 앞뒤로 잰 시간은 RPC 처리 시간이 아닙니다. 차단은 abort하는 deny 핸들러를 대신 돌려주는 방식입니다.'],
+        call: ['주의', '실행 시간을 재려면 돌려받은 핸들러 함수를 감싸야 합니다.'],
+        code: ['recap_python.py', 11, 45, [14, 19, 22, 29, 31, 35, 44]],
+        v: { ...V0, n: 2, sn: null, cnt: 7 }, my: { py: true }, show: ['client', 'lanes', 'log', 'auth', 'handler'], tags: ['pyCls', 'pyCont', 'pyDeny'], spot: 'log', flows: ['unary'], hudOff: ['sn'],
+        board: { h: '로그가 찍는 값', l: '→ GetUser 핸들러 고르기 <span class="bad">0.0ms</span>\n   핸들러가 50ms 걸려도 (예시)\n→ 고르는 시간만 잰다' } },
+      { g: '정리', nm: '3대 함정', title: '체인 둘, Recovery는 바깥, 무거운 일은 밖으로',
+        body: ['첫째, Unary와 Stream은 <b>별도 체인</b>입니다. unary만 걸면 스트리밍 RPC는 로깅도 인증도 받지 않고 그대로 Handler에 닿습니다. 둘째, Recovery를 안쪽에 두면 그보다 바깥에서 난 panic은 못 잡습니다.', '셋째, 인터셉터는 모든 RPC가 지나는 길목입니다. 여기에 동기 I/O를 넣으면 전체가 그만큼 느려집니다. 캐시나 비동기로 뺍니다. 다음 챕터는 클라이언트 쪽 인터셉터입니다.'],
+        call: ['정리', '등록 순서 = 바깥→안. Recovery는 최외곽, 인터셉터 안에서 무거운 I/O는 금지.'],
+        code: ['recap_python.py', 51, 75, [56, 59, 60, 66, 67, 69, 70, 72, 73]],
+        v: { ...V0, n: 4, sn: 0, cnt: 7 }, show: [...FULL, 'sGate', 'sLane', 'hist'], tags: ['noStream', 'slowIO'], spot: 'sGate', flows: ['slow', 'stream'],
+        board: { h: 'Server Interceptor 요약', rows: [['항목', '내용'], ['Unary', '(ctx, req, info, handler)'], ['Stream', '(srv, ss, info, handler)'], ['등록', 'Chain…Interceptor'], ['Python', 'intercept_service']], head: true } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

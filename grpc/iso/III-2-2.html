@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Auth — token / mTLS · gRPC</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* gRPC III-2-2. Auth — token / mTLS
+   장면: 왼쪽 위 order-svc(클라이언트)에서 오른쪽 아래 user-svc(서버)로 가는 길.
+   층위 A(전송): 길을 감싸는 초록 담장 = TLS 채널. 두 서비스 위의 초록 판 = 인증서, 위쪽 CA가 둘 다 서명했다.
+   층위 B(호출): 보라 패킷 = authorization 토큰이 실린 RPC. 클라이언트 옆 보라 상자가 토큰을 붙이는 jwtCreds.
+   서버 앞 파란 문 = 인증 인터셉터(peer 인증서 CN + Bearer 토큰). 아래 빨간 사람은 평문일 때 엿보는 쪽. */
+(() => {
+  const { el, box, server, link, faceText, pawn, dashed, TONES } = ISO;
+
+  // 기존 챕터의 코드 (grpc/part3/III-2-2.html 에서 그대로. auth-overview.go 42줄, call_credentials.go 23·63줄만 고침)
+  const CODE = {
+    'auth-overview.go': ["// Step 1. gRPC 인증의 두 층위 — 개요","//","// ─────────────────────────────────────────────","// 층위 A. 전송 보안 = channel credentials","// ─────────────────────────────────────────────","//   TLS  : 서버 인증서만 검증 (클라 → 서버 신뢰)","//   mTLS : 서버 + 클라 인증서 상호 검증","//          → \"이 채널의 상대가 누구인가\"를 증명","//          → 내부 서비스 간(service-to-service) 신뢰","//","// ─────────────────────────────────────────────","// 층위 B. 호출 인증 = call credentials","// ─────────────────────────────────────────────","//   metadata 의 authorization: \"Bearer <JWT>\"","//   → 각 RPC 마다 \"요청 주체가 누구인가\"를 증명","//   → 사용자 요청(user request) 인가","//   → 서버 인터셉터에서 토큰 검증","//","// ─────────────────────────────────────────────","// 두 층은 곱해진다 (실무 표준 조합)","// ─────────────────────────────────────────────","//","//   [ mTLS 채널 ]  ×  [ 호출별 JWT ]","//     전송 레벨          애플리케이션 레벨","//     서비스 신원        사용자 신원","//","package main","","import \"google.golang.org/grpc\"","","// grpc.DialOption 두 종류로 대응된다","func dialOptions() []grpc.DialOption {","    return []grpc.DialOption{","        // 층위 A — 채널(전송) 자격증명 1개","        grpc.WithTransportCredentials(/* TLS or mTLS */ nil),","","        // 층위 B — 호출 자격증명 (모든 RPC 에 자동 첨부)","        grpc.WithPerRPCCredentials(/* token source */ nil),","    }","}","","// 호출 인증 실패 시 서버 인터셉터는 이 status 로 응답한다","//   codes.Unauthenticated  → 신원 증명 실패 (401 에 대응)","//   codes.PermissionDenied → 신원은 맞지만 권한 없음 (403)","","// 다음 Step: TLS / mTLS credentials 를 실제로 설정"],
+    'mtls_credentials.go': ["// Step 2. mTLS credentials — 서버 + 클라이언트 (Go)","//","// ── 사전 준비: 인증서 발급 (bash) ─────────────","//   # 1) CA 키/인증서","//   openssl req -x509 -newkey rsa:4096 -nodes -days 365 \\","//     -keyout ca.key -out ca.crt -subj /CN=my-root-ca","//   # 2) 서버 키/인증서 (CA 로 서명)","//   openssl req -newkey rsa:4096 -nodes \\","//     -keyout server.key -out server.csr -subj /CN=user-svc","//   openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key \\","//     -CAcreateserial -days 365 -out server.crt -extfile <(echo subjectAltName=DNS:user-svc)","//   # 3) 클라이언트 키/인증서 (같은 CA 로 서명)","//   openssl req -newkey rsa:4096 -nodes \\","//     -keyout client.key -out client.csr -subj /CN=order-svc","//   openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key \\","//     -CAcreateserial -days 365 -out client.crt","","package main","","import (","    \"crypto/tls\"","    \"crypto/x509\"","    \"os\"","","    \"google.golang.org/grpc\"","    \"google.golang.org/grpc/credentials\"",")","","// ── 서버 측: 클라이언트 인증서까지 요구 ──────","func serverCreds() credentials.TransportCredentials {","    cert, _ := tls.LoadX509KeyPair(\"server.crt\", \"server.key\")","","    // 클라이언트 인증서를 검증할 CA 풀","    caPem, _ := os.ReadFile(\"ca.crt\")","    pool := x509.NewCertPool()","    pool.AppendCertsFromPEM(caPem)","","    return credentials.NewTLS(&tls.Config{","        Certificates: []tls.Certificate{cert},","        // 핵심: 클라 인증서 필수 + 검증 (mTLS)","        ClientAuth: tls.RequireAndVerifyClientCert,","        ClientCAs:  pool,","    })","}","","// ── 클라이언트 측: 자기 인증서 제시 + 서버 검증 ──","func clientCreds() credentials.TransportCredentials {","    cert, _ := tls.LoadX509KeyPair(\"client.crt\", \"client.key\")","","    caPem, _ := os.ReadFile(\"ca.crt\")","    pool := x509.NewCertPool()","    pool.AppendCertsFromPEM(caPem)","","    return credentials.NewTLS(&tls.Config{","        Certificates: []tls.Certificate{cert}, // 내 신분","        RootCAs:      pool,                    // 서버 검증","        ServerName:   \"user-svc\",              // 서버 SAN 일치","    })","}","","// ── 채널에 걸기 ─────────────────────────────","func wire() {","    // 서버","    _ = grpc.NewServer(grpc.Creds(serverCreds()))","","    // 클라이언트","    _, _ = grpc.NewClient(\"user-svc:50051\",","        grpc.WithTransportCredentials(clientCreds()),","    )","}","","// TLS 만 쓰려면: 서버는 ClientAuth 생략,","// 클라는 Certificates 없이 RootCAs 만 두면 된다."],
+    'call_credentials.go': ["// Step 3. PerRPCCredentials — 호출별 토큰 자동 주입 (Go)","package main","","import (","    \"context\"","    \"time\"","","    \"google.golang.org/grpc\"",")","","// ── PerRPCCredentials 구현 ──────────────────","// 모든 RPC 의 metadata 에 authorization 을 자동 첨부한다.","type jwtCreds struct {","    token   string","    expires time.Time","    refresh func() (string, time.Time, error)","}","","// (1) 호출 직전 gRPC 가 호출 → 반환한 map 이 metadata 로 감","func (c *jwtCreds) GetRequestMetadata(","    ctx context.Context, uri ...string,",") (map[string]string, error) {","    // 만료 임박 시 자동 갱신 (RPC 마다 동시에 불림 → 실무는 mutex 로 보호)","    if time.Now().After(c.expires.Add(-30 * time.Second)) {","        tok, exp, err := c.refresh()","        if err != nil {","            return nil, err","        }","        c.token, c.expires = tok, exp","    }","    return map[string]string{","        \"authorization\": \"Bearer \" + c.token,","    }, nil","}","","// (2) 전송 보안 강제 — TLS 없으면 토큰 안 보냄","func (c *jwtCreds) RequireTransportSecurity() bool {","    return true // 운영 필수: 평문 전송 금지","}","","// ── 채널에 채널 creds + 호출 creds 동시 ─────","func newClient(token string, exp time.Time) *grpc.ClientConn {","    conn, _ := grpc.NewClient(\"user-svc:50051\",","        // 층위 A: mTLS 채널 자격증명 (Step 2)","        grpc.WithTransportCredentials(clientCreds()),","        // 층위 B: 호출 자격증명 — 매 RPC authorization 자동","        grpc.WithPerRPCCredentials(&jwtCreds{","            token:   token,","            expires: exp,","            refresh: fetchNewToken,","        }),","    )","    return conn","}","","func fetchNewToken() (string, time.Time, error) {","    // OAuth2 토큰 엔드포인트 호출 등","    return \"eyJhbGciOiJIUzI1NiJ9...\", time.Now().Add(time.Hour), nil","}","","// 이제 모든 stub 호출에 authorization 이 자동으로 붙는다.","// 개별 호출만 다른 토큰이 필요하면:","//   grpc.PerRPCCredentials(creds) 를 CallOption 으로 넘긴다."],
+    'server_auth_interceptor.go': ["// Step 4. 서버 인증 인터셉터 — mTLS peer + 토큰 (Go)","package main","","import (","    \"context\"","    \"strings\"","","    \"google.golang.org/grpc\"","    \"google.golang.org/grpc/codes\"","    \"google.golang.org/grpc/credentials\"","    \"google.golang.org/grpc/metadata\"","    \"google.golang.org/grpc/peer\"","    \"google.golang.org/grpc/status\"",")","","type ctxKey string","","const userKey ctxKey = \"user\"","","// ── 모든 RPC 에 적용되는 인증 게이트 ─────────","func authInterceptor(","    ctx context.Context,","    req any,","    info *grpc.UnaryServerInfo,","    handler grpc.UnaryHandler,",") (any, error) {","    // (A) mTLS: 검증된 클라이언트 인증서에서 서비스 신원","    caller, err := peerCommonName(ctx)","    if err != nil {","        return nil, status.Error(","            codes.Unauthenticated, \"클라이언트 인증서 없음\",","        )","    }","","    // (B) 토큰: metadata 의 authorization 검증","    md, ok := metadata.FromIncomingContext(ctx)","    if !ok {","        return nil, status.Error(","            codes.Unauthenticated, \"metadata 없음\",","        )","    }","    vals := md.Get(\"authorization\")","    if len(vals) == 0 || !strings.HasPrefix(vals[0], \"Bearer \") {","        return nil, status.Error(","            codes.Unauthenticated, \"Bearer 토큰 필요\",","        )","    }","    claims, err := verifyJWT(strings.TrimPrefix(vals[0], \"Bearer \"))","    if err != nil {","        return nil, status.Error(","            codes.Unauthenticated, \"토큰 검증 실패: \"+err.Error(),","        )","    }","","    // (C) 통과 — 검증된 신원을 context 에 주입 후 핸들러","    ctx = context.WithValue(ctx, userKey, claims.Subject)","    _ = caller // 예: 서비스 화이트리스트 검사에 사용","    return handler(ctx, req)","}","","// mTLS peer 인증서의 CN 추출","func peerCommonName(ctx context.Context) (string, error) {","    p, ok := peer.FromContext(ctx)","    if !ok {","        return \"\", status.Error(codes.Unauthenticated, \"peer 없음\")","    }","    tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)","    if !ok || len(tlsInfo.State.PeerCertificates) == 0 {","        return \"\", status.Error(codes.Unauthenticated, \"TLS 아님\")","    }","    return tlsInfo.State.PeerCertificates[0].Subject.CommonName, nil","}","","func main() {","    _ = grpc.NewServer(","        grpc.Creds(serverCreds()),               // mTLS","        grpc.UnaryInterceptor(authInterceptor),  // 토큰 게이트","    )","}"],
+    'recap.go': ["// Step 5. Auth 한 장 요약","//","// ─────────────────────────────────────────────","// 두 층위 (독립·병행)","// ─────────────────────────────────────────────","//","//  층위        | 무엇을 증명   | 범위      | Go API","//  ─────────  + ───────────  + ────────  + ─────────────────────","//  전송(mTLS)  | 서비스 신원   | 채널 1회  | credentials.NewTLS","//  호출(토큰)   | 사용자 신원   | RPC 마다  | PerRPCCredentials","//","// ─────────────────────────────────────────────","// 실무 조합","// ─────────────────────────────────────────────","//","//  ① 내부 서비스 간 : mTLS (양쪽 인증서, 같은 CA)","//  ② 사용자 → 게이트웨이 : JWT / OAuth2","//  ③ 게이트웨이 → 내부 : mTLS + 전파 토큰(둘 다)","//","// ─────────────────────────────────────────────","// 서버 검증 흐름 (인터셉터 1곳)","// ─────────────────────────────────────────────","//","//   peer.FromContext      → mTLS 인증서 CN (서비스)","//   metadata.FromIncoming → authorization (사용자)","//   둘 중 하나라도 실패    → codes.Unauthenticated","//   통과                  → context.WithValue(user) → handler","//","// ─────────────────────────────────────────────","// 3 대 함정","// ─────────────────────────────────────────────","//","//  ⚠ RequireTransportSecurity() 를 false 로 두면","//    TLS 없이 토큰이 평문 전송 → 탈취. 운영은 반드시 true","//","//  ⚠ 인증서 만료 로테이션을 잊으면","//    전 서비스가 동시에 핸드셰이크 실패 → 자동 갱신 체계 필수","//","//  ⚠ 실패 status 를 구분할 것","//    Unauthenticated  = 신원 증명 실패 (재로그인)","//    PermissionDenied = 신원은 맞으나 권한 없음 (재시도 무의미)","","// 다음 챕터(IV-1-1): Status Code & Error 처리"],
+  };
+
+  // 클라이언트(order-svc) → TLS 담장 → 인증 문 → 서버(user-svc). 길은 y = 0 을 따라 +x 로
+  const X0 = -60, SX = 340, GX = 310;                 // 클라이언트 앞면, 서버 앞면, 인증 문
+  const CA = { x: 110, y: -190 };                     // CA 자리(뒤쪽)
+  const EVE = { x: 130, y: 100 };                     // 엿보는 쪽(앞쪽)
+  const PATH = [[X0, 0], [SX, 0]];
+  const toGate = [[X0, 0], [GX, 0]], gateBack = [[GX, 0], [X0, 0]], srvBack = [[SX, 0], [X0, 0]];
+  const SRV_TOP = [SX + 35, 0, 64], GATE_TOP = [GX, 0, 62], CREDS_TOP = [-28, -58, 30];
+
+  const V0 = { chan: 'mTLS', svc: 'order-svc', usr: 'u-42', st: 'OK' };
+  const SP = 260, at = (x) => ((x - X0) / SP) * 1000;  // X0 에서 출발한 패킷이 x 에 닿는 시각(ms)
+  const BASE = ['lanes', 'cli', 'srv', 'tunnel', 'sCert', 'cCert'];
+  const FULL = [...BASE, 'gate', 'creds'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'gRPC', topicId: 'grpc', part: 'Part III. Metadata + Interceptor', id: 'III-2-2', kick: 'Part III. Metadata + Interceptor · 챕터 4 / 4',
+      title: 'Auth — token / mTLS', sub: '채널은 mTLS로 "어느 서비스인가"를, 호출은 토큰으로 "누구의 요청인가"를 증명하는 두 층 인증.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-2-2.html', next: './IV-1-1.html',
+    },
+    hud: [
+      { k: 'chan', label: '채널', fmt: (v) => String(v), tone: (v) => (v === 'mTLS' ? 'good' : v === 'TLS' || v === '…' ? '' : 'bad') },
+      { k: 'svc', label: '서비스 신원 (인증서)', fmt: (v) => String(v), tone: (v) => (v === '—' ? 'bad' : '') },
+      { k: 'usr', label: '사용자 신원 (토큰)', fmt: (v) => String(v), tone: (v) => (v === '—' ? 'bad' : '') },
+      { k: 'st', label: '결과', fmt: (v) => String(v), tone: (v) => (v === 'OK' ? 'good' : v === '…' ? '' : 'bad') },
+    ],
+    init: V0,
+    resetRun: true,
+    viewBox: [-262, -198, 748, 452],
+    boardPos: 'bl',
+    legend: [['#c5e9b7', 'TLS 채널 · 인증서'], ['#d9ccf4', '토큰 실린 요청'], ['#fde0a8', '토큰 없는 요청'], ['#c2d5f7', '인증 인터셉터'], ['#f8bdbd', '거절 · 노출']],
+    code: CODE,
+    learn: [['전송 층과 호출 층, 두 질문', 1], ['mTLS 인증서와 핸드셰이크', 3], ['PerRPCCredentials와 평문 함정', 6], ['서버 인터셉터에서 이중 검증', 8]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // 길과 CA 서명선(점선)
+      const lanes = node('lanes', el('g', { class: 'n' }, L.link));
+      link(lanes, PATH);
+      const caLinks = node('caLinks', el('g', { class: 'n' }, L.link));
+      link(caLinks, [[CA.x + 20, CA.y + 40], [CA.x + 20, -90], [-95, -90], [-95, -35]], 'dash');
+      link(caLinks, [[CA.x + 20, CA.y + 40], [CA.x + 20, -90], [SX + 35, -90], [SX + 35, -35]], 'dash');
+      const eveLink = node('eveLink', el('g', { class: 'n' }, L.link));
+      link(eveLink, [[EVE.x, EVE.y], [EVE.x, 0]], 'dash');
+
+      spot('cli', [-95, 0], 54); spot('srv', [SX + 35, 0], 54); spot('gate', [GX, 0], 40);
+      spot('ca', [CA.x + 20, CA.y + 20], 40); spot('creds', [-28, -58], 30); spot('tunnel', [120, 0], 60); spot('eve', [EVE.x, EVE.y], 34);
+
+      // 층위 A: TLS 담장 (뒤·앞 낮은 벽)
+      const tunnel = node('tunnel', el('g', { class: 'n' }, L.node));
+      box(tunnel, { x: X0 + 10, y: -30, w: GX - X0 - 30, d: 6, h: 20, tone: 'ok', noShadow: true });
+      box(tunnel, { x: X0 + 10, y: 24, w: GX - X0 - 30, d: 6, h: 20, tone: 'ok', noShadow: true });
+
+      // CA
+      const ca = node('ca', server(L.node, { x: CA.x, y: CA.y, w: 40, d: 40, h: 40, tone: 'dark' }));
+      faceText(ca, { at: [CA.x + 6, CA.y + 40, 14], face: 'left', text: 'CA', size: 12, fit: 30, cls: 'light mono' });
+
+      // 클라이언트 · 서버
+      const cli = node('cli', server(L.node, { x: -130, y: -35, w: 70, d: 70, h: 64, tone: 'mute' }));
+      faceText(cli, { at: [-126, 35, 26], face: 'left', text: 'order-svc', size: 11, fit: 62, cls: 'mono' });
+      const srv = node('srv', server(L.node, { x: SX, y: -35, w: 70, d: 70, h: 64, tone: 'cache' }));
+      faceText(srv, { at: [SX + 4, 35, 26], face: 'left', text: 'user-svc', size: 11, fit: 62, cls: 'mono' });
+
+      // 인증서 판 (두 서비스 지붕 위)
+      const sCert = node('sCert', el('g', { class: 'n' }, L.node));
+      const sCertBox = box(sCert, { x: SX + 20, y: -15, w: 30, d: 30, h: 5, z: 64, tone: 'ok' });
+      const cCert = node('cCert', el('g', { class: 'n' }, L.node));
+      const cCertBox = box(cCert, { x: -110, y: -15, w: 30, d: 30, h: 5, z: 64, tone: 'ok' });
+
+      // 층위 B: 토큰을 붙이는 jwtCreds (클라이언트 옆 보라 상자)
+      const creds = node('creds', el('g', { class: 'n' }, L.node));
+      box(creds, { x: -40, y: -70, w: 24, d: 24, h: 30, tone: 'db' });
+      link(creds, [[-28, -46], [-28, 0]], 'dash');
+
+      // 서버 앞 인증 문 (authInterceptor)
+      const gate = node('gate', el('g', { class: 'n' }, L.node));
+      box(gate, { x: GX - 4, y: -34, w: 8, d: 8, h: 50, tone: 'app' });
+      box(gate, { x: GX - 4, y: 26, w: 8, d: 8, h: 50, tone: 'app' });
+      box(gate, { x: GX - 6, y: -36, w: 12, d: 72, h: 13, z: 50, tone: 'app', noShadow: true });
+      faceText(gate, { at: [GX + 6, 32, 53], face: 'right', text: 'auth', size: 11, fit: 60, cls: 'mono' });
+
+      // 엿보는 쪽
+      const eve = node('eve', el('g', { class: 'n' }, L.node));
+      pawn(eve, { x: EVE.x, y: EVE.y, tone: 'bad' });
+
+      // 꼬리표
+      tag('layerA', { at: [120, -30, 20], text: '층위 A · 채널: 어느 서비스가 연결했나', dx: -30, dy: -70 });
+      tag('layerB', { at: [200, 0, 0], text: '층위 B · 호출: 누구의 요청인가', dx: 30, dy: 80 });
+      tag('dialA', { at: [150, -30, 20], text: 'WithTransportCredentials', dx: 60, dy: -60, tone: 'mono' });
+      tag('dialB', { at: CREDS_TOP, text: 'WithPerRPCCredentials', dx: -40, dy: -50, tone: 'mono' });
+      tag('caT', { at: [CA.x + 40, CA.y, 40], text: 'CA · /CN=my-root-ca', dx: 40, dy: -16, tone: 'mono' });
+      tag('sCertT', { at: [SX + 50, -15, 69], text: 'CN=user-svc · SAN DNS:user-svc', dx: -20, dy: -60, tone: 'mono' });
+      tag('cCertT', { at: [-80, -15, 69], text: 'CN=order-svc', dx: -20, dy: -46, tone: 'mono' });
+      tag('reqCert', { at: [SX, 35, 30], text: 'RequireAndVerifyClientCert', dx: -90, dy: 46, tone: 'mono' });
+      tag('noCert', { at: [-80, -15, 69], text: '클라 인증서 없음', dx: -20, dy: -46, tone: 'bad' });
+      tag('hsFail', { at: [SX, 35, 30], text: '핸드셰이크 실패 → Unavailable (14)', dx: -110, dy: 46, tone: 'bad' });
+      tag('grm', { at: CREDS_TOP, text: 'GetRequestMetadata · 호출마다', dx: -40, dy: -50, tone: 'mono' });
+      tag('refresh', { at: [-16, -46, 15], text: '만료 30초 전 refresh', dx: 120, dy: -40 });
+      tag('plain', { at: [120, -30, 0], text: 'TLS 없음 · 평문', dx: -30, dy: -70, tone: 'bad' });
+      tag('eveT', { at: [EVE.x, EVE.y, 24], text: 'Bearer eyJ… 그대로 보임', dx: 60, dy: 40, tone: 'bad' });
+      tag('callOpt', { at: [150, 0, 0], text: 'grpc.PerRPCCredentials(c) · 이 호출만', dx: 20, dy: 80, tone: 'mono' });
+      tag('oauth', { at: [-16, -46, 15], text: 'oauth.TokenSource 기성 구현', dx: 120, dy: -40 });
+      tag('gateA', { at: [GX, -36, 63], text: '(A) peer 인증서 → 서비스', dx: -60, dy: -50 });
+      tag('gateB', { at: [GX, 34, 50], text: '(B) Bearer 토큰 → 사용자', dx: -130, dy: 56 });
+      tag('peerT', { at: [GX, -36, 63], text: 'peer.FromContext → TLSInfo', dx: -60, dy: -50, tone: 'mono' });
+      tag('cnT', { at: [GX, 34, 50], text: 'PeerCertificates[0] CN = order-svc', dx: -60, dy: 80, tone: 'mono' });
+      tag('expired', { at: [120, -30, 20], text: '같은 날 만료 → 모든 연결 끊김', dx: -30, dy: -70, tone: 'bad' });
+      tag('denied', { at: [SX + 35, -35, 64], text: 'PermissionDenied (7)', dx: -40, dy: -50, tone: 'bad' });
+
+      Object.assign(FLOW, {
+        tok: { path: PATH, rate: 0.9, speed: 240, tone: 'db', back: true, backTone: 'ok', front: true },
+      });
+
+      return {
+        enter(step) {
+          const m = step.my || {};
+          dashed(tunnel, !!(m.plain || m.broken), m.broken ? 'bad' : 'mute');   // 평문이면 점선, 깨졌으면 빨간 점선
+          const ct = m.expired ? 'bad' : 'ok';
+          [sCertBox, cCertBox].forEach((b) => ISO.paint(b, ct));
+        },
+        draw() {},
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '두 층위', title: '인증은 두 질문에 따로 답한다',
+        body: ['gRPC 인증은 두 층입니다. 층위 A는 <b>전송 보안</b>입니다. TLS는 서버 인증서를, mTLS는 양쪽 인증서를 검증해 "이 채널의 상대가 어느 서비스인가"를 증명합니다. 연결을 맺을 때 한 번입니다.', '층위 B는 <b>호출 인증</b>입니다. RPC마다 metadata의 authorization에 JWT 같은 토큰을 실어 "이 요청의 주체가 누구인가"를 증명합니다. 검증은 서버 인터셉터가 합니다.'],
+        code: ['auth-overview.go', 1, 17, [4, 6, 7, 8, 12, 14, 15, 17]],
+        v: V0, show: FULL, tags: ['layerA', 'layerB'], spot: 'tunnel', flows: ['tok'],
+        board: { h: '두 층위', rows: [['층위', '증명하는 것', '범위'], ['A 전송', '서비스 신원', '연결 1번'], ['B 호출', '사용자 신원', 'RPC마다']], head: true } },
+      { g: '원리', nm: 'DialOption 둘', title: '두 층은 DialOption 둘로 건다',
+        body: ['실무 표준은 두 층을 곱하는 것입니다. mTLS 채널 위에서 호출마다 JWT를 검증하면 서비스 신원과 사용자 신원이 모두 남습니다. 한쪽만으로는 다른 질문에 답하지 못합니다.', '클라이언트에서는 <b>WithTransportCredentials</b>가 층위 A, <b>WithPerRPCCredentials</b>가 층위 B입니다. 호출 인증에 실패하면 서버는 Unauthenticated, 신원은 맞지만 권한이 없으면 PermissionDenied를 돌려줍니다.'],
+        code: ['auth-overview.go', 19, 46, [23, 24, 25, 35, 38, 42, 43, 44]],
+        v: V0, show: FULL, tags: ['dialA', 'dialB'], spot: 'creds', flows: ['tok'],
+        board: { h: '실패 status (HTTP 대응)', l: 'Unauthenticated (16)   401\n  신원 증명 실패 → 다시 로그인\nPermissionDenied (7)   403\n  권한 없음 → 재시도해도 같음' } },
+      { g: '해법', nm: '인증서 발급', title: '같은 CA로 서버와 클라이언트 인증서를 만든다',
+        body: ['먼저 자체 CA를 만들고, 서버(user-svc)와 클라이언트(order-svc) 인증서를 <b>같은 CA</b>로 서명합니다. 그래야 양쪽이 같은 CA 인증서 하나로 서로를 검증할 수 있습니다.', '서버 인증서에는 SAN에 DNS:user-svc를 넣습니다. Go 1.15부터 클라이언트는 호스트 이름을 CN이 아니라 <b>SAN</b>으로 확인합니다. 클라이언트 인증서의 CN은 나중에 서버가 호출 서비스 이름으로 씁니다.'],
+        call: ['주의', 'SAN이 없거나 ServerName과 다르면 핸드셰이크가 실패합니다.'],
+        code: ['mtls_credentials.go', 3, 16, [4, 5, 6, 9, 11, 14]],
+        v: V0, show: [...FULL, 'ca', 'caLinks'], tags: ['caT', 'sCertT', 'cCertT'], spot: 'ca', flows: [],
+        board: { h: '서명 관계', l: 'my-root-ca\n ├─ server.crt  CN=user-svc\n │   SAN DNS:user-svc\n └─ client.crt  CN=order-svc' },
+        run: async (api) => {
+          const toS = [[CA.x + 20, CA.y + 40], [CA.x + 20, -90], [SX + 35, -90], [SX + 35, -35]];
+          const toC = [[CA.x + 20, CA.y + 40], [CA.x + 20, -90], [-95, -90], [-95, -35]];
+          for (let loop = 0; loop < 2; loop++) {
+            await api.wait(300); if (!api.alive()) return;
+            api.burst([CA.x + 20, CA.y + 20, 40]);
+            api.shoot({ path: toC, tone: 'ok', speed: 260 });
+            await api.shoot({ path: toS, tone: 'ok', speed: 260 }); if (!api.alive()) return;
+            api.burst([SX + 35, 0, 70], 'ok'); api.burst([-95, 0, 70], 'ok');
+            await api.wait(1400);
+          }
+        } },
+      { g: '해법', nm: 'mTLS 설정', title: 'RequireAndVerifyClientCert 한 줄이 mTLS다',
+        body: ['서버는 자기 인증서와 함께 클라이언트 인증서를 검증할 CA 풀(ClientCAs)을 두고, ClientAuth를 <b>RequireAndVerifyClientCert</b>로 둡니다. 이 한 줄이 없으면 그냥 TLS입니다.', '클라이언트는 Certificates로 자기 신분을 내밀고, RootCAs와 ServerName으로 서버를 검증합니다. 서버는 grpc.Creds, 클라이언트는 WithTransportCredentials로 채널에 겁니다. 핸드셰이크가 끝나야 RPC가 지나갑니다.'],
+        code: ['mtls_credentials.go', 29, 70, [38, 41, 42, 55, 56, 57, 64, 68]],
+        v: { ...V0, chan: '…', st: '…' }, show: FULL, tags: ['reqCert', 'cCertT'], spot: 'srv', flows: [],
+        board: { h: '핸드셰이크', l: '서버 → 클라  server.crt\n  클라: RootCAs로 검증 ✓\n클라 → 서버  client.crt\n  서버: ClientCAs로 검증 ✓\n→ 채널 성립, RPC 시작' },
+        run: async (api) => {
+          for (let loop = 0; loop < 2; loop++) {
+            api.dashed('tunnel', true, 'mute'); api.set({ chan: '…', st: '…' }, 1);
+            await api.wait(400); if (!api.alive()) return;
+            await api.shoot({ path: srvBack, tone: 'ok', speed: 300 }); if (!api.alive()) return;
+            api.burst([-95, 0, 70], 'ok');
+            await api.shoot({ path: PATH, tone: 'ok', speed: 300 }); if (!api.alive()) return;
+            api.burst([SX + 35, 0, 70], 'ok'); api.dashed('tunnel', false); api.set({ chan: 'mTLS' }, 1);
+            await api.shoot({ path: PATH, tone: 'db', speed: SP, back: true, backTone: 'ok', front: true }); if (!api.alive()) return;
+            api.set({ st: 'OK' }, 1);
+            await api.wait(1200);
+          }
+        } },
+      { g: '주의', nm: '인증서 없음', title: '클라이언트 인증서가 없으면 연결부터 안 선다',
+        body: ['서버가 mTLS를 요구하는데 클라이언트가 Certificates 없이 오면 서버가 <b>핸드셰이크를 거절</b>합니다. 채널이 서지 않으니 RPC는 서버 인터셉터까지 가지도 못합니다.', '이때 클라이언트가 받는 코드는 Unauthenticated가 아니라 <b>Unavailable</b>입니다. 연결 자체가 실패했기 때문입니다. 서버에서 ClientAuth를, 클라이언트에서 Certificates를 빼면 양쪽 모두 평범한 TLS가 됩니다.'],
+        call: ['주의', '전송 층 실패는 Unavailable, 호출 층 실패는 Unauthenticated로 나옵니다.'],
+        code: ['mtls_credentials.go', 61, 73, [64, 67, 68, 72, 73]],
+        v: { ...V0, chan: '실패', svc: '—', usr: '—', st: 'Unavailable (14)' }, my: { broken: true }, show: ['lanes', 'cli', 'srv', 'tunnel', 'sCert', 'gate'], tags: ['noCert', 'hsFail'], spot: 'srv', flows: [],
+        board: { h: 'mTLS 서버 · 인증서 없는 클라', l: '서버  ClientAuth: RequireAnd…\n클라  Certificates 없음\n→ <span class="bad">핸드셰이크 실패</span>\n→ RPC 결과 Unavailable' },
+        run: async (api) => {
+          for (let loop = 0; loop < 2; loop++) {
+            await api.wait(400); if (!api.alive()) return;
+            await api.shoot({ path: PATH, tone: 'user', speed: SP, front: true }); if (!api.alive()) return;
+            api.burst(SRV_TOP, 'warn');
+            await api.shoot({ path: srvBack, tone: 'bad', speed: SP, front: true }); if (!api.alive()) return;
+            await api.wait(1200);
+          }
+        } },
+      { g: '해법', nm: 'PerRPCCredentials', title: '호출 직전에 gRPC가 토큰을 받아 간다',
+        body: ['jwtCreds가 PerRPCCredentials를 구현합니다. gRPC는 RPC마다 <b>GetRequestMetadata</b>를 불러, 돌려받은 map을 그대로 metadata로 보냅니다. 키는 소문자 authorization, 값은 "Bearer " + 토큰입니다.', '만료 30초 전이면 refresh로 새 토큰을 받아 둡니다. 이 메서드는 여러 RPC에서 <b>동시에</b> 불리므로, 토큰을 바꾸는 부분은 실무에서 mutex로 보호합니다.'],
+        code: ['call_credentials.go', 11, 34, [13, 16, 20, 23, 24, 25, 29, 32]],
+        v: V0, show: FULL, tags: ['grm', 'refresh'], spot: 'creds', flows: [],
+        board: { h: 'RPC 하나가 나갈 때', l: '1. GetRequestMetadata(ctx)\n2. 만료 30초 전? → refresh()\n3. {"authorization":\n     "Bearer eyJ…"}\n4. metadata로 전송' },
+        run: async (api) => {
+          for (let i = 0; i < 4; i++) {
+            api.burst(CREDS_TOP);
+            await api.wait(220); if (!api.alive()) return;
+            api.shoot({ path: PATH, tone: 'db', speed: SP, back: true, backTone: 'ok', front: true });
+            await api.wait(700); if (!api.alive()) return;
+          }
+        } },
+      { g: '주의', nm: '평문 금지', title: 'RequireTransportSecurity는 true로 둔다',
+        body: ['RequireTransportSecurity가 true면 TLS가 아닌 연결로는 토큰을 보내지 않습니다. grpc-go는 insecure 연결에 이런 자격증명을 걸면 <b>NewClient 단계에서 에러</b>를 냅니다.', 'false로 두면 TLS 없이도 토큰이 나가고, 길목에서 엿보는 쪽이 Bearer 토큰을 <b>그대로 읽습니다</b>. 개발 편의로 false를 둔 채 배포되는 사고가 가장 흔합니다.'],
+        call: ['주의', '토큰은 전송 층 보호 위에서만 보냅니다. 운영에서는 반드시 true입니다.'],
+        code: ['call_credentials.go', 36, 39, [36, 37, 38]],
+        v: { ...V0, chan: '평문', svc: '—', st: '토큰 노출' }, my: { plain: true }, show: ['lanes', 'cli', 'srv', 'tunnel', 'gate', 'creds', 'eve', 'eveLink'], tags: ['plain', 'eveT'], spot: 'eve', flows: [],
+        board: { h: 'RequireTransportSecurity', l: 'true   TLS 없으면 안 보냄\n       insecure면 NewClient 에러\n<span class="bad">false</span>  평문으로 토큰 전송\n       → 탈취' },
+        run: async (api) => {
+          for (let loop = 0; loop < 2; loop++) {
+            api.hide('eveT');
+            await api.wait(400); if (!api.alive()) return;
+            api.shoot({ path: PATH, tone: 'db', speed: SP, back: true, backTone: 'ok', front: true });
+            await api.wait(at(EVE.x)); if (!api.alive()) return;
+            api.burst([EVE.x, 0, 8], 'warn'); api.burst([EVE.x, EVE.y, 20], 'warn'); api.show('eveT');
+            await api.wait(2400);
+          }
+        } },
+      { g: '해법', nm: '두 creds 함께', title: 'mTLS 채널 위에 호출 자격증명을 얹는다',
+        body: ['NewClient에 WithTransportCredentials(clientCreds())와 WithPerRPCCredentials(&jwtCreds{…})를 <b>함께</b> 줍니다. 앞의 것이 채널을, 뒤의 것이 모든 RPC를 맡습니다. 호출부 코드는 바뀌지 않습니다.', '특정 호출만 다른 토큰이 필요하면 grpc.PerRPCCredentials(creds)를 CallOption으로 그 호출에만 넘깁니다. 토큰 발급은 credentials/oauth의 기성 구현을 써도 됩니다.'],
+        code: ['call_credentials.go', 41, 63, [43, 45, 47, 48, 49, 50, 61, 63]],
+        v: V0, show: FULL, tags: ['dialA', 'callOpt', 'oauth'], spot: 'creds', flows: ['tok'],
+        board: { h: '클라이언트 설정', l: 'grpc.NewClient("user-svc:50051",\n  WithTransportCredentials(…), A\n  WithPerRPCCredentials(…))    B\n→ 모든 RPC: mTLS + Bearer' } },
+      { g: '해법', nm: '서버 게이트', title: '서버 인터셉터가 두 신원을 다 확인한다',
+        body: ['서버의 authInterceptor는 모든 RPC 앞에 섭니다. (A) mTLS로 검증된 클라이언트 인증서에서 <b>호출 서비스</b>를 꺼내고, (B) metadata의 authorization이 "Bearer "로 시작하는지 본 뒤 JWT를 검증합니다.', '어느 하나라도 실패하면 handler를 부르지 않고 <b>Unauthenticated</b>로 끊습니다. len(vals)를 먼저 봐야 vals[0]에서 panic이 나지 않습니다. 통과하면 claims.Subject를 ctx에 넣고 handler로 넘깁니다.'],
+        call: ['핵심', '전송 층을 통과해도 호출 층 검증은 따로 합니다.'],
+        code: ['server_auth_interceptor.go', 20, 59, [28, 31, 36, 42, 43, 48, 56, 58]],
+        v: V0, show: FULL, tags: ['gateA', 'gateB'], spot: 'gate', flows: [],
+        board: { h: '두 요청', l: '토큰 있음  (A) ✓ (B) ✓ → handler\n           user = u-42 (예시)\n토큰 없음  (A) ✓ (B) ✗\n           → <span class="bad">Unauthenticated</span>' },
+        run: async (api) => {
+          for (let loop = 0; loop < 2; loop++) {
+            api.set({ usr: '…', st: '…' }, 1);
+            await api.wait(400); if (!api.alive()) return;
+            await api.shoot({ path: toGate, tone: 'db', speed: SP, front: true }); if (!api.alive()) return;
+            api.burst(GATE_TOP, 'ok'); api.set({ usr: 'u-42' }, 1);
+            await api.shoot({ path: [[GX, 0], [SX, 0]], tone: 'db', speed: SP, front: true }); if (!api.alive()) return;
+            await api.shoot({ path: srvBack, tone: 'ok', speed: SP, front: true }); if (!api.alive()) return;
+            api.set({ st: 'OK' }, 1);
+            await api.wait(600); if (!api.alive()) return;
+            api.set({ usr: '…', st: '…' }, 1);
+            await api.shoot({ path: toGate, tone: 'user', speed: SP, front: true }); if (!api.alive()) return;
+            api.burst(GATE_TOP, 'warn'); api.set({ usr: '—' }, 1);
+            await api.shoot({ path: gateBack, tone: 'bad', speed: SP, front: true }); if (!api.alive()) return;
+            api.set({ st: 'Unauthenticated (16)' }, 1);
+            await api.wait(1200);
+          }
+        } },
+      { g: '원리', nm: 'peer에서 CN', title: '서비스 이름은 peer 인증서에서 꺼낸다',
+        body: ['peer.FromContext로 연결 상대 정보를 얻고, AuthInfo를 credentials.TLSInfo로 단언합니다. <b>PeerCertificates[0]</b>의 Subject.CommonName이 호출한 서비스 이름(order-svc)입니다. 비어 있으면 mTLS 연결이 아닙니다.', '서버는 grpc.Creds로 mTLS를, grpc.UnaryInterceptor로 이 게이트를 겁니다. 인터셉터가 여러 개라면 앞 챕터처럼 ChainUnaryInterceptor로 묶습니다. 꺼낸 CN은 <b>서비스 화이트리스트</b>에 쓸 수 있습니다.'],
+        code: ['server_auth_interceptor.go', 61, 79, [63, 67, 68, 71, 76, 77]],
+        v: V0, show: FULL, tags: ['peerT', 'cnT'], spot: 'gate', flows: ['tok'],
+        board: { h: 'CN 꺼내기', l: 'p := peer.FromContext(ctx)\ni := p.AuthInfo.(TLSInfo)\ni.State.PeerCertificates[0]\n  .Subject.CommonName\n→ "order-svc"' } },
+      { g: '주의', nm: '인증서 만료', title: '같은 날 발급한 인증서는 같은 날 끊긴다',
+        body: ['한꺼번에 발급한 인증서는 한꺼번에 만료됩니다. 갱신을 잊으면 <b>모든 서비스의 핸드셰이크</b>가 같은 순간 실패하고, 모든 RPC가 Unavailable로 바뀝니다.', '인증서 로테이션은 배포 파이프라인이나 자동 갱신 체계에 넣어 둡니다. 예시 명령의 -days 365는 1년 뒤 같은 날 모두 만료된다는 뜻입니다.'],
+        call: ['주의', '인증서 만료일은 장애 예정일입니다. 갱신을 자동화합니다.'],
+        code: ['recap.go', 29, 37, [33, 34, 36, 37]],
+        v: { ...V0, chan: '만료', svc: '—', usr: '—', st: 'Unavailable (14)' }, my: { broken: true, expired: true }, show: ['lanes', 'cli', 'srv', 'tunnel', 'sCert', 'cCert', 'gate', 'ca', 'caLinks'], tags: ['expired'], spot: 'tunnel', flows: [],
+        board: { h: '-days 365 (예시 명령)', l: 'ca.crt      1년 뒤 만료\nserver.crt  1년 뒤 만료\nclient.crt  1년 뒤 만료\n→ 같은 날 <span class="bad">전부 끊김</span>' },
+        run: async (api) => {
+          for (let loop = 0; loop < 2; loop++) {
+            await api.wait(400); if (!api.alive()) return;
+            await api.shoot({ path: PATH, tone: 'db', speed: SP, front: true }); if (!api.alive()) return;
+            api.burst(SRV_TOP, 'warn');
+            await api.shoot({ path: srvBack, tone: 'bad', speed: SP, front: true }); if (!api.alive()) return;
+            await api.wait(1200);
+          }
+        } },
+      { g: '정리', nm: '실무 조합', title: '내부는 mTLS, 사용자 요청은 토큰, 실패 코드는 구분',
+        body: ['내부 서비스 사이는 mTLS로 서로를 확인하고, 사용자에게서 온 요청은 게이트웨이에서 JWT나 OAuth2로 확인합니다. 게이트웨이 뒤에서는 <b>mTLS와 전달받은 토큰</b>을 함께 씁니다.', '실패 코드는 구분합니다. Unauthenticated는 다시 로그인하면 풀리고, PermissionDenied는 다시 시도해도 같습니다. 클라이언트가 이 둘로 할 일을 정합니다. 다음 챕터는 Status Code와 에러 처리입니다.'],
+        code: ['recap.go', 1, 43, [9, 10, 16, 17, 18, 40, 41]],
+        v: V0, show: FULL, tags: ['layerA', 'layerB', 'denied'], spot: null, flows: ['tok'],
+        board: { h: 'Auth 한 장 요약', rows: [['항목', '내용'], ['전송', 'credentials.NewTLS'], ['mTLS', 'RequireAndVerify…'], ['호출', 'PerRPCCredentials'], ['서버', 'peer + Bearer 검증']], head: true } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
