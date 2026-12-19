@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Saga (Choreo vs Orchestra) · Microservices</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Microservices III-1-2. Saga (Choreography vs Orchestration)
+   장면: 대각선으로 선 서비스 네 대(order · inventory · payment · shipping, 파랑)와 그 앞의 전용 DB.
+   DB 앞 바닥에는 단계 칸 T1~T4 가 있어 성공하면 초록, 실패하면 빨강, 보상하면 청록(C 번호)으로 바뀐다.
+   2PC 단계에서는 앞 가운데 coordinator 가 DB 셋에 자물쇠를 걸고, Choreography 단계에서는 맨 앞 Kafka 판으로 이벤트가 이어진다.
+   Orchestration 단계에서는 서비스 뒤의 Temporal 워크플로가 명령을 내리고, 그 위에 보상 판이 하나씩 쌓였다가 거꾸로 빠진다. */
+(() => {
+  const { el, box, server, cyl, link, faceText, paint, reshape } = ISO;
+
+  // 기존 챕터의 코드 (microservices/part3/III-1-2.html — 몇 줄만 고침, 줄 수 그대로)
+  const CODE = {
+    '2pc-problem.md': ["# Two-Phase Commit (2PC)","","## 동작","","### Phase 1: Prepare","coordinator → 모든 참여 DB","   \"commit 할 준비 됐어?\"","DB → coordinator","   \"OK / 거부\" (이 시점에 lock 잡힘)","","### Phase 2: Commit","coordinator → 모든 DB","   \"다 OK 라니까 commit!\"","DB → 실제 commit","","## 이론","- ACID 가 분산 환경에서도 보장","- 어느 하나 실패 → 전체 rollback","- 표준 XA 프로토콜 (Java JTA)","","## 실무 문제","","### 1. 동시성 폭락","- prepare ~ commit 사이 모든 DB row lock","- 보통 100ms ~ 수초","- 한 사용자 트랜잭션이 다른 사용자 block","","### 2. 가용성 곱셈","- 5개 DB 가 각 99.9% → 전체 99.5%","- N 늘수록 가용성 급격히 하락","","### 3. Coordinator 단일 장애점","- coordinator 가 prepare 후 죽으면","- DB 들은 lock 잡은 채 영원히 대기 (\"in-doubt\")","- 수동 개입 필요","","### 4. Heuristic decision","- timeout 후 어떻게 할지 결정해야","- \"그냥 commit\" or \"그냥 rollback\" 정답 없음","","### 5. 네트워크 호출 비용","- 한 TX = prepare 라운드 + commit 라운드","- 네트워크 hop × 2 × N개 DB","","## 결론","- 사내 같은 데이터센터 내 RDB 끼리는 가능","- 클라우드/MSA/multi-region 환경 ❌","- 실제로 거의 안 씀","","## 대안: Saga","> \"한 번에 ACID\" 포기","> \"단계별 + 보상\" 으로 결과적 일관성"],
+    'saga-compensation.java': ["// Saga — 보상 트랜잭션 체인","","// 비즈니스 트랜잭션 (Saga)","// T1: order 생성    ↔ C1: order 취소","// T2: 재고 차감     ↔ C2: 재고 복구","// T3: 결제 청구     ↔ C3: 결제 환불","// T4: 배송 준비     ↔ C4: 배송 취소","","// 정상 흐름","// T1 → T2 → T3 → T4 (모두 성공)","","// 실패 흐름 (예: T3 결제 실패)","// T1 → T2 → T3 ❌","// C2 → C1 (역순으로 보상)","","// 각 단계는 자기 DB 에서 로컬 ACID","@Service","public class OrderService {","    @Transactional   // order_db 에서만 ACID","    public Order createOrder(Cmd cmd) {","        var order = Order.create(cmd);","        return orderRepo.save(order);","    }","","    @Transactional","    public void cancelOrder(OrderId id) {  // 보상","        var order = orderRepo.findById(id);","        order.cancel();","        orderRepo.save(order);","    }","}","","// 보상은 idempotent 해야 한다","// (같은 보상이 두 번 와도 동일 결과)","@Service","public class InventoryService {","    @Transactional","    public void restoreStock(ProductId pid, int qty,","                              SagaId sagaId) {","        // 같은 sagaId 보상이 이미 처리됐으면 skip","        if (compensationLog.exists(sagaId)) return;","","        productRepo.increaseStock(pid, qty);","        compensationLog.save(sagaId);","    }","}","","// 핵심 원칙","// 1. 각 단계 = 로컬 ACID","// 2. 보상 트랜잭션 idempotent","// 3. 보상은 비즈니스 의미 있는 동작 (취소/환불)","//    물리적 undo 가 아님","// 4. 진행 상태를 어딘가 기록 (다음 step)"],
+    'choreography-saga.java': ["// Choreography Saga — 이벤트 체인","","// 1. order-service: 주문 생성 후 이벤트 발행","@Service","public class OrderService {","    @Transactional","    public OrderId place(Cmd cmd) {","        var order = Order.create(cmd);","        orderRepo.save(order);   // 저장 + 발행은 원자적이지 않다 (III-2-1)","        kafka.send(\"OrderCreated\", new OrderCreated(","            order.id(), cmd.productId(), cmd.qty()));","        return order.id();","    }","}","","// 2. inventory-service: OrderCreated 받고 재고 차감","@Component","public class InventoryConsumer {","    @KafkaListener(topics = \"OrderCreated\")","    public void on(OrderCreated e) {","        try {","            inventoryService.reserve(e.productId(), e.qty());","            kafka.send(\"StockReserved\",","                new StockReserved(e.orderId()));","        } catch (OutOfStockException ex) {","            kafka.send(\"StockReservationFailed\",","                new StockReservationFailed(e.orderId()));","        }","    }","}","","// 3. payment-service: StockReserved 받고 결제","@Component","public class PaymentConsumer {","    @KafkaListener(topics = \"StockReserved\")","    public void on(StockReserved e) {","        try {","            paymentService.charge(e.orderId());","            kafka.send(\"PaymentCompleted\",","                new PaymentCompleted(e.orderId()));","        } catch (Exception ex) {","            kafka.send(\"PaymentFailed\",","                new PaymentFailed(e.orderId()));","        }","    }","}","","// 4. 보상 — inventory 가 PaymentFailed 구독","@Component","public class InventoryCompensator {","    @KafkaListener(topics = \"PaymentFailed\")","    public void onPaymentFailed(PaymentFailed e) {","        inventoryService.restoreStock(e.orderId());  // 재고 복구","        kafka.send(\"StockRestored\", new StockRestored(e.orderId()));","    }","}","","// order-service 도 PaymentFailed 받아서 order.cancel","","// 장점: 조정자 불필요, 새 단계 추가 = 새 구독자","// 단점: 흐름이 흩어져 디버깅 어려움, 순환 의존 위험"],
+    'temporal-saga.java': ["// Temporal — Orchestration Saga (Java SDK)","","// 1. 워크플로우 정의 — 흐름 한 곳에 모음","@WorkflowInterface","public interface OrderSagaWorkflow {","    @WorkflowMethod","    OrderResult placeOrder(PlaceOrderCmd cmd);","}","","public class OrderSagaWorkflowImpl implements OrderSagaWorkflow {","    private static final ActivityOptions OPTS = ActivityOptions.newBuilder()","        .setStartToCloseTimeout(Duration.ofSeconds(30)).build();  // 타임아웃 필수","    private final InventoryActivities inv =","        Workflow.newActivityStub(InventoryActivities.class, OPTS);","    private final PaymentActivities pay =","        Workflow.newActivityStub(PaymentActivities.class, OPTS);","    private final ShippingActivities ship =","        Workflow.newActivityStub(ShippingActivities.class, OPTS);","","    @Override","    public OrderResult placeOrder(PlaceOrderCmd cmd) {","        // Saga 정의 — 단계 + 보상","        Saga saga = new Saga(new Saga.Options.Builder().build());","","        try {","            // T1: 재고 차감","            inv.reserve(cmd.productId(), cmd.qty());","            saga.addCompensation(","                () -> inv.restore(cmd.productId(), cmd.qty()));","","            // T2: 결제","            pay.charge(cmd.userId(), cmd.amount());","            saga.addCompensation(","                () -> pay.refund(cmd.userId(), cmd.amount()));","","            // T3: 배송 준비","            ship.prepare(cmd.orderId());","            saga.addCompensation(() -> ship.cancel(cmd.orderId()));","","            return OrderResult.success(cmd.orderId());","","        } catch (ActivityFailure e) {","            // 어느 단계든 실패 시","            saga.compensate();   // 등록된 보상을 역순 실행","            return OrderResult.failed(e.getMessage());","        }","    }","}","","// 장점","// - 흐름이 한 곳 → 시각화/디버깅 쉬움","// - 자동 retry, timeout, 영속 상태 (Temporal)","// - 워크플로우 버전 관리, 진행 중인 saga 도 안전","// - 비즈니스 로직과 분리 — activity 만 비즈니스","","// 단점","// - 도구 학습 곡선 (Temporal, Conductor)","// - orchestrator 자체가 SPOF 가 안 되게 다중화 필요","","// 도구","// - Conductor (Netflix 출신, 지금은 conductor-oss)","// - Temporal (Go/Java/TS/Python/.NET 등 SDK)","// - Camunda (BPMN, 엔터프라이즈)","// - AWS Step Functions (매니지드)"],
+    'saga-decision.md': ["# Saga 패턴 선택 가이드","","## ✅ Choreography 가 좋을 때","- 단계 ≤ 3개, 흐름 단순","- 서비스 결합 최소화 우선","- 이미 이벤트 기반 (Kafka) 아키텍처","- 도구 추가 부담 NO","","### 예시: 회원가입 후 환영 이메일","```","UserCreated → notification 구독 → email 발송","UserCreated → analytics 구독 → 통계","UserCreated → recommendation 구독 → 초기 추천","```","단계 1개 + fan-out → Choreography 압승","","## ✅ Orchestration 이 좋을 때","- 단계 5+, 분기/조건 많음","- 비즈니스 흐름이 핵심 자산","- 워크플로우 시각화/감사 필요","- 장시간 워크플로우 (수 시간~일)","","### 예시: 항공 + 호텔 + 렌트카 예약","```","@WorkflowMethod","TripBooking bookTrip(TripCmd cmd) {","  flight.book(...);","  if (cmd.hotelRequired) hotel.book(...);","  if (cmd.carRequired) car.book(...);","  // 어느 하나 실패 → 다 보상","}","```","복잡한 분기 + 보상 다양 → Orchestration 압승","","## 실전 권장","- 회사 전체에 1~2개 Saga orchestrator","- 단순 흐름은 Choreography 로 계속","- \"흐름이 핵심 비즈니스\" 일 때만 Orchestration","","## 공통 주의사항","- **보상은 idempotent** — 같은 보상 2번 와도 안전","- **순환 의존 금지** — A → B → A → ... 무한 루프","- **분산 trace 필수** — saga id 모든 메시지에 포함","- **타임아웃** — 무한 대기 saga 방지","- **수동 개입 경로** — 자동 보상 실패 시 admin 알림","","## 도구 사실상 표준","- 단순: Spring + Kafka (Choreography)","- 복잡: Temporal (Go/Java/TS/Python 등)","- AWS: Step Functions (매니지드)","- 엔터프라이즈: Camunda BPMN","","## 결론","> 2PC 는 잊자. Saga 가 MSA 의 트랜잭션 방법.","> 단순/복잡 흐름에 따라 Choreography vs Orchestration 선택.","> 보상이 비즈니스 의미를 가진다는 점이 핵심."],
+  };
+
+  // 세계 좌표
+  const SY = -150, SW = 60;
+  const SV = [['order', 0], ['inventory', 150], ['payment', 300], ['shipping', 450]];
+  const CX = SV.map(([, x]) => x + SW / 2);
+  const FY = SY + SW;                                     // 서비스 앞면
+  const DY = -40, DR = 22, DH = 36;                       // 전용 DB
+  const TY = 4, TW = 40, TD = 24;                         // 단계 칸 T1~T4
+  const BUS = { x: -40, y: 70, w: 560, d: 30, h: 8 };     // Kafka 판
+  const BL = BUS.y + BUS.d / 2;
+  const LX = CX.map((x) => x + 30);                        // 이벤트가 내려가는 줄(DB 옆)
+  const CO = { x: 205, y: 40, w: 50, d: 50, h: 36 };      // 2PC coordinator
+  const OR = { x: 196, y: -300, w: 64, d: 64, h: 50 };    // Temporal 워크플로 (서비스 뒤)
+  const ORF = OR.y + OR.d;                                 // 워크플로 앞면
+  const STK = { h: 18 };                                  // 보상 판 한 장 두께
+  const rim = (c, r, p) => { const dx = p[0] - c[0], dy = p[1] - c[1], l = Math.hypot(dx, dy) || 1; return [c[0] + (dx / l) * r, c[1] + (dy / l) * r]; };
+  const R = {
+    co: (i) => { const e = rim([CX[i], DY], DR, [CO.x + 25, CO.y + 25]); return [[CO.x + 25, CO.y + 25, 20], [e[0], e[1], 20]]; },
+    coBack: (i) => { const e = rim([CX[i], DY], DR, [CO.x + 25, CO.y + 25]); return [[e[0], e[1], 20], [CO.x + 25, CO.y + 25, 20]]; },
+    // i 서비스에서 j 서비스로 Kafka 판을 거쳐 가는 이벤트
+    ev: (i, j) => [[LX[i], FY, 12], [LX[i], BUS.y, BUS.h], [LX[i], BL, BUS.h + 2], [LX[j], BL, BUS.h + 2], [LX[j], BUS.y, BUS.h], [LX[j], FY, 12]],
+    cmd: (i) => [[OR.x + 32, ORF, 26], [OR.x + 32, -230, 26], [CX[i], -230, 30], [CX[i], SY, 30]],
+    back: (i) => [[CX[i], SY, 30], [CX[i], -230, 30], [OR.x + 32, -230, 26], [OR.x + 32, ORF, 26]],
+    own: (i) => [[CX[i], FY, 16], [CX[i], DY - DR, 18]],
+  };
+
+  const TPC = { way: '2PC', cons: '즉시 (분산 ACID)', lock: 'prepare~commit 내내' };
+  const SAGA = { way: 'Saga', cons: '결과적 일관성', lock: '단계마다 로컬 TX' };
+  const CHO = { way: 'Choreography', cons: '결과적 일관성', lock: '단계마다 로컬 TX' };
+  const ORC = { way: 'Orchestration', cons: '결과적 일관성', lock: '단계마다 로컬 TX' };
+  const SVCS = ['s0', 's1', 's2', 's3', 'd0', 'd1', 'd2', 'd3', 'ownLinks'];
+  const STEPS = [...SVCS, 'tiles'];
+  const CHOR = [...STEPS, 'bus', 'evLinks'];
+  const ORCH = [...STEPS, 'wf', 'cmdLinks'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Microservices', topicId: 'microservices', part: 'Part Ⅲ. 데이터 패턴', id: 'III-1-2', kick: 'Part Ⅲ. 데이터 패턴 · 챕터 2 / 4',
+      title: 'Saga (Choreo vs Orchestra)', sub: 'DB가 갈라진 뒤, 여러 서비스에 걸친 작업을 끝까지 맞추는 법.',
+      chips: ['중급'], back: '../index.html', old: '../part3/III-1-2.html', next: './III-2-1.html',
+    },
+    hud: [
+      { k: 'way', label: '방식' },
+      { k: 'cons', label: '일관성' },
+      { k: 'lock', label: '락을 쥐는 구간', tone: (v) => (/내내/.test(v) ? 'bad' : /로컬/.test(v) ? 'good' : '') },
+    ],
+    init: TPC,
+    viewBox: [-290, -190, 940, 508],
+    boardPos: 'tl',
+    resetRun: true,
+    legend: [['#c2d5f7', '서비스'], ['#d9ccf4', 'DB'], ['#fde0a8', '명령 · 이벤트'], ['#c5e9b7', '단계 성공'], ['#a3e1d5', '보상'], ['#f8bdbd', '실패']],
+    code: CODE,
+    learn: [['2PC가 MSA에 맞지 않는 이유', 1], ['T와 C: 로컬 트랜잭션과 멱등 보상', 4], ['Choreography: 이벤트 체인', 6], ['Orchestration과 고르는 기준', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const lg = (id) => node(id, el('g', { class: 'n' }, L.link));
+
+      // 연결선
+      const ol = lg('ownLinks');
+      SV.forEach((_, i) => link(ol, [[CX[i], FY], [CX[i], DY - DR]]));
+      const cl = lg('coLinks');
+      [0, 1, 2].forEach((i) => { const p = R.co(i); link(cl, [p[0], p[1]], 'dash'); });
+      const evl = lg('evLinks');
+      LX.forEach((x) => link(evl, [[x, FY], [x, BUS.y]], 'soft'));
+      const cml = lg('cmdLinks');
+      SV.forEach((_, i) => link(cml, R.cmd(i).map((p) => [p[0], p[1]]), 'soft'));
+
+      // 바닥 고리
+      spot('co', [CO.x + 25, CO.y + 25], 48); spot('wf', [OR.x + 32, OR.y + 32], 56); spot('bus', [240, BL], 160);
+      SV.forEach((_, i) => spot('t' + i, [CX[i], TY + TD / 2], 34));
+      spot('d0', [CX[0], DY], 40); spot('d1', [CX[1], DY], 40);
+
+      // 서비스와 DB
+      const svcs = SV.map(([nm, x], i) => {
+        const g = node('s' + i, server(L.node, { x, y: SY, w: SW, d: SW, h: SW, tone: 'app' }));
+        faceText(g, { at: [x + 5, SY + SW, 14], face: 'left', text: nm, size: 11, fit: SW - 10 });
+        return g;
+      });
+      const dbs = ['order_db', 'inventory_db', 'payment_db', 'shipping_db'].map((nm, i) => {
+        const g = node('d' + i, cyl(L.node, { x: CX[i], y: DY, r: DR, h: DH, tone: 'db', bands: [0.5] }));
+        return g;
+      });
+
+      // 단계 칸 T1~T4 (바닥)
+      const tiles = node('tiles', el('g', { class: 'n' }, L.floor));
+      const tl = SV.map((_, i) => {
+        const b = box(tiles, { x: CX[i] - TW / 2, y: TY, w: TW, d: TD, h: 6, tone: 'mute', noShadow: true });
+        b._t = ISO.label(tiles, { at: [CX[i], TY + TD / 2, 6], text: 'T' + (i + 1), cls: 'halo mono', size: 12, dy: 4 });
+        return b;
+      });
+
+      // 2PC coordinator 와 자물쇠
+      const co = node('co', server(L.node, { ...CO, tone: 'mute' }));
+      faceText(co, { at: [CO.x + 4, CO.y + CO.d, 12], face: 'left', text: 'coord', size: 11, fit: CO.w - 8 });
+      const locks = node('locks', el('g', { class: 'n' }, L.node));
+      [0, 1, 2].forEach((i) => {
+        box(locks, { x: CX[i] - 6, y: DY - 4, w: 12, d: 8, h: 10, z: DH, tone: 'user', noShadow: true });
+        const [sx, sy] = ISO.P(CX[i], DY, DH + 10);
+        el('path', { class: 'link', d: `M${(sx - 4).toFixed(1)},${(sy + 1).toFixed(1)} v-5 a4,4 0 0 1 8,0 v5` }, locks);
+      });
+
+      // Kafka 판
+      const bus = node('bus', box(L.floor, { ...BUS, tone: 'dark' }));
+      faceText(bus, { at: [BUS.x + 12, BUS.y + BUS.d, 1], face: 'left', text: 'Kafka', size: 11, cls: 'light' });
+
+      // Temporal 워크플로 + 보상 판 세 장
+      const wf = node('wf', el('g', { class: 'n' }, L.node));
+      const wfBox = server(wf, { ...OR, tone: 'mute' });
+      faceText(wf, { at: [OR.x + 5, OR.y + OR.d, 16], face: 'left', text: 'Temporal', size: 11, fit: OR.w - 10 });
+      const stack = ['restore', 'refund', 'cancel'].map((nm, k) => {
+        const b = box(wf, { x: OR.x + 6, y: OR.y + 6, w: OR.w - 12, d: OR.d - 12, h: STK.h - 2, z: OR.h + k * STK.h, tone: 'cache', noShadow: true });
+        b._t = faceText(wf, { at: [OR.x + 10, OR.y + OR.d - 6, OR.h + k * STK.h + 1], face: 'left', text: nm, size: 11, fit: OR.w - 20 });
+        return b;
+      });
+      const showStack = (n) => stack.forEach((b, k) => { b.classList.toggle('off', k >= n); b._t.classList.toggle('off', k >= n); });
+
+      // 꼬리표
+      tag('tPrep', { at: [CO.x, CO.y + CO.d, 20], text: '1) prepare: 준비됐어?', dx: -100, dy: 40, tone: 'mono' });
+      tag('tCommit', { at: [CO.x + CO.w, CO.y + CO.d, 20], text: '2) 다 OK → commit', dx: 60, dy: 50, tone: 'mono' });
+      tag('tLock', { at: [CX[0], DY, DH + 10], text: 'OK 하는 순간 락', dx: 50, dy: 80, tone: 'bad' });
+      tag('tAvail', { at: [CO.x + CO.w, CO.y + CO.d, 20], text: '99.9% × 5개 = 99.5%', dx: 60, dy: 50, tone: 'bad mono' });
+      tag('tDoubt', { at: [CO.x, CO.y + CO.d, 20], text: 'coordinator 다운 → in-doubt', dx: -100, dy: 40, tone: 'bad' });
+      tag('tPair', { at: [CX[0] - TW / 2, TY + TD, 3], text: 'T 하나에 C 하나', dx: -80, dy: 40, hand: true, tone: 'brand' });
+      tag('tRev', { at: [CX[1], TY + TD, 3], text: 'C2 → C1 역순', dx: -30, dy: 70, tone: 'brand mono' });
+      tag('tT3', { at: [CX[2], TY + TD, 3], text: 'T3 결제 실패', dx: 40, dy: 60, tone: 'bad' });
+      tag('tLocal', { at: [CX[0], SY, SW], text: '@Transactional = order_db 안에서만', dx: 110, dy: -50, tone: 'mono' });
+      tag('tCancel', { at: [CX[0], TY + TD, 3], text: 'DELETE 아님 → order.cancel()', dx: -60, dy: 60, tone: 'brand' });
+      tag('tSaga', { at: [CX[1] - DR, DY, 20], text: 'compensationLog: saga-7 (예시)', dx: -130, dy: 10, tone: 'mono' });
+      tag('tSkip', { at: [CX[1], TY + TD, 3], text: '두 번째 보상 → skip', dx: -40, dy: 70, tone: 'brand' });
+      tag('tEvt', { at: [LX[0], BL + 15, BUS.h], text: 'OrderCreated', dx: -60, dy: 50, tone: 'mono' });
+      tag('tNoCall', { at: [CX[0], SY, SW], text: '다음 서비스를 부르지 않는다', dx: 90, dy: -50, tone: 'brand' });
+      tag('tFailEv', { at: [CX[2], TY + TD, 3], text: 'PaymentFailed', dx: 40, dy: 70, tone: 'bad mono' });
+      tag('tComp', { at: [CX[1], TY + TD, 3], text: 'InventoryCompensator', dx: -60, dy: 80, tone: 'brand mono' });
+      tag('tWf', { at: [OR.x, OR.y + OR.d, 30], text: '@WorkflowInterface · 흐름 한 곳', dx: -110, dy: 10, tone: 'mono' });
+      tag('tOpt', { at: [OR.x + OR.w, OR.y + 30, 30], text: 'activity stub · StartToClose 30s', dx: -10, dy: -70, tone: 'mono' });
+      tag('tAdd', { at: [OR.x, OR.y + OR.d, OR.h + 30], text: 'addCompensation() 쌓기', dx: -120, dy: -10, tone: 'brand' });
+      tag('tPop', { at: [OR.x, OR.y + OR.d, OR.h + 20], text: 'compensate(): 위에서부터', dx: -120, dy: -10, tone: 'brand' });
+      tag('tShipX', { at: [CX[3], TY + TD, 3], text: 'ship.prepare() 실패', dx: 80, dy: 24, tone: 'bad' });
+      tag('tFan', { at: [LX[0], BL + 15, BUS.h], text: '이벤트 하나 → 구독자 셋 (fan-out)', dx: -40, dy: 60, tone: 'brand' });
+      tag('tBranch', { at: [OR.x + OR.w, OR.y + 30, 30], text: 'if (hotelRequired) …', dx: 80, dy: -30, tone: 'mono' });
+      tag('tId', { at: [LX[0], BL + 15, BUS.h], text: '모든 메시지에 saga id', dx: -40, dy: 60, tone: 'mono' });
+
+      // 흐름
+      SV.forEach((_, i) => { FLOW['own' + i] = { path: R.own(i), rate: 0.5, speed: 80, tone: 'user', back: true, backTone: 'ok' }; });
+      Object.assign(FLOW, {
+        evChain: { path: [...R.ev(0, 1), ...R.ev(1, 2).slice(1), ...R.ev(2, 3).slice(1)], rate: 0.35, speed: 170, tone: 'user', front: false },
+        fan1: { path: R.ev(0, 1), rate: 0.6, speed: 170, tone: 'user' },
+        fan2: { path: R.ev(0, 2), rate: 0.6, speed: 170, tone: 'user' },
+        fan3: { path: R.ev(0, 3), rate: 0.6, speed: 170, tone: 'user' },
+        cmds: { path: R.cmd(1), rate: 0.6, speed: 170, tone: 'user', back: true, backTone: 'ok' },
+      });
+
+      const setTile = (i, tone, text) => { paint(tl[i], tone); tl[i]._t._say(text || 'T' + (i + 1)); };
+      return {
+        svcs, dbs, tl, co, wfBox, stack, setTile, showStack,
+        enter(s) {
+          svcs.forEach((g) => paint(g, 'app')); dbs.forEach((g) => paint(g, 'db')); paint(co, 'mute');
+          SV.forEach((_, i) => setTile(i, 'mute'));
+          const m = s.my || {};
+          (m.tiles || []).forEach((t, i) => t && setTile(i, t[0], t[1]));
+          showStack(m.stack || 0);
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '2PC', title: '여러 DB를 한 번에 묶는 고전, 2PC',
+        body: ['2-Phase Commit은 coordinator가 참여 DB 모두에 "commit할 준비 됐어?"(prepare)를 묻고, 모두 OK면 두 번째 라운드로 commit을 지시합니다. Java에서는 JTA·XA로 씁니다.', '대답한 DB는 그 순간부터 <b>락을 쥐고</b> commit을 기다립니다. 참고로 PostgreSQL은 max_prepared_transactions 기본값이 0이라 2PC를 쓰려면 따로 켜야 합니다.'],
+        code: ['2pc-problem.md', 5, 19, [6, 7, 9, 12, 13, 19]],
+        v: TPC, show: [...SVCS, 'co', 'coLinks'], tags: ['tPrep', 'tCommit', 'tLock'], spot: 'co', flows: [], my: {},
+        board: { h: '두 라운드', l: 'Phase 1  prepare → OK / 거부\n         (이때부터 <span class="bad">락</span>)\nPhase 2  commit  → 실제 반영\n→ 왕복이 두 배' },
+        run: async (api) => {
+          const { dbs } = api.scene;
+          api.node('locks', false); api.hide('tLock'); api.hide('tCommit');
+          await api.wait(500);
+          await Promise.all([0, 1, 2].map((i) => api.shoot({ path: R.co(i), tone: 'user', speed: 160 }))); if (!api.alive()) return;
+          await Promise.all([0, 1, 2].map((i) => api.shoot({ path: R.coBack(i), tone: 'ok', speed: 160 }))); if (!api.alive()) return;
+          api.node('locks', true); api.show('tLock');
+          await api.wait(900); if (!api.alive()) return;
+          await Promise.all([0, 1, 2].map((i) => api.shoot({ path: R.co(i), tone: 'ok', speed: 160 }))); if (!api.alive()) return;
+          dbs.slice(0, 3).forEach((d) => ISO.paint(d, 'ok')); api.node('locks', false); api.show('tCommit');
+        } },
+      { g: '문제', nm: '2PC의 한계', title: '락은 길고, coordinator가 죽으면 멈춘다',
+        body: ['prepare부터 commit까지 모든 DB가 락을 쥐니 한 사용자의 트랜잭션이 다른 사용자를 막습니다. 참여 DB가 늘면 가용성은 곱해집니다. 99.9%짜리 DB 다섯 개면 전체는 약 99.5%입니다.', 'coordinator가 prepare 뒤에 죽으면 DB들은 락을 쥔 채 <b>in-doubt</b>로 남고, commit할지 rollback할지 사람이 정해야 합니다. 네트워크를 건너는 순간 비용을 감당하기 어렵습니다.'],
+        call: ['핵심', '2PC는 가용성을 트랜잭션과 맞바꿉니다. MSA가 원하는 방향과 반대입니다.'],
+        code: ['2pc-problem.md', 21, 52, [24, 29, 33, 34, 35, 43, 47]],
+        v: TPC, show: [...SVCS, 'co', 'coLinks', 'locks'], tags: ['tAvail', 'tDoubt'], spot: 'co', flows: [], my: {},
+        board: { h: '실무 문제', l: '1) 락 구간 = 동시성 폭락\n2) 가용성 곱셈\n3) coordinator = <span class="bad">단일 장애점</span>\n4) timeout 뒤 정답 없는 결정\n5) hop × 2 × N' },
+        run: async (api) => {
+          const { co } = api.scene;
+          api.hide('tDoubt');
+          await api.wait(1200); if (!api.alive()) return;
+          ISO.paint(co, 'bad'); api.burst([CO.x + 25, CO.y + 25, CO.h]); api.show('tDoubt');
+        } },
+      { g: '원리', nm: 'T와 C', title: 'Saga: 단계마다 되돌리는 짝을 둔다',
+        body: ['Saga(1987년 논문)는 큰 트랜잭션을 로컬 트랜잭션 T1~T4로 쪼개고, 각 T에 그것을 취소하는 <b>보상 C</b>를 짝지어 둡니다.', 'T3 결제가 실패하면 이미 끝난 T2, T1을 C2 → C1 순서로 되돌립니다. 보상은 반드시 진행의 역순입니다. 원자성(A)은 포기하고, 각 단계는 자기 DB에서 ACID를 지킵니다.'],
+        code: ['saga-compensation.java', 3, 14, [4, 5, 6, 7, 13, 14]],
+        v: SAGA, show: STEPS, tags: ['tPair', 'tT3', 'tRev'], spot: null, flows: [], my: {},
+        board: { h: 'T ↔ C', l: 'T1 order 생성   ↔ C1 취소\nT2 재고 차감    ↔ C2 복구\nT3 결제 청구    ↔ C3 환불\nT4 배송 준비    ↔ C4 취소' },
+        run: async (api) => {
+          const { setTile } = api.scene;
+          ['tT3', 'tRev'].forEach((t) => api.hide(t));
+          for (let i = 0; i < 2; i++) {
+            await api.wait(500); if (!api.alive()) return;
+            await api.shoot({ path: R.own(i), tone: 'user', speed: 110 }); if (!api.alive()) return;
+            setTile(i, 'ok');
+          }
+          await api.wait(500); if (!api.alive()) return;
+          await api.shoot({ path: R.own(2), tone: 'user', speed: 110 }); if (!api.alive()) return;
+          setTile(2, 'bad'); api.burst([CX[2], TY + 12, 6]); api.show('tT3');
+          for (const i of [1, 0]) {
+            await api.wait(700); if (!api.alive()) return;
+            setTile(i, 'cache', 'C' + (i + 1)); api.burst([CX[i], TY + 12, 6], 'ok');
+          }
+          api.show('tRev');
+        } },
+      { g: '원리', nm: '로컬 ACID · 업무 보상', title: '보상은 undo가 아니라 "취소"라는 업무 동작',
+        body: ['T1 createOrder는 order_db 안에서만 @Transactional입니다. 다른 서비스의 DB는 건드리지 않으니 락 구간이 짧습니다.', 'C1 cancelOrder는 행을 지우지 않고 order.cancel()로 <b>상태를 바꿉니다</b>. 주문이 만들어졌다가 취소됐다는 이력이 남습니다. 결제라면 환불, 배송이라면 배송 취소처럼 비즈니스 의미가 있는 동작입니다.'],
+        code: ['saga-compensation.java', 16, 31, [19, 20, 22, 26, 28]],
+        v: SAGA, show: STEPS, tags: ['tLocal', 'tCancel'], spot: 't0', flows: ['own0'], my: { tiles: [['cache', 'C1']] },
+        board: { h: 'order_db 의 주문', l: 'id 1001  status <span class="hi">CREATED</span>\n   ↓ cancelOrder()\nid 1001  status <span class="ok">CANCELLED</span>\n→ 행은 그대로, 이력이 남음' } },
+      { g: '주의', nm: '멱등 보상', title: '같은 보상이 두 번 와도 한 번만',
+        body: ['보상 메시지는 재전송될 수 있습니다. restoreStock은 먼저 compensationLog에 <b>같은 sagaId</b>가 있는지 보고, 처음일 때만 재고를 늘린 뒤 기록합니다. 막지 않으면 재고가 두 번 늘어납니다.', '정리하면 Saga의 뼈대는 넷입니다. 로컬 ACID, 멱등 보상, 업무적 보상, 그리고 진행 상태를 어딘가에 기록하기.'],
+        call: ['주의', '재고 증가와 compensationLog 기록이 같은 로컬 트랜잭션 안에 있어야 멱등이 지켜집니다.'],
+        code: ['saga-compensation.java', 33, 53, [38, 41, 43, 44, 49, 50, 51, 53]],
+        v: SAGA, show: STEPS, tags: ['tSaga', 'tSkip'], spot: 'd1', flows: [], my: { tiles: [null, ['cache', 'C2']] },
+        board: { h: 'restoreStock(saga-7) 두 번', l: '1번째  log 없음 → stock +1\n       log 에 saga-7 저장\n2번째  log 있음 → <span class="ok">return</span>\n→ 재고는 한 번만 늘어남' },
+        run: async (api) => {
+          api.hide('tSkip');
+          await api.wait(600);
+          await api.shoot({ path: R.own(1), tone: 'cache', speed: 100 }); if (!api.alive()) return;
+          api.burst([CX[1], DY, DH], 'ok');
+          await api.wait(800); if (!api.alive()) return;
+          await api.shoot({ path: R.own(1), tone: 'cache', speed: 100 }); if (!api.alive()) return;
+          api.burst([CX[1], DY, DH], 'warn'); api.show('tSkip');
+        } },
+      { g: '해법', nm: 'Choreography', title: '방식 1. 이벤트를 던지면 다음 서비스가 받는다',
+        body: ['조정자 없이 이벤트 체인으로 흐릅니다. order는 주문을 저장하고 OrderCreated만 발행합니다. 누가 받는지 모릅니다. inventory가 구독해 재고를 잡고 StockReserved를, payment가 받아 결제한 뒤 PaymentCompleted를 냅니다.', '재고가 없으면 예외를 삼키지 않고 <b>StockReservationFailed</b>를 발행합니다. 실패 이벤트가 있어야 누군가 보상을 시작합니다. 단, 저장과 발행을 따로 하면 이중 쓰기 문제가 남습니다(III-2-1).'],
+        code: ['choreography-saga.java', 3, 46, [9, 10, 19, 22, 23, 26, 35, 39, 42]],
+        v: CHO, show: CHOR, tags: ['tEvt', 'tNoCall'], spot: 'bus', flows: [], my: {},
+        board: { h: '구독 → 처리 → 발행', l: 'order      → OrderCreated\ninventory  → StockReserved\n             (없으면 …Failed)\npayment    → PaymentCompleted\n             (실패면 PaymentFailed)' },
+        run: async (api) => {
+          const { setTile } = api.scene;
+          const names = ['OrderCreated', 'StockReserved', 'PaymentCompleted'];
+          await api.wait(300);
+          setTile(0, 'ok');
+          for (let i = 0; i < 3; i++) {
+            api.say('tEvt', names[i]);
+            await api.shoot({ path: R.ev(i, i + 1), tone: 'user', speed: 220 }); if (!api.alive()) return;
+            setTile(i + 1, 'ok'); api.burst([CX[i + 1], TY + 12, 6], 'ok');
+          }
+        } },
+      { g: '결과', nm: '실패도 이벤트', title: '보상도 그냥 또 하나의 구독자',
+        body: ['결제가 실패하면 payment는 PaymentFailed를 발행합니다. InventoryCompensator가 이를 구독해 재고를 되돌리고 StockRestored를 내고, order도 같은 이벤트를 받아 order.cancel()을 합니다.', '새 단계를 붙이려면 구독자만 늘리면 되니 결합이 낮습니다. 하지만 전체 흐름은 <b>어디에도 적혀 있지 않습니다</b>. 분기가 try/catch 안에 흩어져 있어 흐름이 길어지면 추적이 어렵고 순환 의존 위험도 생깁니다.'],
+        code: ['choreography-saga.java', 32, 61, [41, 42, 51, 53, 54, 58, 60, 61]],
+        v: CHO, show: CHOR, tags: ['tFailEv', 'tComp'], spot: 'bus', flows: [], my: { tiles: [['ok'], ['ok']] },
+        board: { h: 'PaymentFailed 를 듣는 쪽', l: 'inventory → restoreStock()\n            → StockRestored\norder     → order.cancel()\n→ 흐름 전체는 <span class="bad">코드에 흩어짐</span>' },
+        run: async (api) => {
+          const { setTile } = api.scene;
+          ['tFailEv', 'tComp'].forEach((t) => api.hide(t));
+          await api.wait(400);
+          await api.shoot({ path: R.ev(1, 2), tone: 'user', speed: 220 }); if (!api.alive()) return;
+          setTile(2, 'bad'); api.burst([CX[2], TY + 12, 6]); api.show('tFailEv');
+          await api.wait(400); if (!api.alive()) return;
+          api.shoot({ path: R.ev(2, 0), tone: 'bad', speed: 220 });
+          await api.shoot({ path: R.ev(2, 1), tone: 'bad', speed: 220 }); if (!api.alive()) return;
+          setTile(1, 'cache', 'C2'); api.show('tComp');
+          await api.wait(500); if (!api.alive()) return;
+          setTile(0, 'cache', 'C1');
+        } },
+      { g: '해법', nm: 'Orchestration', title: '방식 2. 조정자가 순서를 지휘한다',
+        body: ['Orchestration은 조정자가 "재고 차감해 → 결제해 → 실패면 재고 복구해"를 직접 지시합니다. Temporal에서는 @WorkflowInterface로 이 흐름 전체에 이름을 붙이고, 재고·결제·배송을 <b>activity stub</b>으로 잡아 둡니다.', '실제 호출은 워커가 하고, 재시도와 타임아웃은 Temporal이 맡습니다. activity에는 StartToClose나 ScheduleToClose 타임아웃 중 하나를 꼭 줘야 합니다.'],
+        code: ['temporal-saga.java', 3, 18, [4, 6, 11, 12, 14, 16, 18]],
+        v: ORC, show: ORCH, tags: ['tWf', 'tOpt'], spot: 'wf', flows: ['cmds'], my: { stack: 0 },
+        board: { h: 'activity 는 일, 워크플로는 순서', l: 'inv   InventoryActivities\npay   PaymentActivities\nship  ShippingActivities\nOPTS  StartToClose 30s' } },
+      { g: '해법', nm: '실행 후 등록', title: '한 단계 끝날 때마다 보상을 쌓는다',
+        body: ['new Saga()로 보상 목록을 만듭니다. 재고를 차감하자마자 그 되돌리기(restore)를 <b>addCompensation</b>으로 등록하고, 결제 뒤에는 refund, 배송 준비 뒤에는 cancel을 쌓습니다.', '보상 목록을 코드가 직접 들고 있다는 점이 Choreography와 다릅니다. 등록한 순서가 그대로 보상의 역순 실행 순서가 됩니다.'],
+        code: ['temporal-saga.java', 20, 40, [23, 27, 28, 32, 33, 37, 38]],
+        v: ORC, show: ORCH, tags: ['tAdd'], spot: 'wf', flows: [], my: { stack: 0 },
+        board: { h: '쌓이는 보상', l: 'inv.reserve()   → + restore\npay.charge()    → + refund\nship.prepare()  → + cancel\n→ 3장 (아래부터)' },
+        run: async (api) => {
+          const { setTile, showStack } = api.scene;
+          await api.wait(400);
+          for (let i = 1; i <= 3; i++) {
+            await api.shoot({ path: R.cmd(i), tone: 'user', speed: 260 }); if (!api.alive()) return;
+            setTile(i, 'ok');
+            await api.shoot({ path: R.back(i), tone: 'ok', speed: 260 }); if (!api.alive()) return;
+            showStack(i);
+          }
+        } },
+      { g: '결과', nm: 'compensate()', title: '실패하면 등록된 보상만 거꾸로',
+        body: ['배송 준비가 실패하면 ActivityFailure를 잡아 saga.compensate()를 부릅니다. 그때까지 등록된 보상만 위에서부터 꺼내 실행하니 <b>refund → restore</b> 두 개입니다.', '흐름이 워크플로 한 곳에 모여 있어 시각화와 디버깅이 쉽고, 영속 상태와 버전 관리 덕에 진행 중인 saga도 안전합니다. 대신 도구를 배워야 하고, orchestrator 자체를 다중화해야 합니다.'],
+        code: ['temporal-saga.java', 42, 64, [42, 44, 51, 52, 58, 61, 62, 63, 64]],
+        v: ORC, show: ORCH, tags: ['tPop', 'tShipX'], spot: 'wf', flows: [], my: { stack: 2, tiles: [null, ['ok'], ['ok']] },
+        board: { h: '등록된 보상 (역순)', l: '① pay.refund()\n② inv.restore()\nship.cancel 은 등록 전 → 실행 안 함' },
+        run: async (api) => {
+          const { setTile, showStack } = api.scene;
+          ['tShipX'].forEach((t) => api.hide(t));
+          await api.wait(400);
+          await api.shoot({ path: R.cmd(3), tone: 'user', speed: 260 }); if (!api.alive()) return;
+          setTile(3, 'bad'); api.burst([CX[3], TY + 12, 6]); api.show('tShipX');
+          for (const i of [2, 1]) {
+            await api.wait(700); if (!api.alive()) return;
+            showStack(i - 1);
+            await api.shoot({ path: R.cmd(i), tone: 'cache', speed: 260 }); if (!api.alive()) return;
+            setTile(i, 'cache', 'C' + (i + 1));
+          }
+        } },
+      { g: '정리', nm: '고르는 기준', title: '얕고 넓으면 이벤트, 깊고 갈라지면 조정자',
+        body: ['단계가 3개 이하로 단순하고, 이미 Kafka가 있고, 결합을 낮추는 게 우선이면 Choreography입니다. 회원가입 하나에 알림·통계·추천이 각자 붙는 <b>fan-out</b>이 대표 예입니다.', '단계가 5개 이상이고 분기가 많거나, 흐름이 감사 대상이거나, 수 시간~수일 이어지면 Orchestration입니다. 항공은 필수이고 호텔·렌트카는 조건부인 예약처럼 if가 들어가면 흐름은 한 곳에 있어야 읽힙니다.'],
+        code: ['saga-decision.md', 3, 38, [4, 6, 15, 18, 21, 28, 29, 33]],
+        v: { way: '둘 다 (도메인별)', cons: '결과적 일관성', lock: '단계마다 로컬 TX' }, show: [...CHOR, 'wf', 'cmdLinks'], tags: ['tFan', 'tBranch'], spot: null, flows: ['fan1', 'fan2', 'fan3'], my: { stack: 0 },
+        board: { h: '고르는 기준', l: 'Choreo  ≤3단계 · 분기 적음\n        결합 낮음 · 흐름 흩어짐\nOrches  5+단계 · 분기 많음\n        흐름 한 곳 · 도구 의존' } },
+      { g: '정리', nm: '공통 주의 · 도구', title: '어느 쪽이든 지켜야 할 다섯 가지',
+        body: ['보상은 멱등하게, 순환 의존은 금지, saga id는 <b>모든 메시지</b>에 실어 추적합니다. 무한 대기하지 않게 타임아웃을 두고, 자동 보상마저 실패할 때를 위해 사람에게 알리는 경로를 만듭니다.', '도구는 단순하면 Spring + Kafka, 복잡하면 Temporal, AWS라면 Step Functions, BPMN이 필요하면 Camunda를 씁니다. 실무에서는 두 방식을 도메인마다 골라 씁니다.'],
+        call: ['정리', '2PC 대신 Saga. 보상이 비즈니스 의미를 가진다는 점이 핵심입니다.'],
+        code: ['saga-decision.md', 40, 56, [41, 42, 43, 44, 45, 48, 49, 50, 51]],
+        v: { way: '둘 다 (도메인별)', cons: '결과적 일관성', lock: '단계마다 로컬 TX' }, show: [...CHOR, 'wf', 'cmdLinks'], tags: ['tId'], spot: 'bus', flows: ['evChain', 'cmds'], my: { stack: 0 },
+        board: { h: '공통 주의', l: '1) 보상은 idempotent\n2) 순환 의존 금지\n3) saga id 전파 (분산 trace)\n4) 타임아웃\n5) 수동 개입 경로 (admin 알림)' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

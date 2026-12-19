@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bidirectional Streaming — N↔N · gRPC</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* gRPC II-2-2. Bidirectional Streaming — 두 차선에 메시지가 동시에 흐르고, 양쪽 goroutine 이 Send·Recv 를 나눠 맡고, 방향별로 따로 닫힌다 */
+(() => {
+  const { el, box, server, panel, pawn, faceText, TONES } = ISO;
+
+  // 기존 챕터의 코드 (grpc/part2/II-2-2.html 에서. recap.proto 28·40줄만 고침)
+  const CODE = {
+    'streaming-patterns.proto': ["// Step 1. 4가지 RPC 패턴 — Bidi 는 마지막","","syntax = \"proto3\";","package chat.v1;","","service ChatService {","  // ① Unary            1 요청 → 1 응답","  rpc GetRoom(RoomReq) returns (Room);","","  // ② Server Streaming  1 요청 → N 응답","  rpc Watch(RoomReq) returns (stream Event);","","  // ③ Client Streaming  N 요청 → 1 응답","  rpc Upload(stream Chunk) returns (UploadResult);","","  // ④ Bidirectional     N 요청 ↔ N 응답  ← 이번 주제","  //    stream ... returns (stream ...) 양쪽 모두 stream","  rpc Chat(stream Msg) returns (stream Msg);","}","","// ─────────────────────────────────────────────","// 핵심: 양쪽 방향이 서로 독립적이다","// ─────────────────────────────────────────────","//","//   Client ──▶ Msg ──▶ Msg ──▶ Msg ──▶  (C→S 스트림)","//   Client ◀── Msg ◀── Msg ◀── Msg ◀──  (S→C 스트림)","//","//   · 두 화살표는 동시에, 각자 진행","//   · 클라가 다 보내길 서버가 기다릴 필요 없음","//   · 각 방향 내부: 보낸 순서대로 도착 (FIFO)","//   · 두 방향 사이: 순서 보장 없음 (독립)","","// ─────────────────────────────────────────────","// 어디에 쓰나 — 지속 연결 실시간 통신","// ─────────────────────────────────────────────","//","//   ① 실시간 채팅       : 서로 메시지를 계속 주고받음","//   ② 협업 편집(문서)   : 각자 편집 → 상대에게 브로드캐스트","//   ③ 멀티플레이 게임   : 입력 ↔ 상태 동기화","//   ④ 양방향 이벤트 동기: 구독 + 발행을 한 연결로","","message Msg {","  string user = 1;","  string text = 2;","  int64  sent_at = 3;","}"],
+    'chat.proto': ["// Step 2. Bidirectional Streaming .proto","","syntax = \"proto3\";","package chat.v1;","option go_package = \"example.com/chat/v1;chatv1\";","","service ChatService {","  // ⭐ 양쪽 모두 stream = 전이중(full-duplex)","  //    클라가 Msg 를 여러 개 보내고","  //    서버가 Msg 를 여러 개 되돌려 보낸다 (동시에)","  rpc Chat(stream Msg) returns (stream Msg);","}","","// 한 개의 채팅 메시지","message Msg {","  string room    = 1;  // 채팅방 ID","  string user    = 2;  // 보낸 사람","  string text    = 3;  // 내용","  int64  sent_at = 4;  // epoch millis","}","","// ─────────────────────────────────────────────","// 종료 규칙 — 방향별로 독립","// ─────────────────────────────────────────────","//","//   · 클라이언트 → 서버 방향 종료","//       클라가 CloseSend() 호출 → 서버 Recv 가 EOF","//       하지만 서버 → 클라 방향은 계속 살아있음","//","//   · 서버 → 클라이언트 방향 종료","//       서버 핸들러가 return → 스트림 전체 닫힘","//       마지막에 grpc-status 트레일러가 함께 도착","//","//   · 정상 종료 = 양쪽 모두 보낼 게 없을 때 조율"],
+    'server_chat.go': ["// Step 3. Go 서버 — 전이중 Chat 핸들러","package main","","import (","    \"io\"","    \"log\"","    \"net\"","    \"sync\"","    \"time\"","","    \"google.golang.org/grpc\"","    pb \"example.com/chat/v1\"",")","","type chatServer struct {","    pb.UnimplementedChatServiceServer","}","","// Chat 은 stream 하나로 Recv + Send 를 모두 한다.","func (s *chatServer) Chat(","    stream pb.ChatService_ChatServer,",") error {","    // 서버가 클라에게 보낼 메시지를 담는 채널","    out := make(chan *pb.Msg, 16)","    var wg sync.WaitGroup","","    // ── goroutine A: out 채널 → 클라이언트로 Send ──","    //    Recv 와 다른 goroutine 이라 동시 진행 OK","    wg.Add(1)","    go func() {","        defer wg.Done()","        for msg := range out {","            if err := stream.Send(msg); err != nil {","                log.Println(\"send 실패:\", err)","                return","            }","        }","    }()","","    // ── 메인 goroutine: 클라가 보낸 걸 계속 Recv ──","    for {","        in, err := stream.Recv()","        if err == io.EOF {","            // 클라가 CloseSend() → C→S 방향만 종료","            break","        }","        if err != nil {","            log.Println(\"recv 실패:\", err)","            break","        }","","        log.Printf(\"[%s] %s: %s\", in.Room, in.User, in.Text)","","        // 받은 메시지를 서버 시각 찍어 되돌린다 (echo/broadcast)","        out <- &pb.Msg{","            Room:   in.Room,","            User:   \"server\",","            Text:   \"echo: \" + in.Text,","            SentAt: time.Now().UnixMilli(),","        }","    }","","    // C→S 종료됨 → 더 보낼 게 없으니 out 닫고 Send goroutine 대기","    close(out)","    wg.Wait()","    return nil  // return 하면 S→C 방향도 닫힘","}","","func main() {","    lis, _ := net.Listen(\"tcp\", \":50051\")","    srv := grpc.NewServer()","    pb.RegisterChatServiceServer(srv, &chatServer{})","    log.Println(\"chat listening :50051\")","    srv.Serve(lis)","}"],
+    'client_chat.go': ["// Step 4. Go 클라이언트 — 전이중 Chat","package main","","import (","    \"context\"","    \"io\"","    \"log\"","    \"time\"","","    \"google.golang.org/grpc\"","    \"google.golang.org/grpc/credentials/insecure\"","    pb \"example.com/chat/v1\"",")","","func main() {","    conn, _ := grpc.NewClient(","        \"localhost:50051\",","        grpc.WithTransportCredentials(insecure.NewCredentials()),","    )","    defer conn.Close()","    client := pb.NewChatServiceClient(conn)","","    ctx, cancel := context.WithTimeout(context.Background(), time.Minute)","    defer cancel()","","    // 전이중 스트림 오픈","    stream, err := client.Chat(ctx)","    if err != nil { log.Fatal(err) }","","    // ── goroutine: 서버가 보내는 걸 계속 Recv ──","    done := make(chan struct{})","    go func() {","        for {","            in, err := stream.Recv()","            if err == io.EOF {","                // 서버가 S→C 방향을 닫음 → 대화 끝","                close(done)","                return","            }","            if err != nil {","                log.Println(\"recv 실패:\", err)","                close(done)","                return","            }","            log.Printf(\"◀ %s: %s\", in.User, in.Text)","        }","    }()","","    // ── 메인: 메시지를 여러 개 Send ──","    for _, text := range []string{\"hello\", \"how are you\", \"bye\"} {","        err := stream.Send(&pb.Msg{","            Room: \"room-1\", User: \"alice\", Text: text,","            SentAt: time.Now().UnixMilli(),","        })","        if err != nil { log.Fatal(err) }","        log.Printf(\"▶ alice: %s\", text)","        time.Sleep(300 * time.Millisecond)","    }","","    // 보낼 게 끝남 → C→S 방향만 닫는다","    // (서버는 여전히 남은 응답을 보낼 수 있음)","    stream.CloseSend()","","    // 서버가 S→C 를 닫을 때까지 기다림","    <-done","    log.Println(\"대화 종료\")","}","","// ─────────────────────────────────────────────","// Python 등가 (grpc.aio) — async for 로 대칭 처리","// ─────────────────────────────────────────────","//","//   async def chat(stub):","//       call = stub.Chat()","//       async def send():","//           for t in [\"hi\", \"bye\"]:","//               await call.write(chat_pb2.Msg(text=t))","//           await call.done_writing()   # = CloseSend","//       asyncio.create_task(send())","//       async for msg in call:          # = Recv 루프","//           print(\"recv:\", msg.text)"],
+    'recap.proto': ["// Step 5. Bidirectional Streaming 한 장 요약","","// ─────────────────────────────────────────────","// 4 패턴 비교","// ─────────────────────────────────────────────","//","//   Unary            :  Req         → Resp","//   Server Streaming :  Req         → stream Resp","//   Client Streaming :  stream Req  → Resp","//   Bidirectional    :  stream Req  ↔ stream Resp   ← 이번","","// ─────────────────────────────────────────────","// 전이중 실행 구조 (Go/Python 공통)","// ─────────────────────────────────────────────","//","//   [goroutine 1]  for { stream.Recv() }   ← 받기 루프","//   [goroutine 2]  for { stream.Send() }   ← 보내기 루프","//","//   · Recv 와 Send 를 다른 goroutine 에서 동시에 = 안전","//   · Recv 끼리 / Send 끼리 동시 호출 = 금지 (레이스)","","// ─────────────────────────────────────────────","// 종료 조율","// ─────────────────────────────────────────────","//","//   클라 CloseSend()  → C→S 만 닫힘 (서버 Recv EOF)","//   서버 return       → S→C 닫힘 (클라 Recv EOF)","//   양쪽 다 닫힘      → 스트림 완전 종료 (status 는 서버 return 때 도착)","","// ─────────────────────────────────────────────","// 3 대 함정","// ─────────────────────────────────────────────","//","//   ⚠ 같은 방향 동시 호출 금지","//     Send 를 두 goroutine 에서? → 데이터 레이스","//     보낼 소스는 채널 하나로 모아서 단일 Send","//","//   ⚠ 응답 스트림 끝까지 소진","//     CloseSend 후에도 Recv 로 EOF 까지 읽어야","//     리소스 누수/데드락 없음 (또는 ctx cancel 로 정리)","//","//   ⚠ HTTP/2 flow control","//     상대가 안 읽으면 Send 가 블로킹됨","//     느린 소비자 대비 버퍼/타임아웃 설계","","// 실무: 실시간 채팅 · 협업 편집 · 게임 · 이벤트 동기화"],
+  };
+
+  // 세계 좌표: 클라이언트(왼쪽 위) ⇄ 두 차선 ⇄ 서버(오른쪽 아래). 서버 뒤에 out 채널, 클라이언트 왼쪽에 대화 로그
+  const W0 = 40, W1 = 360, REQ_Y = -14, RES_Y = 14, WZ = 4;
+  const R = {
+    req: [[W0, REQ_Y, WZ], [W1, REQ_Y, WZ]],
+    res: [[W1, RES_Y, WZ], [W0, RES_Y, WZ]],
+  };
+  const IDLE = { sent: 0, recv: 0, cs: '—', sc: '—', out: 0, log: 0 };
+  const OPEN = { ...IDLE, cs: '열림', sc: '열림' };
+  const BASE = ['client', 'server', 'wire', 'laneCS', 'laneSC', 'screen'];
+  const GO = ['cgo', 'sgo', 'outq'];
+  const SV = [405, 0, 100], CL = [0, 0, 90];
+  const SCRIPT = ['▶ hello', '◀ hello', '▶ how are you', '◀ how are you', '▶ bye', '◀ bye'];
+  const LOGQ = []; // run 이 실제 도착 순서대로 채우는 로그. 비어 있으면 SCRIPT 를 보여 준다
+
+  // 대화 한 번: 클라이언트가 texts 를 차례로 Send, 서버는 받을 때마다 out 에 넣고 goroutine A 가 echo 를 Send.
+  // o.close !== false 면 다 보낸 뒤 CloseSend, echo 가 다 돌아오면 서버 return(trailers)
+  async function chat(api, o = {}) {
+    const texts = o.texts || ['hello', 'how are you', 'bye'];
+    let sent = 0, recv = 0, out = 0, lg = 0; const ps = [];
+    const log = (t) => { LOGQ.push(t); api.set({ log: ++lg }, 1); };
+    for (const t of texts) {
+      api.set({ sent: ++sent }, 100); log('▶ ' + t);
+      ps.push(api.shoot({ path: R.req, tone: 'user', speed: 240 }).then(async () => {
+        if (!api.alive()) return;
+        api.burst(SV, 'warn'); api.set({ out: ++out }, 100);
+        await api.wait(o.hold || 380); if (!api.alive()) return;
+        api.set({ out: --out }, 100);
+        await api.shoot({ path: R.res, tone: 'ok', speed: 240 }); if (!api.alive()) return;
+        api.set({ recv: ++recv }, 100); log('◀ ' + t);
+      }));
+      await api.wait(o.gap || 620); if (!api.alive()) return false;
+    }
+    if (o.close === false) { await Promise.all(ps); return api.alive(); }
+    const closing = api.shoot({ path: R.req, tone: 'dark', speed: 240 }).then(() => {
+      if (!api.alive()) return;
+      api.set({ cs: '닫힘 (EOF)' }, 1); api.dashed('laneCS', true); api.burst(SV, 'ok');
+    });
+    await Promise.all([...ps, closing]); if (!api.alive()) return false;
+    await api.wait(300); if (!api.alive()) return false;
+    await api.shoot({ path: R.res, tone: 'dark', speed: 260 }); if (!api.alive()) return false;
+    api.set({ sc: 'OK (0) · 닫힘' }, 1); api.dashed('laneSC', true); api.burst(CL, 'ok');
+    return api.alive();
+  }
+
+  ISO.Lesson({
+    meta: {
+      topic: 'gRPC', topicId: 'grpc', part: 'Part II. Streaming — 4가지 RPC 모드', id: 'II-2-2', kick: 'Part II. Streaming — 4가지 RPC 모드 · 챕터 4 / 4',
+      title: 'Bidirectional Streaming — N↔N', sub: '두 방향이 각자 흐르고, 각자 닫힌다.',
+      chips: ['중급'], back: '../index.html', old: '../part2/II-2-2.html', next: './III-1-1.html',
+    },
+    resetRun: true,
+    hud: [
+      { k: 'sent', label: '보낸 Msg (C→S)', fmt: 'int' },
+      { k: 'recv', label: '받은 Msg (S→C)', fmt: 'int' },
+      { k: 'cs', label: 'C→S 방향', tone: (v) => (v === '열림' ? 'good' : '') },
+      { k: 'sc', label: 'S→C 방향 · 상태', tone: (v) => (v === '열림' || /^OK/.test(v || '') ? 'good' : '') },
+    ],
+    init: IDLE,
+    viewBox: [-260, -185, 940, 450],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '클라이언트 → 서버 Msg'], ['#c5e9b7', '서버 → 클라이언트 Msg'], ['#2c313b', 'CloseSend · trailers'], ['#f8bdbd', '레이스 · 막힘']],
+    code: CODE,
+    learn: [['양쪽 stream과 서로 독립인 두 방향', 1], ['방향별로 따로 닫는 종료 규칙', 3], ['Send · Recv를 나눈 goroutine 구조', 4], ['같은 방향 동시 호출 등 세 가지 함정', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // HTTP/2 스트림 하나 위의 두 차선
+      node('wire', box(L.floor, { x: W0, y: -30, w: W1 - W0, d: 60, h: WZ, tone: 'mute' }));
+      node('laneCS', box(L.floor, { x: W0, y: -22, w: W1 - W0, d: 16, h: 1, z: WZ, tone: 'user', noShadow: true }));
+      node('laneSC', box(L.floor, { x: W0, y: 6, w: W1 - W0, d: 16, h: 1, z: WZ, tone: 'ok', noShadow: true }));
+
+      // 클라이언트 · 서버
+      const cl = node('client', server(L.node, { x: -40, y: -40, w: 80, d: 80, h: 90, tone: 'app' }));
+      const clT = faceText(L.node, { at: [-32, 40, 34], face: 'left', text: 'alice · Go', size: 12, fit: 66 });
+      node('server', server(L.node, { x: 360, y: -45, w: 90, d: 90, h: 100, tone: 'cache' }));
+      faceText(L.node, { at: [368, 45, 40], face: 'left', text: 'ChatService', size: 12, fit: 76 });
+
+      // 클라이언트 goroutine 둘: 메인 = Send, go func = Recv
+      const cg = node('cgo', el('g', { class: 'n' }, L.node));
+      pawn(cg, { x: -20, y: 62, tone: 'user' });
+      pawn(cg, { x: 25, y: 62, tone: 'ok' });
+      // 같은 방향(Send)을 부르는 두 번째 goroutine — 함정 단계에서만
+      node('race', pawn(L.node, { x: -50, y: 62, tone: 'bad' }));
+
+      // 서버 쪽: 메인 Recv goroutine → out 채널(cap 16, 4칸으로 줄여 그림) → goroutine A 가 Send
+      const sg = node('sgo', el('g', { class: 'n' }, L.node));
+      pawn(sg, { x: 392, y: -140, tone: 'user' });
+      pawn(sg, { x: 500, y: -96, tone: 'ok' });
+      const og = node('outq', el('g', { class: 'n' }, L.node));
+      box(og, { x: 404, y: -124, w: 88, d: 20, h: 3, tone: 'mute' });
+      const slots = [];
+      for (let i = 0; i < 4; i++) slots.push(box(og, { x: 408 + i * 21, y: -121, w: 17, d: 14, h: 9, z: 3, tone: 'mute', noShadow: true }));
+
+      // 클라이언트 대화 로그
+      const scr = node('screen', el('g', { class: 'n' }, L.node));
+      panel(scr, { x: -150, y: 70, w: 100, h: 104, plane: 'xz', tone: 'dark' });
+      const rows = [];
+      for (let k = 0; k < 6; k++) rows.push(faceText(scr, { at: [-144, 70, 86 - k * 16], face: 'left', text: '', size: 11, fit: 86, cls: 'light' }));
+
+      // .proto 판
+      const pg = node('proto', el('g', { class: 'n' }, L.node));
+      panel(pg, { x: 100, y: -160, w: 170, h: 104, plane: 'xz', tone: ['#fffbeb', '#fef3c7', '#fde68a'] });
+      [['service ChatService {', 84, ''], ['  rpc Chat(', 66, ''], ['    stream Msg)', 48, 'bad'], ['  returns (stream Msg);', 30, 'bad'], ['}', 12, '']]
+        .forEach(([t, z, c]) => faceText(pg, { at: [107, -160, z], face: 'left', text: t, size: 11, fit: 152, cls: c }));
+
+      // 바닥 강조 고리
+      spot('client', [0, 0], 70); spot('server', [405, 0], 76); spot('wire', [200, 0], 110);
+      spot('cgo', [2, 62], 44); spot('sgo', [448, -114], 70); spot('screen', [-100, 70], 60); spot('proto', [185, -160], 100);
+
+      // 꼬리표
+      tag('proto', { at: [185, -160, 104], text: 'chat.proto', dx: 0, dy: -26, tone: 'brand' });
+      tag('cs', { at: [120, REQ_Y, 4], text: 'C→S 스트림', dx: 60, dy: 110, tone: 'brand' });
+      tag('sc', { at: [280, RES_Y, 4], text: 'S→C 스트림', dx: -40, dy: 80, tone: 'brand' });
+      tag('client', { at: [-40, 40, 20], text: 'stream, _ := client.Chat(ctx)', dx: -40, dy: 70, tone: 'mono' });
+      tag('server', { at: [450, 0, 60], text: 'Chat(stream) error', dx: 70, dy: 50, tone: 'mono' });
+      tag('cSend', { at: [-20, 62, 20], text: '메인: Send', dx: -70, dy: 30 });
+      tag('cRecv', { at: [25, 62, 20], text: 'go: Recv 루프', dx: 60, dy: 50 });
+      tag('sRecv', { at: [392, -140, 20], text: '메인: Recv → out', dx: -60, dy: -50 });
+      tag('sSend', { at: [500, -96, 20], text: 'goroutine A: Send', dx: 60, dy: 20 });
+      tag('out', { at: [492, -114, 12], text: 'out (cap 16)', dx: 60, dy: -40, tone: 'mono' });
+      tag('closeSend', { at: [W0, REQ_Y, WZ], text: 'CloseSend()', dx: 110, dy: -50, tone: 'mono' });
+      tag('eof', { at: [360, 0, 60], text: 'Recv → io.EOF', dx: 90, dy: -200, tone: 'brand mono' });
+      tag('trailer', { at: [330, RES_Y, 4], text: 'return → trailers · status 0', dx: -30, dy: -170, tone: 'mono' });
+      tag('stillOpen', { at: [280, RES_Y, 4], text: 'S→C는 아직 열림', dx: 40, dy: 70, hand: true, tone: 'brand' });
+      tag('poll', { at: [405, 0, 100], text: '보낼 게 있어도 기다림', dx: 100, dy: -60, hand: true, tone: 'bad' });
+      tag('handle', { at: [0, 0, 90], text: '두 방향이 함께 열림', dx: 60, dy: -60, tone: 'mono' });
+      tag('screen', { at: [-100, 70, 104], text: '대화 로그 · ◀ = echo', dx: 10, dy: -30 });
+      tag('race', { at: [-50, 62, 20], text: 'Send 둘 → 레이스', dx: -50, dy: -70, hand: true, tone: 'bad' });
+      tag('full', { at: [448, -114, 12], text: 'out 가득 → Recv 루프 멈춤', dx: 80, dy: -70, tone: 'bad' });
+      tag('aio', { at: [0, -40, 90], text: 'call.write · done_writing()', dx: 90, dy: -20, tone: 'mono' });
+      tag('aiofor', { at: [-100, 70, 104], text: 'async for msg in call', dx: 10, dy: -30, tone: 'mono' });
+
+      // 상시 흐름: 두 차선이 서로 다른 박자로 동시에
+      Object.assign(FLOW, {
+        cs: { path: R.req, rate: 1.6, speed: 230, tone: 'user' },
+        sc: { path: R.res, rate: 1.2, speed: 250, tone: 'ok', acc: 0.4 },
+      });
+
+      let key = '', nw = -1;
+      return {
+        enter(s) {
+          LOGQ.length = 0; key = '';
+          const py = s.nm === 'Python';
+          ISO.paint(cl, py ? 'user' : 'app');
+          clT._say(py ? 'Python · aio' : 'alice · Go');
+        },
+        draw(v) {
+          const g = Math.round(v.log), src = LOGQ.length ? LOGQ : SCRIPT, k = g + ':' + LOGQ.length;
+          if (k !== key) {
+            const lines = src.slice(0, g).slice(-6);
+            rows.forEach((t, i) => t._say(lines[i] || ''));
+            key = k;
+          }
+          const w = Math.round(v.out);
+          if (w !== nw) {
+            slots.forEach((b, i) => { const t = TONES[i < w ? (w >= 4 ? 'bad' : 'user') : 'mute']; b._faces.top.setAttribute('fill', t[0]); b._faces.left.setAttribute('fill', t[1]); b._faces.right.setAttribute('fill', t[2]); });
+            nw = w;
+          }
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '요청-응답의 한계', title: '서로 계속 말해야 하는 대화',
+        body: ['채팅에서는 양쪽 모두 아무 때나 말합니다. Unary는 요청 1 · 응답 1이고, Server Streaming은 서버만, Client Streaming은 클라이언트만 계속 보냅니다. 세 모드 어디에도 <b>양쪽이 동시에</b> 계속 보내는 자리는 없습니다.', 'Unary로 흉내 내려면 클라이언트가 계속 물어봐야(폴링) 합니다. 서버는 보낼 메시지가 생겨도 다음 요청이 올 때까지 기다리고, 매번 왕복 비용을 냅니다.'],
+        code: ['streaming-patterns.proto', 6, 14, [8, 11, 14]],
+        v: OPEN, show: ['client', 'server', 'wire', 'laneCS', 'laneSC'], tags: ['poll'], spot: 'server', flows: [],
+        board: { h: '지금까지의 세 모드', head: true, rows: [['모드', '클라 → 서버', '서버 → 클라'], ['Unary', '1', '1'], ['Server Streaming', '1', 'N'], ['Client Streaming', 'N', '1'], ['채팅에 필요', 'N', 'N (동시에)']] },
+        run: async (api) => {
+          await api.wait(300);
+          for (let i = 1; i <= 3; i++) {
+            await api.shoot({ path: R.req, tone: 'user', speed: 280 }); if (!api.alive()) return;
+            api.set({ sent: i }, 100); api.burst(SV, 'warn');
+            await api.shoot({ path: R.res, tone: 'ok', speed: 280 }); if (!api.alive()) return;
+            api.set({ recv: i }, 100);
+          }
+        } },
+      { g: '원리', nm: '양쪽 stream', title: '양쪽에 stream, 두 방향이 각자 흐른다',
+        body: ['요청과 응답 양쪽에 stream을 붙이면 전이중(full-duplex)입니다. HTTP/2 스트림 하나 위에 C→S와 S→C 두 방향이 생기고, 양쪽 모두 원하는 때에 원하는 만큼 보냅니다.', '두 방향은 <b>서로 독립</b>입니다. 서버는 클라이언트가 다 보낼 때까지 기다리지 않습니다. 각 방향 안에서는 보낸 순서대로 도착하지만, 두 방향 사이에는 순서 관계가 없습니다.'],
+        call: ['핵심', '방향 안은 순서 보장, 방향 사이는 독립입니다.'],
+        code: ['streaming-patterns.proto', 16, 31, [16, 17, 18, 28, 29, 30, 31]],
+        v: OPEN, show: ['client', 'server', 'wire', 'laneCS', 'laneSC', 'proto'], tags: ['proto', 'cs', 'sc'], spot: 'wire', flows: [],
+        board: { h: '두 방향', l: 'C→S  ▶ 1 ▶ 2 ▶ 3   (순서 보장)\nS→C  ◀ a ◀ b       (순서 보장)\n두 줄 사이   <span class="hi">순서 없음</span>' },
+        run: async (api) => {
+          await api.wait(300);
+          const at = [[0, 'c'], [250, 's'], [550, 'c'], [700, 's'], [1100, 'c'], [1500, 's']];
+          let t0 = 0, c = 0, s = 0; const ps = [];
+          for (const [t, who] of at) {
+            await api.wait(t - t0); t0 = t; if (!api.alive()) return;
+            if (who === 'c') ps.push(api.shoot({ path: R.req, tone: 'user', speed: 230 }).then(() => api.alive() && api.set({ sent: ++c }, 100)));
+            else ps.push(api.shoot({ path: R.res, tone: 'ok', speed: 260 }).then(() => api.alive() && api.set({ recv: ++s }, 100)));
+          }
+          await Promise.all(ps);
+        } },
+      { g: '원리', nm: 'Msg 한 타입', title: '두 방향이 같은 Msg를 쓴다',
+        body: ['rpc Chat(stream Msg) returns (stream Msg) 한 줄이 전이중 채널을 엽니다. 양쪽이 같은 Msg 타입을 쓰니 핸들러가 단순해집니다.', 'Msg에는 방 ID, 보낸 사람, 내용, 시각이 들어갑니다. 서버가 같은 방 사람들에게 되돌려 보내려면(fan-out) <b>room</b>이 있어야 합니다. 쓰임새는 실시간 채팅, 협업 편집, 멀티플레이 게임, 구독과 발행을 한 연결로 묶는 이벤트 동기화입니다.'],
+        code: ['chat.proto', 7, 20, [11, 16, 17, 18, 19]],
+        v: OPEN, show: [...BASE, 'proto'], tags: ['proto', 'screen'], spot: 'screen', flows: [],
+        board: { h: 'Msg (예시)', l: 'room     "room-1"\nuser     "alice"\ntext     "hello"\nsent_at  epoch millis' },
+        run: async (api) => { await api.wait(300); await chat(api, { close: false }); } },
+      { g: '원리', nm: '방향별 종료', title: '닫는 것도 방향마다 따로',
+        body: ['클라이언트가 CloseSend()를 부르면 C→S 방향만 닫히고, 서버의 Recv가 io.EOF를 받습니다. S→C 방향은 그대로라 서버는 남은 메시지를 계속 보낼 수 있습니다.', '서버 핸들러가 return하면 S→C가 닫히고 grpc-status가 담긴 trailers가 도착합니다. 이 순간 RPC 전체가 끝나므로, 클라이언트가 아직 CloseSend를 안 했더라도 <b>서버의 return</b>이 대화를 마무리합니다.'],
+        code: ['chat.proto', 22, 34, [27, 28, 31, 32]],
+        v: OPEN, show: [...BASE], tags: ['closeSend', 'stillOpen', 'trailer'], spot: 'wire', flows: [],
+        board: { h: '종료 순서', l: '클라 CloseSend()  → C→S 닫힘\n서버 Recv         → io.EOF\nS→C              → <span class="ok">아직 열림</span>\n서버 return       → trailers · 끝' },
+        run: async (api) => { await api.wait(300); await chat(api, { texts: ['hello', 'bye'] }); } },
+      { g: '해법', nm: '서버: Send goroutine', title: '서버는 Send를 goroutine 하나에 맡긴다',
+        body: ['핸들러는 stream 하나만 받고 이것으로 Recv와 Send를 모두 합니다. ChatService_ChatServer는 지금 생성기에서 grpc.BidiStreamingServer[Msg, Msg]의 별칭입니다.', '보낼 메시지는 out 채널(버퍼 16) 하나로 모으고, 그 채널을 비우는 goroutine A만 stream.Send를 부릅니다. Recv와 Send를 서로 다른 goroutine에서 부르는 것은 안전하지만, Send를 <b>두 곳에서</b> 동시에 부르면 안 되기 때문입니다.'],
+        code: ['server_chat.go', 19, 38, [21, 24, 25, 30, 32, 33]],
+        v: OPEN, show: [...BASE, ...GO], tags: ['out', 'sSend', 'sRecv'], spot: 'sgo', flows: [],
+        board: { h: '서버 goroutine 둘', l: '메인   for { stream.Recv() }  → out\nA      for msg := range out\n       → stream.<span class="hi">Send</span>(msg)' },
+        run: async (api) => { await api.wait(300); await chat(api, { close: false, texts: ['hello', 'how are you'] }); } },
+      { g: '해법', nm: '서버: Recv 루프', title: 'Recv는 받아서 out에 넣기만 한다',
+        body: ['메인 goroutine은 for 안에서 stream.Recv()를 계속 부릅니다. 받은 Msg는 로그를 남기고, 서버 시각을 찍은 echo를 out에 넣기만 합니다. Send는 직접 하지 않습니다.', 'io.EOF는 클라이언트가 CloseSend를 했다는 뜻이고, 그 밖의 error는 수신 실패입니다. 둘 다 break로 빠져나가 아래의 정리 코드로 갑니다.'],
+        code: ['server_chat.go', 40, 61, [42, 43, 45, 47, 49, 55]],
+        v: OPEN, show: [...BASE, ...GO], tags: ['sRecv', 'out', 'sSend'], spot: 'sgo', flows: [],
+        board: { h: 'Recv가 돌려주는 것', l: 'in, nil       → out &lt;- echo\nnil, <span class="ok">io.EOF</span>   → break (C→S 닫힘)\nnil, err       → break (실패)' },
+        run: async (api) => { await api.wait(300); await chat(api, { close: false, hold: 700 }); } },
+      { g: '결과', nm: 'close(out) · return', title: 'out을 닫고, 기다리고, return',
+        body: ['C→S가 닫히면 더 넣을 메시지가 없으니 close(out)로 채널을 닫습니다. goroutine A는 남은 메시지를 다 Send한 뒤 range가 끝나 빠져나가고, wg.Wait()가 그것을 기다립니다.', '그다음 return nil을 하면 S→C가 닫히고 trailers에 status 0이 실려 갑니다. wg.Wait 없이 바로 return하면 out에 남은 echo는 <b>보내지 못하고</b> 버려집니다.'],
+        code: ['server_chat.go', 63, 67, [64, 65, 66]],
+        v: { ...OPEN, sent: 3, recv: 1, log: 4, out: 2 }, show: [...BASE, ...GO], tags: ['eof', 'out', 'trailer'], spot: 'sgo', flows: [],
+        board: { h: '정리 순서', l: '1) Recv → io.EOF → break\n2) close(out)\n3) wg.Wait() — 남은 echo 전송\n4) return nil → trailers' },
+        run: async (api) => {
+          await api.wait(300);
+          await api.shoot({ path: R.req, tone: 'dark', speed: 260 }); if (!api.alive()) return;
+          api.set({ cs: '닫힘 (EOF)' }, 1); api.dashed('laneCS', true); api.burst(SV, 'ok');
+          for (let i = 2; i <= 3; i++) {
+            await api.wait(250); if (!api.alive()) return;
+            api.set({ out: 3 - i }, 100);
+            await api.shoot({ path: R.res, tone: 'ok', speed: 260 }); if (!api.alive()) return;
+            api.set({ recv: i, log: 3 + i }, 100);
+          }
+          await api.shoot({ path: R.res, tone: 'dark', speed: 260 }); if (!api.alive()) return;
+          api.set({ sc: 'OK (0) · 닫힘' }, 1); api.dashed('laneSC', true); api.burst(CL, 'ok');
+        } },
+      { g: '해법', nm: '클라: 스트림 · Recv', title: '클라이언트도 Recv를 goroutine으로',
+        body: ['client.Chat(ctx)가 스트림 핸들을 주는 순간 두 방향이 함께 열립니다. ctx의 1분 타임아웃은 대화 전체의 수명입니다.', '서버가 언제 보낼지 모르니 Recv는 별도 goroutine에서 계속 돌립니다. io.EOF면 서버가 S→C를 닫은 것이고, 오류일 때도 반드시 <b>close(done)</b>을 해야 메인이 영원히 기다리지 않습니다.'],
+        code: ['client_chat.go', 15, 47, [23, 27, 31, 34, 35, 37, 42]],
+        v: IDLE, show: ['client', 'server', 'wire', 'laneCS', 'laneSC', ...GO], tags: ['handle', 'cRecv'], spot: 'cgo', flows: [],
+        board: { h: '클라이언트 goroutine 둘', l: '메인   Send 반복 → CloseSend → &lt;-done\ngo     for { stream.Recv() }\n       EOF · 오류 → close(done)' },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: R.req, tone: 'mute', speed: 280 }); if (!api.alive()) return;
+          api.set({ cs: '열림', sc: '열림' }, 1); api.burst(SV, 'ok');
+        } },
+      { g: '해법', nm: '클라: Send · CloseSend', title: '세 번 보내고, C→S만 닫고, done을 기다린다',
+        body: ['메인은 "hello", "how are you", "bye"를 300ms 간격으로 Send합니다. 그동안 Recv goroutine은 echo가 오는 대로 받아 찍습니다. 보내기와 받기가 겹쳐 진행됩니다.', '다 보내면 stream.CloseSend()로 C→S만 닫습니다. 서버는 남은 echo를 계속 보낼 수 있고, 메인은 &lt;-done에서 서버가 S→C를 닫을 때까지 기다립니다. 이 비대칭 종료가 <b>전이중의 핵심</b>입니다.'],
+        code: ['client_chat.go', 49, 67, [50, 51, 55, 62, 65]],
+        v: OPEN, show: [...BASE, ...GO], tags: ['cSend', 'cRecv', 'closeSend'], spot: 'screen', flows: [],
+        board: { h: '대화 한 번', l: '▶ hello · ▶ how are you · ▶ bye\n◀ echo 셋 (보내는 중에도 도착)\nCloseSend → 서버 return → done' },
+        run: async (api) => { await api.wait(300); await chat(api); } },
+      { g: '해법', nm: 'Python', title: 'Python grpc.aio: write와 async for',
+        body: ['grpc.aio에서는 call = stub.Chat()으로 호출을 열고, 보내기 태스크에서 await call.write(msg)를 반복한 뒤 await call.done_writing()으로 C→S를 닫습니다. done_writing이 Go의 CloseSend입니다.', '받기는 <b>async for msg in call</b>입니다. 보내기는 asyncio 태스크로, 받기는 async for로 나눠 Go의 두 goroutine과 같은 구조를 만듭니다.'],
+        code: ['client_chat.go', 69, 81, [74, 77, 78, 79, 80]],
+        v: OPEN, show: [...BASE], tags: ['aio', 'aiofor'], spot: null, flows: [],
+        board: { h: 'Go ↔ Python (aio)', head: true, rows: [['할 일', 'Go', 'aio'], ['보내기', 'Send', 'call.write'], ['닫기', 'CloseSend', 'done_writing'], ['받기', 'Recv 루프', 'async for'], ['병렬', 'goroutine', 'create_task']] },
+        run: async (api) => { await api.wait(300); await chat(api, { texts: ['hi', 'bye'] }); } },
+      { g: '주의', nm: '세 가지 함정', title: '같은 방향 동시 호출 · 끝까지 읽기 · 흐름 제어',
+        body: ['Send를 두 goroutine에서 동시에 부르면 데이터 레이스입니다(Recv끼리도 같음). 보낼 것은 채널 하나로 모아 Send 한 곳에서 내보냅니다. CloseSend 뒤에도 Recv를 EOF(또는 에러)까지 읽거나 ctx를 cancel해야 스트림 자원이 정리됩니다.', '상대가 읽지 않으면 HTTP/2 흐름 제어로 Send가 막힙니다. 이 예제에서는 goroutine A가 Send 실패로 먼저 끝나면 out이 차고, 메인의 <b>out &lt;-</b>가 영원히 막힐 수 있습니다. 실무에서는 select로 stream.Context().Done()을 함께 기다립니다.'],
+        call: ['주의', 'Send · Recv는 방향마다 goroutine 하나씩만 부릅니다.'],
+        code: ['recap.proto', 30, 44, [34, 36, 39, 40, 43, 44]],
+        v: OPEN, show: ['client', 'server', 'wire', 'laneCS', 'laneSC', ...GO], tags: ['full'], spot: 'sgo', flows: [],
+        board: { h: '함정과 막는 법', head: true, rows: [['함정', '막는 법'], ['Send 동시 호출', '채널로 모아 단일 Send'], ['응답 안 읽음', 'EOF까지 Recv · ctx cancel'], ['느린 상대', '버퍼 · 타임아웃 · select']] },
+        run: async (api) => {
+          await api.wait(300);
+          api.node('race', true); api.show('race'); api.burst([-50, 62, 20]);
+          await api.wait(1200); if (!api.alive()) return;
+          api.hide('race'); api.node('race', false);
+          for (let i = 1; i <= 4; i++) { await api.shoot({ path: R.req, tone: 'user', speed: 300 }); if (!api.alive()) return; api.set({ sent: i, out: i }, 100); }
+          api.burst(SV);
+        } },
+      { g: '정리', nm: '한 장 정리', title: '정리 — 4가지 모드와 전이중',
+        body: ['Bidirectional은 양쪽 stream입니다. Recv와 Send를 서로 다른 goroutine에 나눠 동시에 돌리고, 같은 방향은 한 goroutine만 부릅니다.', '종료는 방향별입니다. CloseSend가 C→S를 닫고, 서버의 return이 S→C를 닫으며 status를 보냅니다. 이것으로 Part II의 네 모드를 모두 봤습니다.'],
+        call: ['정리', '계약 한 줄의 stream 위치가 통신 모드를 정합니다.'],
+        code: ['recap.proto', 3, 28, [10, 19, 20, 26, 27, 28]],
+        v: { ...OPEN, sent: 3, recv: 3, log: 6 }, show: ['client', 'server', 'wire', 'laneCS', 'laneSC', 'sgo', 'outq'], tags: ['cs', 'sc'], spot: null, flows: ['cs', 'sc'],
+        board: { h: '4가지 모드', head: true, rows: [['모드', '요청', '응답'], ['Unary', 'Req', 'Resp'], ['Server Streaming', 'Req', 'stream Resp'], ['Client Streaming', 'stream Req', 'Resp'], ['<span class="hi">Bidirectional</span>', 'stream Req', 'stream Resp']] } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

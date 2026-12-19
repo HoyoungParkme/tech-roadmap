@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Load Balancing · gRPC</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* gRPC V-2-1. Load Balancing */
+(() => {
+  const { el, box, server, link, faceText, reshape, paint, mixTone } = ISO;
+
+  // 기존 챕터의 코드 (grpc/part5/V-2-1.html 에서). 고친 줄: service_config.json 34(headless 이름), resolver_dns.go 30(새 Pod 반영 시점),
+  // envoy_xds.yaml 30(router 필터 typed_config 필수)·36(http2_protocol_options 는 폐기 예정 → typed_extension_protocol_options)·41(headless 이름)
+  const CODE = {
+    'problem_l4.go': ['// Step 1. L4(연결) LB 의 함정 — gRPC 에서 왜 안 되나','package main','','import (','    "google.golang.org/grpc"','    "google.golang.org/grpc/credentials/insecure"',')','','// ─────────────────────────────────────────────','// 흔한 실수: 단일 VIP(가상 IP) 로 연결','// ─────────────────────────────────────────────','//   backend.svc:50051 뒤에 Pod 3개가 있어도','//   L4 LB 는 "연결" 단위로만 하나를 고른다.','','func badDial() (*grpc.ClientConn, error) {','    // NewClient 는 연결을 1개 만든다 (HTTP/2 멀티플렉싱).','    // 이 연결이 Pod-A 에 붙으면 → 모든 RPC 가 Pod-A 로만 간다.','    return grpc.NewClient(','        "backend.svc.cluster.local:50051",','        grpc.WithTransportCredentials(insecure.NewCredentials()),','    )','}','','// ─────────────────────────────────────────────','// 무슨 일이 벌어지나 (실측 증상)','// ─────────────────────────────────────────────','//','//   REST(HTTP/1.1)              gRPC(HTTP/2)','//   요청마다 커넥션 회전         연결 1개 롱리브드','//   → L4 가 매번 재분배          → 첫 백엔드에 고정','//   → 3대에 고르게              → 1대 100% / 2대 0%','//','//   지표: 배포 후 Pod-A CPU 90%, Pod-B/C 5%','//         "스케일 아웃 했는데 왜 안 나눠지죠?"','','// ─────────────────────────────────────────────','// 원인 한 줄','// ─────────────────────────────────────────────','//   L4 LB 가 보는 단위 = TCP 연결','//   gRPC 가 나누고 싶은 단위 = RPC(요청)','//   → 단위가 어긋난다.','//','//   해법은 둘 중 하나:','//     (A) 클라이언트 사이드 LB  — Step 2~3','//     (B) proxy(L7) LB / 서비스메시 — Step 4','','// 다음 Step: 요청 단위로 나누는 client-side round_robin'],
+    'service_config.json': ['// Step 2. service config — round_robin 로 요청 단위 분산','//   gRPC 는 이름 해석(resolver) 결과와 함께 이 JSON 을 읽어','//   어떤 LB 정책을 쓸지 결정한다.','{','  "loadBalancingConfig": [','    { "round_robin": {} }','  ],','','  // 참고: 기본값은 pick_first (아래) — 분산 안 됨','  //   "loadBalancingConfig": [ { "pick_first": {} } ]','','  "methodConfig": [','    {','      "name": [ { "service": "user.v1.UserService" } ],','      "timeout": "5s",','      "retryPolicy": {','        "maxAttempts": 3,','        "initialBackoff": "0.1s",','        "maxBackoff": "1s",','        "backoffMultiplier": 2,','        "retryableStatusCodes": [ "UNAVAILABLE" ]','      }','    }','  ]','}','','// ─────────────────────────────────────────────','// Go 에서 적용하는 법 (dial option)','// ─────────────────────────────────────────────','//','//   const cfg = `{"loadBalancingConfig":[{"round_robin":{}}]}`','//','//   conn, _ := grpc.NewClient(','//       "dns:///backend-headless.default.svc.cluster.local:50051",','//       grpc.WithDefaultServiceConfig(cfg),','//       grpc.WithTransportCredentials(insecure.NewCredentials()),','//   )','//','//   포인트','//   ① "dns:///" scheme → 주소 여러 개를 해석 (Step 3)','//   ② round_robin → 해석된 주소마다 서브채널 + 요청 순환','//   ③ 코드 로직은 그대로. 설정만으로 분산 ON','','// ─────────────────────────────────────────────','// pick_first vs round_robin 한눈에','// ─────────────────────────────────────────────','//   pick_first  : 살아있는 첫 주소 1개만 사용 (연결 최소)','//                 → 단일 백엔드/게이트웨이 뒤에 유용','//   round_robin : 준비된 모든 서브채널을 균등 순환','//                 → 백엔드를 클라가 직접 알 때 표준 분산'],
+    'resolver_dns.go': ['// Step 3. Name Resolver — 백엔드 목록 발견','package main','','import (','    "google.golang.org/grpc"','    "google.golang.org/grpc/credentials/insecure"',')','','// ─────────────────────────────────────────────','// (A) DNS resolver — 가장 흔한 실무 조합','// ─────────────────────────────────────────────','//   "dns:///" 접두사가 DNS resolver 를 선택한다.','//   k8s headless service(clusterIP: None)면','//   DNS 가 Pod IP 를 전부 A 레코드로 돌려준다.','','func dialRoundRobinDNS() (*grpc.ClientConn, error) {','    const cfg = `{"loadBalancingConfig":[{"round_robin":{}}]}`','    return grpc.NewClient(','        // scheme://authority/endpoint','        //   dns:///  → DNS resolver','        "dns:///backend-headless.default.svc.cluster.local:50051",','        grpc.WithDefaultServiceConfig(cfg),','        grpc.WithTransportCredentials(insecure.NewCredentials()),','    )','}','','// 해석 결과 예시 (resolver 가 채우는 주소 목록):','//   [10.1.4.11:50051, 10.1.4.12:50051, 10.1.4.13:50051]','//   → round_robin 이 3개 서브채널을 만들고 순환한다.','//   연결이 끊길 때 다시 조회 → 새 Pod 는 그 전까지 모름.','','// ─────────────────────────────────────────────','// (B) xDS resolver — 서비스메시 / 대규모','// ─────────────────────────────────────────────','//   "xds:///" 접두사 → xDS 컨트롤 플레인에서','//   endpoint / 라우팅 / LB 정책을 동적으로 수신.','','func dialXDS() (*grpc.ClientConn, error) {','    // import _ "google.golang.org/grpc/xds" 로 xds:/// 를 등록하고','    // 환경변수 GRPC_XDS_BOOTSTRAP 로 컨트롤 플레인 지정','    return grpc.NewClient(','        "xds:///user-service",','        grpc.WithTransportCredentials(insecure.NewCredentials()),','    )','}','','// ─────────────────────────────────────────────','// scheme → resolver 매핑 요약','// ─────────────────────────────────────────────','//   dns:///host:port     DNS A/AAAA 조회 (정적 목록)','//   xds:///service       xDS 컨트롤 플레인 (동적)','//   passthrough:///addr  해석 없이 그대로 (테스트/단일)','//   unix:///path         유닉스 소켓 (로컬)'],
+    'envoy_xds.yaml': ['# Step 4. Envoy(L7 proxy) 설정 — 요청 단위 gRPC 분산','# Envoy 는 HTTP/2 를 이해하므로 하나의 연결 위 RPC 를','# 낱개로 뜯어 여러 백엔드로 재분배한다(연결 X, 요청 O).','','static_resources:','  listeners:','  - name: grpc_listener','    address:','      socket_address: { address: 0.0.0.0, port_value: 8080 }','    filter_chains:','    - filters:','      - name: envoy.filters.network.http_connection_manager','        typed_config:','          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager','          codec_type: HTTP2          # gRPC = HTTP/2 필수','          stat_prefix: grpc_ingress','          route_config:','            virtual_hosts:','            - name: user_service','              domains: [ "*" ]','              routes:','              - match: { prefix: "/user.v1.UserService/" }','                route:','                  cluster: user_backends','                  # 요청 단위 재시도까지 프록시가 담당','                  retry_policy:','                    retry_on: "unavailable"','                    num_retries: 3','            http_filters:','            - { name: envoy.filters.http.router, typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router } }','','  clusters:','  - name: user_backends','    type: STRICT_DNS               # DNS 로 endpoint 발견','    lb_policy: ROUND_ROBIN         # 요청 단위 균등 분산','    typed_extension_protocol_options: { envoy.extensions.upstreams.http.v3.HttpProtocolOptions: { "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions, explicit_http_config: { http2_protocol_options: {} } } }  # 업스트림도 HTTP/2','    load_assignment:','      cluster_name: user_backends','      endpoints:','      - lb_endpoints:','        - endpoint: { address: { socket_address: { address: backend-headless.default.svc.cluster.local, port_value: 50051 } } }','','# ─────────────────────────────────────────────','# 서비스메시(Istio/Linkerd) 관점','# ─────────────────────────────────────────────','#  - 위 Envoy 를 Pod 사이드카로 자동 주입','#  - LB/재시도/타임아웃/mTLS/트레이싱을 코드 밖에서 제어','#  - 컨트롤 플레인이 xDS 로 설정을 동적 배포','#  - Envoy 와 gRPC 클라이언트가 같은 xDS API 를 공유'],
+    'recap.json': ['// Step 5. Load Balancing 한 장 요약','','// ─────────────────────────────────────────────','// 한 문장: gRPC 는 "요청 단위" 로 나눠야 한다','// ─────────────────────────────────────────────','//   L4(연결) LB → HTTP/2 롱리브드 → 한 백엔드 쏠림','//   L7/클라 LB → RPC 낱개 분산 → 고르게','','// ─────────────────────────────────────────────','// 두 갈래 해법','// ─────────────────────────────────────────────','//','//  (A) Client-side LB   설정만으로 분산, 인프라 가벼움','//      dns:/// + round_robin (headless service)','//      단점: 클라가 백엔드를 알아야 / 언어별 구현','//','//  (B) Proxy LB (mesh)  코드 밖에서 LB + 관측/보안','//      Envoy 사이드카 + ROUND_ROBIN + 재시도/mTLS','//      단점: 프록시 홉 1개 / 운영 복잡도','','// ─────────────────────────────────────────────','// 상황별 처방','// ─────────────────────────────────────────────','{','  "internal_small":  "round_robin + dns:/// (가장 단순)",','  "polyglot_org":    "service mesh (Envoy sidecar)",','  "large_dynamic":   "xDS control plane (클라·프록시 통일)",','  "single_gateway":  "pick_first (분산 불필요)"','}','','// ─────────────────────────────────────────────','// 3 대 함정','// ─────────────────────────────────────────────','//  ⚠ NewClient 기본은 pick_first → 분산 안 됨을 잊지 말 것','//  ⚠ 옛 grpc.Dial 의 host:port 는 passthrough → 주소 1개, round_robin 무의미','//     NewClient(기본 dns) 나 dns:/// / xds:/// 로 목록을 열어라','//  ⚠ L4 LB(ClusterIP) 뒤 gRPC = 쏠림. headless service 로','','// 다음 챕터(V-2-2): Retry / Deadline / Health check 심화'],
+  };
+
+  // 세계 좌표: 클라이언트(왼쪽 위) → 가운데 LB/Envoy → Pod 셋(오른쪽 아래 줄)
+  const PX = 460, PODY = { a: -115, b: 0, c: 115 }, NEWY = -245, LBX = 220;
+  const viaLB = (y) => [[250, 0], [330, 0], [330, y], [PX - 32, y]];
+  const direct = (y) => [[35, y * 0.15], [300, y], [PX - 32, y]];
+  const R = {
+    c2lb: [[35, 0], [LBX - 30, 0]],
+    l4: [[35, 0], [LBX - 30, 0], [250, 0], [330, 0], [330, PODY.a], [PX - 32, PODY.a]],
+    dA: direct(PODY.a), dB: direct(PODY.b), dC: direct(PODY.c),
+    eA: viaLB(PODY.a), eB: viaLB(PODY.b), eC: viaLB(PODY.c),
+    dns: [[0, -180, 20], [0, -40, 60]],
+    xds: [[LBX, -210, 30], [40, -30, 60]],
+  };
+  const L4 = { a: 100, b: 0, c: 0 }, EVEN = { a: 33, b: 33, c: 33 };
+  const PODS = ['podA', 'podB', 'podC', 'bars'];
+  const BASE = ['client', ...PODS];
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'gRPC', topicId: 'grpc', part: 'Part V. 실전 운영', id: 'V-2-1', kick: 'Part V. 실전 운영 · 챕터 3 / 4',
+      title: 'Load Balancing', sub: 'Pod를 셋으로 늘렸는데 왜 한 대만 바쁠까.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-2-1.html', next: './V-2-2.html',
+    },
+    hud: [
+      { k: 'a', label: 'Pod-A가 받는 몫', fmt: 'pct', tone: (v) => (v >= 90 ? 'bad' : v > 20 && v < 40 ? 'good' : '') },
+      { k: 'b', label: 'Pod-B가 받는 몫', fmt: 'pct', tone: (v) => (v < 5 ? 'bad' : v > 20 && v < 40 ? 'good' : '') },
+      { k: 'c', label: 'Pod-C가 받는 몫', fmt: 'pct', tone: (v) => (v < 5 ? 'bad' : v > 20 && v < 40 ? 'good' : '') },
+    ],
+    init: L4,
+    viewBox: [-200, -165, 1040, 515],
+    boardPos: 'bl',
+    legend: [['#fde0a8', 'RPC 요청'], ['#d9ccf4', '주소 목록 · 설정'], ['#f8bdbd', '몰린 Pod'], ['#e6e6e1', '노는 Pod']],
+    code: CODE,
+    learn: [['L4 연결 단위 분산이 gRPC에서 쏠리는 이유', 2], ['round_robin과 기본값 pick_first', 4], ['dns:/// · xds:/// resolver가 목록을 채우는 방식', 8], ['Envoy·서비스메시로 요청 단위 분산', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      // 연결선
+      const lbIn = node('lbIn', el('g', { class: 'n' }, L.link)); link(lbIn, R.c2lb);
+      const lbA = node('lbA', el('g', { class: 'n' }, L.link)); link(lbA, viaLB(PODY.a));
+      const lbBC = node('lbBC', el('g', { class: 'n' }, L.link)); link(lbBC, viaLB(PODY.b), 'dash'); link(lbBC, viaLB(PODY.c), 'dash');
+      const lbAll = node('lbAll', el('g', { class: 'n' }, L.link)); [PODY.a, PODY.b, PODY.c].forEach((y) => link(lbAll, viaLB(y)));
+      const sub = node('sub', el('g', { class: 'n' }, L.link)); [PODY.a, PODY.b, PODY.c].forEach((y) => link(sub, direct(y)));
+      const subA = node('subA', el('g', { class: 'n' }, L.link)); link(subA, direct(PODY.a));
+      const dnsLink = node('dnsLink', el('g', { class: 'n' }, L.link)); link(dnsLink, [[0, -180], [0, -35]], 'soft');
+      const xdsLink = node('xdsLink', el('g', { class: 'n' }, L.link)); link(xdsLink, [[LBX - 30, -210], [35, -30]], 'soft'); link(xdsLink, [[LBX, -180], [LBX, -30]], 'soft');
+      const newLink = node('newLink', el('g', { class: 'n' }, L.link)); link(newLink, [[300, PODY.a], [300, NEWY], [PX - 32, NEWY]], 'dash');
+
+      spot('client', [0, 0], 60); spot('lb', [LBX, 0], 54); spot('podA', [PX, PODY.a], 58); spot('dns', [0, -210], 50); spot('podD', [PX, NEWY], 58); spot('xds', [LBX, -230], 56);
+
+      // 클라이언트
+      const cl = node('client', el('g', { class: 'n' }, L.node));
+      server(cl, { x: -35, y: -35, w: 70, d: 70, h: 60, tone: 'app' });
+      faceText(cl, { at: [-29, 35, 24], face: 'left', text: 'client', size: 12, fit: 60 });
+
+      // 가운데: L4 VIP 또는 Envoy
+      const lb = node('lb', el('g', { class: 'n' }, L.node));
+      box(lb, { x: LBX - 30, y: -30, w: 60, d: 60, h: 40, tone: 'mute' });
+      faceText(lb, { at: [LBX - 25, 30, 14], face: 'left', text: 'L4 VIP', size: 12, fit: 52 });
+      const envoy = node('envoy', el('g', { class: 'n' }, L.node));
+      box(envoy, { x: LBX - 30, y: -30, w: 60, d: 60, h: 48, tone: 'cache' });
+      faceText(envoy, { at: [LBX - 25, 30, 16], face: 'left', text: 'Envoy', size: 12, fit: 52 });
+
+      // Pod 셋 + 부하 막대
+      const pods = {};
+      ['a', 'b', 'c'].forEach((k) => {
+        const y = PODY[k], g = node('pod' + k.toUpperCase(), el('g', { class: 'n' }, L.node));
+        pods[k] = server(g, { x: PX - 32, y: y - 32, w: 64, d: 64, h: 52, tone: 'app' });
+        faceText(g, { at: [PX - 27, y + 32, 18], face: 'left', text: 'Pod-' + k.toUpperCase(), size: 12, fit: 54 });
+      });
+      const barsG = node('bars', el('g', { class: 'n' }, L.node));
+      const bars = {};
+      ['a', 'b', 'c'].forEach((k) => { bars[k] = box(barsG, { x: PX + 44, y: PODY[k] - 8, w: 16, d: 16, h: 4, tone: 'mute' }); });
+      // 새로 뜬 Pod-D (재해석 전까지 아무도 모른다)
+      const podD = node('podD', el('g', { class: 'n' }, L.node));
+      server(podD, { x: PX - 32, y: NEWY - 32, w: 64, d: 64, h: 52, tone: 'mute' });
+      faceText(podD, { at: [PX - 27, NEWY + 32, 18], face: 'left', text: 'Pod-D', size: 12, fit: 54 });
+      // 사이드카 (Pod 앞의 작은 Envoy)
+      const side = node('side', el('g', { class: 'n' }, L.node));
+      [PODY.a, PODY.b, PODY.c].forEach((y) => box(side, { x: PX - 14, y: y - 14, w: 28, d: 28, h: 20, z: 52, tone: 'cache', noShadow: true })); // Pod 위에 얹힌 사이드카
+      // DNS 와 xDS 컨트롤 플레인
+      const dns = node('dns', el('g', { class: 'n' }, L.node));
+      box(dns, { x: -28, y: -238, w: 56, d: 56, h: 36, tone: 'db' });
+      faceText(dns, { at: [-22, -182, 12], face: 'left', text: 'DNS', size: 12, fit: 44 });
+      const xds = node('xds', el('g', { class: 'n' }, L.node));
+      box(xds, { x: LBX - 36, y: -266, w: 72, d: 72, h: 44, tone: 'db' });
+      faceText(xds, { at: [LBX - 30, -194, 16], face: 'left', text: 'xDS', size: 12, fit: 60 });
+
+      // 꼬리표
+      tag('client', { at: [0, 35, 60], text: 'grpc.NewClient', dx: -80, dy: 30, tone: 'mono' });
+      tag('vip', { at: [LBX - 30, 0, 40], text: 'backend.svc (VIP 하나)', dx: -90, dy: -50, tone: 'mono' });
+      tag('pin', { at: [330, PODY.a, 0], text: 'HTTP/2 연결 1개 → Pod-A 고정', dx: -40, dy: -60, tone: 'bad' });
+      tag('cpuA', { at: [PX + 52, PODY.a, 84], text: 'CPU 90%', dx: 60, dy: -30, tone: 'bad mono' });
+      tag('cpuBC', { at: [PX + 52, PODY.b + 8, 10], text: 'B · C  CPU 5%', dx: 90, dy: 10, tone: 'mute mono' });
+      tag('rest', { at: [LBX, -30, 40], text: 'REST: 요청마다 새 연결 → 매번 다시 고름', dx: 30, dy: -60 });
+      tag('unitConn', { at: [LBX, -30, 40], text: 'L4가 보는 단위 = TCP 연결', dx: 30, dy: -60, tone: 'mute' });
+      tag('unitRpc', { at: [PX, PODY.a - 32, 52], text: 'gRPC가 나누려는 단위 = RPC', dx: 40, dy: -50, tone: 'brand' });
+      tag('rr', { at: [300, PODY.a, 0], text: 'round_robin · 서브채널 셋', dx: -40, dy: -60, tone: 'brand' });
+      tag('pf', { at: [300, PODY.a, 0], text: 'pick_first · 첫 주소 하나', dx: -40, dy: -60, tone: 'bad' });
+      tag('cfg', { at: [0, 35, 60], text: 'WithDefaultServiceConfig(cfg)', dx: 30, dy: 50, tone: 'mono' });
+      tag('dns', { at: [0, -210, 36], text: 'headless → Pod IP 셋', dx: 100, dy: -10, tone: 'brand' });
+      tag('addrs', { at: [0, -60, 60], text: '10.1.4.11 · .12 · .13 (예시)', dx: -110, dy: 0, tone: 'mono' });
+      tag('podD', { at: [PX, NEWY - 32, 52], text: '새 Pod-D · 트래픽 0', dx: 70, dy: -30, tone: 'bad' });
+      tag('age', { at: [PX - 32, NEWY, 40], text: '서버 MaxConnectionAge → 재연결·재조회', dx: -150, dy: -50, tone: 'brand' });
+      tag('xds', { at: [LBX, -230, 44], text: 'xds:/// · 목록·정책을 동적으로', dx: 40, dy: -40, tone: 'brand' });
+      tag('envoy', { at: [LBX, 30, 48], text: 'Envoy가 RPC를 낱개로 나눔', dx: -60, dy: 60, tone: 'brand' });
+      tag('one', { at: [110, 0, 0], text: '연결은 여전히 1개', dx: -30, dy: -50, tone: 'mono' });
+      tag('side', { at: [PX, PODY.a, 72], text: '사이드카 · mTLS · 재시도', dx: 90, dy: -40, tone: 'brand' });
+
+      const RPC = { rate: 1.3, speed: 190, tone: 'user' };
+      Object.assign(FLOW, {
+        l4: { path: R.l4, rate: 4, speed: 190, tone: 'user' },
+        rrA: { path: R.dA, ...RPC }, rrB: { path: R.dB, ...RPC }, rrC: { path: R.dC, ...RPC },
+        pf: { path: R.dA, rate: 4, speed: 190, tone: 'user' },
+        inE: { path: R.c2lb, rate: 4, speed: 190, tone: 'user' },
+        eA: { path: R.eA, ...RPC }, eB: { path: R.eB, ...RPC }, eC: { path: R.eC, ...RPC },
+      });
+
+      const last = {};
+      return {
+        draw(v) {
+          for (const k of ['a', 'b', 'c']) {
+            const h = Math.round(4 + v[k] * 0.8);
+            if (last[k] === h) continue;
+            last[k] = h;
+            reshape(bars[k], { h });
+            const t = v[k] >= 80 ? mixTone('bad', 'bad', 0) : v[k] < 5 ? mixTone('mute', 'mute', 0) : mixTone('ok', 'ok', 0);
+            const f = bars[k]._faces; f.top.setAttribute('fill', t[0]); f.left.setAttribute('fill', t[1]); f.right.setAttribute('fill', t[2]); // 매 프레임 칠: resetRun 기록에 안 걸리게 직접
+          }
+        },
+        enter(step) {
+          const hot = (step.v || {}).a >= 90;
+          paint(pods.a, hot ? 'bad' : 'app');
+          paint(pods.b, hot ? 'mute' : 'app');
+          paint(pods.c, hot ? 'mute' : 'app');
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: 'VIP 하나', title: 'Pod는 셋인데 한 대만 일한다',
+        body: ['backend.svc 뒤에 Pod 세 대가 있습니다. 클라이언트는 grpc.NewClient로 VIP 주소 하나에 연결합니다. L4 로드밸런서(쿠버네티스 ClusterIP도 같습니다)는 <b>연결이 생길 때</b> 백엔드 하나를 고릅니다.', 'NewClient가 만든 HTTP/2 연결은 하나이고, 그 연결이 Pod-A에 붙었습니다. 이제 모든 RPC가 Pod-A로만 갑니다. Pod-A CPU는 90%, 나머지는 5%입니다.'],
+        code: ['problem_l4.go', 9, 22, [12, 13, 16, 17, 19]],
+        v: L4, show: [...BASE, 'lb', 'lbIn', 'lbA', 'lbBC'], tags: ['vip', 'pin', 'cpuA', 'cpuBC'], spot: 'podA', flows: ['l4'],
+        board: { h: '증상', l: 'Pod-A  CPU <span class="bad">90%</span>\nPod-B  CPU 5%\nPod-C  CPU 5%\n"스케일 아웃 했는데 왜?"' } },
+      { g: '원리', nm: 'REST와 차이', title: 'REST는 연결이 돌고, gRPC는 하나에 머문다',
+        body: ['REST(HTTP/1.1)는 요청마다 연결이 자주 새로 뜨거나 커넥션 풀이 돌아서, 연결 단위로 고르는 L4도 그럭저럭 고르게 나눕니다.', 'gRPC는 HTTP/2 연결 하나를 오래 열어 두고 그 위에 수많은 RPC를 <b>멀티플렉싱</b>합니다. 연결은 한 번만 골라지고, 그 뒤로는 다시 고를 기회가 없습니다.'],
+        code: ['problem_l4.go', 24, 34, [28, 29, 30, 31, 33]],
+        v: L4, show: [...BASE, 'lb', 'lbIn', 'lbAll'], tags: ['rest'], spot: 'lb', flows: [],
+        board: { h: 'REST vs gRPC', rows: [['', 'REST', 'gRPC'], ['프로토콜', 'HTTP/1.1', 'HTTP/2'], ['연결', '요청마다 회전', '1개 롱리브드'], ['결과', '3대에 고르게', '1대 100%']], head: true },
+        run: async (api) => {
+          await api.wait(500);
+          for (const y of [PODY.a, PODY.b, PODY.c, PODY.a, PODY.b, PODY.c]) {
+            await api.shoot({ path: [[35, 0], [LBX - 30, 0], ...viaLB(y)], tone: 'user', speed: 330 }); if (!api.alive()) return;
+          }
+          api.say('rest', 'gRPC: 연결 1개 → 계속 Pod-A', 'bad');
+          api.flow('l4', true);
+          api.set(L4, 300);
+        } },
+      { g: '원리', nm: '단위 어긋남', title: 'L4는 연결을, gRPC는 요청을 나누고 싶다',
+        body: ['L4가 보는 단위는 <b>TCP 연결</b>입니다. gRPC가 나누고 싶은 단위는 RPC 하나하나입니다. 단위가 어긋나 있으니 Pod를 늘려도 트래픽이 따라가지 않습니다.', '해법은 두 갈래입니다. 클라이언트가 직접 나누거나(A), HTTP/2를 이해하는 L7 프록시가 요청을 뜯어 다시 나누는 것(B)입니다.'],
+        call: ['핵심', 'gRPC 부하 분산은 연결이 아니라 요청 단위로 해야 합니다.'],
+        code: ['problem_l4.go', 36, 47, [39, 40, 41, 44, 45]],
+        v: L4, show: [...BASE, 'lb', 'lbIn', 'lbA', 'lbBC'], tags: ['unitConn', 'unitRpc', 'pin'], spot: null, flows: ['l4'],
+        board: { h: '해법 두 갈래', l: '(A) 클라이언트 사이드 LB\n    round_robin + resolver\n(B) L7 프록시 / 서비스메시\n    Envoy 사이드카' } },
+      { g: '해법', nm: 'round_robin', title: '클라이언트가 직접 돌아가며 보낸다',
+        body: ['gRPC 클라이언트는 스스로 로드밸런서가 됩니다. 주소를 여러 개 알면 주소마다 <b>서브채널</b>을 하나씩 열어 두고, RPC를 보낼 때마다 정책으로 하나를 고릅니다.', 'service config의 loadBalancingConfig에 round_robin을 넣으면 준비된 서브채널을 요청마다 차례로 돕니다. 코드 로직은 그대로이고 설정만 바뀝니다.'],
+        code: ['service_config.json', 1, 7, [5, 6]],
+        v: EVEN, show: [...BASE, 'sub'], tags: ['rr', 'client'], spot: 'client', flows: ['rrA', 'rrB', 'rrC'],
+        board: { h: 'service config', l: '{"loadBalancingConfig":\n  [{"<span class="hi">round_robin</span>":{}}]}' } },
+      { g: '주의', nm: 'pick_first', title: '아무것도 안 쓰면 pick_first',
+        body: ['정책을 지정하지 않으면 기본값은 <b>pick_first</b>입니다. 주소가 여럿이어도 살아 있는 첫 주소 하나에만 연결하니 분산이 일어나지 않습니다.', 'pick_first는 백엔드가 하나이거나 게이트웨이 뒤처럼 분산이 필요 없을 때 쓰는 정책입니다. 백엔드를 클라이언트가 직접 알 때 표준은 round_robin입니다.'],
+        code: ['service_config.json', 44, 50, [47, 48, 49, 50]],
+        v: L4, show: [...BASE, 'sub'], dim: ['sub'], tags: ['pf'], spot: 'podA', flows: ['pf'],
+        board: { h: '한눈에', l: 'pick_first   첫 주소 1개 (연결 최소)\nround_robin  모든 서브채널 순환' } },
+      { g: '해법', nm: 'Go에 붙이기', title: '같은 JSON에 timeout과 재시도도 얹는다',
+        body: ['methodConfig에 메서드별 timeout과 retryPolicy를 함께 둡니다. 예제는 UNAVAILABLE일 때만 백오프를 두고 다시 보냅니다. <b>maxAttempts 3</b>은 첫 시도를 포함하니 재시도는 최대 두 번입니다.', 'Go에서는 grpc.WithDefaultServiceConfig로 이 JSON을 넘기고, 주소를 dns:///로 적습니다. 주소가 VIP 하나면 round_robin도 소용이 없으니 headless service 이름을 씁니다.'],
+        code: ['service_config.json', 12, 42, [17, 21, 34, 35]],
+        v: EVEN, show: [...BASE, 'sub'], tags: ['cfg', 'rr'], spot: 'client', flows: ['rrA', 'rrB', 'rrC'],
+        board: { h: 'retryPolicy', l: 'maxAttempts  3 (재시도 2번)\nbackoff      0.1s → ×2 → 1s\n대상 코드    UNAVAILABLE' } },
+      { g: '원리', nm: 'DNS resolver', title: 'resolver가 나눌 대상을 채운다',
+        body: ['round_robin이 돌 목록은 <b>name resolver</b>가 채웁니다. 주소의 scheme이 resolver를 고릅니다. dns:///는 A·AAAA 레코드를 조회해 IP를 모두 돌려줍니다.', '쿠버네티스 headless service(clusterIP: None)는 DNS가 Pod IP를 전부 돌려주므로 궁합이 좋습니다. 실무 최소 구성은 headless service + dns resolver + round_robin입니다.'],
+        code: ['resolver_dns.go', 9, 29, [12, 13, 14, 21, 22, 28]],
+        v: EVEN, show: [...BASE, 'sub', 'dns', 'dnsLink'], tags: ['dns', 'addrs', 'rr'], spot: 'dns', flows: ['rrA', 'rrB', 'rrC'],
+        board: null,
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: R.dns, tone: ['#efe8fc', '#d9ccf4', '#c4b2eb'], speed: 200 }); if (!api.alive()) return;
+          api.burst([0, 0, 60], 'ok');
+        } },
+      { g: '주의', nm: '새 Pod', title: '새 Pod는 다시 조회할 때까지 안 보인다',
+        body: ['grpc-go의 DNS resolver는 TTL마다 다시 묻지 않습니다. 연결이 끊기거나 서브채널이 실패할 때 다시 조회합니다. 그래서 죽은 Pod는 금방 빠지지만, <b>새로 뜬 Pod</b>는 그 전까지 트래픽을 받지 못합니다.', '흔한 처방은 서버의 keepalive.ServerParameters에 MaxConnectionAge를 두는 것입니다. 연결이 주기적으로 닫히면 클라이언트가 다시 조회해 새 Pod를 목록에 넣습니다.'],
+        code: ['resolver_dns.go', 27, 30, [30]],
+        v: EVEN, show: [...BASE, 'sub', 'dns', 'dnsLink', 'podD', 'newLink'], tags: ['podD', 'age'], spot: 'podD', flows: ['rrA', 'rrB', 'rrC'],
+        board: { h: '목록이 바뀌는 때', l: 'Pod 죽음   연결 끊김 → 재조회 → 빠짐\nPod 추가   <span class="bad">재조회 전까지 모름</span>\n처방       MaxConnectionAge' } },
+      { g: '원리', nm: 'xDS', title: 'xds:///는 목록과 정책을 함께 받는다',
+        body: ['xds:/// 접두사를 쓰면 xDS 컨트롤 플레인에서 endpoint, 라우팅, LB 정책을 <b>동적으로</b> 받습니다. google.golang.org/grpc/xds를 import 해 등록하고, 환경변수 GRPC_XDS_BOOTSTRAP으로 컨트롤 플레인을 지정합니다.', '정책까지 내려오므로 service config를 손으로 넣을 필요가 없습니다. 어떤 resolver가 붙을지는 주소의 접두사가 정합니다.'],
+        code: ['resolver_dns.go', 32, 53, [35, 36, 39, 40, 42, 50, 51, 52, 53]],
+        v: EVEN, show: [...BASE, 'sub', 'xds', 'xdsLink'], tags: ['xds', 'rr'], spot: 'xds', flows: ['rrA', 'rrB', 'rrC'],
+        board: { h: 'scheme → resolver', l: 'dns:///host:port     DNS 조회\nxds:///service       컨트롤 플레인\npassthrough:///addr  해석 없음\nunix:///path         유닉스 소켓' },
+        run: async (api) => {
+          await api.wait(400);
+          await api.shoot({ path: R.xds, tone: ['#efe8fc', '#d9ccf4', '#c4b2eb'], speed: 200 }); if (!api.alive()) return;
+          api.burst([0, 0, 60], 'ok');
+        } },
+      { g: '해법', nm: 'Envoy', title: 'L7 프록시가 연결 하나를 요청으로 뜯는다',
+        body: ['클라이언트 사이드 LB는 클라이언트가 백엔드를 다 알아야 하고, 정책이 언어별 라이브러리에 흩어집니다. 대안은 앞에 <b>Envoy</b> 같은 L7 프록시를 두는 것입니다.', 'Envoy는 HTTP/2를 이해하므로 클라이언트와의 연결은 하나여도 그 위의 RPC를 낱개로 꺼내 여러 백엔드로 보냅니다. 재시도도 프록시가 맡으니 클라이언트 코드에 재시도 로직이 없습니다.'],
+        code: ['envoy_xds.yaml', 1, 30, [15, 22, 24, 27, 28, 30]],
+        v: EVEN, show: [...BASE, 'envoy', 'lbIn', 'lbAll'], tags: ['envoy', 'one'], spot: 'lb', flows: ['inE', 'eA', 'eB', 'eC'],
+        board: { h: 'listener → route', l: 'codec_type  HTTP2\n/user.v1.UserService/ → user_backends\nretry_on    unavailable × 3' } },
+      { g: '해법', nm: '서비스메시', title: 'cluster는 ROUND_ROBIN, 메시는 사이드카로',
+        body: ['cluster는 STRICT_DNS로 endpoint를 찾고 <b>ROUND_ROBIN</b>으로 요청을 고르게 나눕니다. 업스트림도 HTTP/2로 말하게 설정합니다. STRICT_DNS도 이름이 VIP 하나면 의미가 없으니 headless 이름을 줍니다.', 'Istio나 Linkerd 같은 서비스메시는 이 프록시를 Pod마다 사이드카로 넣고, LB·재시도·타임아웃·mTLS·트레이싱을 코드 밖에서 다룹니다. 컨트롤 플레인은 Envoy와 gRPC 클라이언트가 함께 쓰는 xDS API로 설정을 내려보냅니다.'],
+        code: ['envoy_xds.yaml', 32, 49, [34, 35, 36, 41, 46, 47, 48, 49]],
+        v: EVEN, show: [...BASE, 'envoy', 'lbIn', 'lbAll', 'side'], tags: ['side', 'envoy'], spot: null, flows: ['inE', 'eA', 'eB', 'eC'],
+        board: { h: 'cluster', l: 'type       STRICT_DNS\nlb_policy  <span class="hi">ROUND_ROBIN</span>\n업스트림   HTTP/2' } },
+      { g: '정리', nm: '상황별 처방', title: '무엇을 언제 쓰나',
+        body: ['gRPC는 요청 단위로 나눠야 합니다. 내부 소규모 통신은 dns:/// + round_robin + headless service가 가장 단순합니다. 여러 언어를 쓰는 조직이나 재시도·mTLS·관측이 조직 차원에서 필요하면 서비스메시로 LB를 코드 밖으로 뺍니다.', '함정은 셋입니다. 기본값 <b>pick_first</b>, 옛 grpc.Dial의 passthrough 주소(주소 하나뿐), ClusterIP 뒤의 gRPC입니다. 셋 다 분산을 죽입니다.'],
+        call: ['정리', '연결 단위로 나누면 반드시 쏠립니다. 클라이언트든 프록시든, RPC를 보는 쪽이 나눠야 합니다.'],
+        code: ['recap.json', 21, 37, [25, 26, 27, 28, 34, 35, 37]],
+        v: EVEN, show: [...BASE, 'sub'], tags: ['rr'], spot: null, flows: ['rrA', 'rrB', 'rrC'],
+        board: { h: '상황별 처방', rows: [['상황', '처방'], ['내부 소규모', 'round_robin + dns:///'], ['여러 언어 조직', '서비스메시'], ['대규모 동적', 'xDS로 통일'], ['게이트웨이 뒤', 'pick_first']], head: true } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

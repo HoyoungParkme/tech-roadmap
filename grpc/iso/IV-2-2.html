@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cancellation &amp; Circuit Breaking · gRPC</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* gRPC IV-2-2. Cancellation & Circuit Breaking — Client → Search(tokyo·osaka) → DB · [회로 차단기 | Envoy] → ranker 셋 */
+(() => {
+  const { el, box, server, cyl, link, label, reshape, paint, dashed } = ISO;
+
+  // 기존 챕터의 코드 (grpc/part4/IV-2-2.html). cancel_overview 9·10줄, client_cancel 44·60·61줄, circuit_breaker 43줄, envoy yaml 9줄만 고쳤다
+  const CODE = {
+    'cancel_overview.go': ["// Step 1. gRPC 취소 — 큰 그림","","// 취소를 일으키는 3가지 경로 (모두 같은 결과: ctx 취소)","//","//  (1) 명시적 cancel()   : 클라이언트 코드가 직접 호출","//  (2) deadline 만료     : context.WithTimeout 시간 초과","//  (3) 연결 끊김         : 클라이언트 종료 / 네트워크 단절","//","// (1)(2)는 HTTP/2 RST_STREAM 프레임, (3)은 연결 종료로","// 서버에 전해지고, 서버의 ctx.Done() 채널이 닫힌다.","","import (","    \"context\"","    // codes 는 FromContextError 가 골라 준다","    \"google.golang.org/grpc/status\"",")","","// 서버 관점: 취소는 \"빨리 포기하라\"는 명령이다.","// - 이미 클라이언트는 응답을 기다리지 않는다","// - 계속 계산하면 CPU / DB 커넥션 낭비","// - 하위 호출(다운스트림)에도 취소를 전파해야 한다","","func longWork(ctx context.Context) error {","    for i := 0; i < 1000; i++ {","        select {","        case <-ctx.Done():","            // 여기가 핵심 — 취소 감지 지점","            return status.FromContextError(ctx.Err()).Err()","        default:","            doOneChunk(i) // 작은 단위로 쪼개 자주 확인","        }","    }","    return nil","}","","// ctx.Err() 이 반환하는 값","//   context.Canceled         -> codes.Canceled","//   context.DeadlineExceeded -> codes.DeadlineExceeded","","// 다음 Step: 클라이언트가 실제로 취소를 거는 코드"],
+    'client_cancel.go': ["// Step 2. Go 클라이언트 — 명시적 취소","package main","","import (","    \"context\"","    \"log\"","    \"time\"","","    \"google.golang.org/grpc\"","    \"google.golang.org/grpc/codes\"","    \"google.golang.org/grpc/status\"","    pb \"example.com/search/v1\"",")","","// 패턴 A — 첫 응답만 채택, 나머지 취소 (hedged request)","func firstOf(client pb.SearchClient, q string) (*pb.Hit, error) {","    ctx, cancel := context.WithCancel(context.Background())","    defer cancel() // 함수 나갈 때 남은 호출 모두 정리","","    type result struct {","        hit *pb.Hit","        err error","    }","    ch := make(chan result, 2)","","    for _, replica := range []string{\"tokyo\", \"osaka\"} {","        go func(r string) {","            hit, err := client.Query(ctx, &pb.Q{Text: q, Replica: r})","            ch <- result{hit, err}","        }(replica)","    }","","    // 첫 응답을 받는 즉시 cancel() 이 나머지를 끊는다","    first := <-ch","    cancel() // <-- 나머지 replica 호출에 RST_STREAM 전송","    return first.hit, first.err","}","","// 패턴 B — deadline (WithTimeout 도 내부는 취소)","func withDeadline(client pb.SearchClient, q string) {","    ctx, cancel := context.WithTimeout(","        context.Background(), 2*time.Second,","    )","    defer cancel() // 안 부르면 마감까지 타이머·context 가 남는다","","    _, err := client.Query(ctx, &pb.Q{Text: q})","    if err != nil {","        switch status.Code(err) {","        case codes.Canceled:","            log.Println(\"취소됨 — 클라이언트가 포기\")","        case codes.DeadlineExceeded:","            log.Println(\"데드라인 초과 — 2초 넘김\")","        default:","            log.Println(\"기타 오류:\", err)","        }","    }","}","","// 함정: cancel() 을 defer 로 안 걸면","//   - 부모가 끝날 때까지 자식 context 가 부모에 매달려 남음","//   - WithTimeout 의 타이머도 마감까지 살아 있음 (메모리 누수)","// go vet 이 \"lostcancel\" 로 경고해 준다."],
+    'server_cancel.go': ["// Step 3. Go 서버 — 취소 감지 + 전파","package main","","import (","    \"context\"","    \"log\"","","    // codes 는 FromContextError 가 골라 준다","    \"google.golang.org/grpc/status\"","    pb \"example.com/search/v1\"",")","","type searchServer struct {","    pb.UnimplementedSearchServer","    db    *DB","    rank  pb.RankerClient // 다운스트림 서비스","}","","func (s *searchServer) Query(","    ctx context.Context, q *pb.Q,",") (*pb.Hit, error) {","","    // (1) 긴 작업은 ctx.Done() 을 자주 확인","    for page := 0; page < 50; page++ {","        select {","        case <-ctx.Done():","            // 클라이언트가 포기 -> 즉시 중단","            log.Printf(\"취소 감지: %v\", ctx.Err())","            return nil, status.FromContextError(ctx.Err()).Err()","        default:","        }","        s.scanPage(page)","    }","","    // (2) DB 호출에 ctx 전달 -> 취소되면 쿼리도 취소","    //     같은 ctx 를 넘겨야 취소가 흘러간다","    rows, err := s.db.QueryContext(ctx, \"SELECT ...\")","    if err != nil {","        // ctx 취소면 driver 가 context.Canceled 반환","        return nil, status.FromContextError(err).Err()","    }","    defer rows.Close()","","    // (3) 다운스트림 gRPC 호출 — ctx 그대로 전파!","    //     여기서 새 context.Background() 를 쓰면","    //     상위 취소가 안 먹어 자원이 샌다 (안티패턴)","    ranked, err := s.rank.Score(ctx, &pb.Docs{Rows: rows.IDs()})","    if err != nil {","        return nil, err","    }","","    return &pb.Hit{Docs: ranked.Docs}, nil","}","","// 취소 전파 사슬:","//   client cancel","//     -> Query 핸들러 ctx.Done()","//        -> db.QueryContext 취소","//        -> rank.Score(ctx) 취소","//   한 번의 cancel 이 트리 전체를 멈춘다."],
+    'circuit_breaker.go': ["// Step 4-A. Go 클라이언트 — gobreaker 인터셉터","package main","","import (","    \"context\"","    \"time\"","","    \"github.com/sony/gobreaker\"","    \"google.golang.org/grpc\"",")","","// 회로 상태 3가지","//   CLOSED    : 정상 — 요청 통과, 실패 카운트","//   OPEN      : 차단 — 호출 안 하고 즉시 에러 반환","//   HALF_OPEN : 탐색 — 소수 요청만 흘려 복구 확인","","func newBreaker() *gobreaker.CircuitBreaker {","    return gobreaker.NewCircuitBreaker(gobreaker.Settings{","        Name:        \"ranker\",","        MaxRequests: 3,           // HALF_OPEN 시 시험 요청 수","        Interval:    10 * time.Second, // 카운트 리셋 주기","        Timeout:     15 * time.Second, // OPEN 유지 시간","        ReadyToTrip: func(c gobreaker.Counts) bool {","            // 연속 실패 5회 이상이면 회로 Open","            return c.ConsecutiveFailures >= 5","        },","    })","}","","// gRPC unary 인터셉터로 회로 차단을 모든 호출에 적용","func breakerInterceptor(cb *gobreaker.CircuitBreaker) grpc.UnaryClientInterceptor {","    return func(","        ctx context.Context, method string, req, reply any,","        cc *grpc.ClientConn, invoker grpc.UnaryInvoker,","        opts ...grpc.CallOption,","    ) error {","        // cb.Execute 안에서만 실제 호출이 일어난다","        _, err := cb.Execute(func() (any, error) {","            e := invoker(ctx, method, req, reply, cc, opts...)","            return nil, e","        })","        // 회로가 OPEN 이면 invoker 호출 없이 즉시 반환","        //   err == gobreaker.ErrOpenState (gRPC status 가 아니라 Unavailable 로 감싸 주면 좋다)","        return err","    }","}","","func dialRanker() (*grpc.ClientConn, error) {","    cb := newBreaker()","    return grpc.NewClient(\"ranker:50051\",","        grpc.WithUnaryInterceptor(breakerInterceptor(cb)),","    )","}","","// 효과: ranker 가 죽으면 5번만 실패하고 그 뒤 15초간","//       즉시 에러 -> 스레드 / 커넥션을 죽은 곳에 안 씀"],
+    'envoy_circuit_breaking.yaml': ["# Step 5. Envoy 회로 차단 + outlier detection","# (Istio DestinationRule 도 내부는 이 Envoy 설정으로 변환된다)","","clusters:","  - name: ranker","    connect_timeout: 1s","    type: STRICT_DNS","    lb_policy: ROUND_ROBIN","    # (gRPC 업스트림에 필요한 HTTP/2 옵션과 load_assignment 는 생략)","","    # ── (1) circuit_breakers: 동시성 상한으로 과부하 차단 ──","    circuit_breakers:","      thresholds:","        - priority: DEFAULT","          max_connections: 100     # 이 클러스터로의 최대 연결","          max_pending_requests: 50 # 대기 큐 상한 (넘으면 즉시 실패)","          max_requests: 100        # 동시 요청 상한","          max_retries: 3           # 동시 재시도 상한","","    # ── (2) outlier_detection: 병든 엔드포인트 자동 격리 ──","    outlier_detection:","      consecutive_5xx: 5           # 연속 5xx 5회면","      interval: 10s                # 10초마다 검사","      base_ejection_time: 30s      # 30초간 LB 풀에서 제외","      max_ejection_percent: 50     # 최대 50%까지만 축출(전멸 방지)","      # gRPC 응답은 grpc-status 를 HTTP 코드로 바꿔 센다","      split_external_local_origin_errors: true  # 연결 실패는 따로 센다","","# ─────────────────────────────────────────────","# 두 방어선의 역할 분담","# ─────────────────────────────────────────────","#","#  circuit_breakers   : \"이 클러스터 전체가 너무 바쁘다\"","#                       -> 동시성 상한 초과분을 즉시 실패","#  outlier_detection  : \"특정 인스턴스가 병들었다\"","#                       -> 연속 5xx 인 host 를 LB 에서 축출","#","#  코드(gobreaker)    : 클라이언트 프로세스 안에서 fail fast","#  메시(Envoy)        : 커넥션 / 인스턴스 레벨 방어","#  -> 셋을 겹쳐야 진짜 폭포 장애를 막는다","","# ─────────────────────────────────────────────","# 다음 챕터(V-1-1): grpc-gateway — REST/JSON 브릿지","# ─────────────────────────────────────────────"],
+  };
+
+  const R = {
+    c2s: [[35, 0], [185, 0]], s2c: [[185, 0], [35, 0]],
+    c2o: [[0, -35], [0, -185]], o2c: [[0, -185], [0, -35]],
+    s2d: [[220, -35], [220, -168]], d2s: [[220, -168], [220, -35]],
+    s2r: [[255, 0], [450, 0]], r2s: [[450, 0], [255, 0]],
+    s2r0: [[255, 0], [400, 0], [400, -65], [450, -65]],
+    s2r2: [[255, 0], [400, 0], [400, 65], [450, 65]],
+    s2g: [[255, 0], [316, 0]], g2s: [[316, 0], [255, 0]],
+  };
+  const CAN = ['cl', 'srv', 'wire'];
+  const CHAIN = [...CAN, 'db', 'rk', 'down'];
+  const PG = 50;
+  // 단계마다 장면 값을 처음으로 돌린다 (v 에 없는 값은 앞 단계 값이 남는다)
+  const D = { pg: 0, stop: 0, db: 'on', pods: 'ooo', os: 'on' };
+  const cbTone = (v) => (v === 'OPEN' ? 'bad' : v === 'CLOSED' ? 'good' : '');
+
+  ISO.Lesson({
+    meta: {
+      topic: 'gRPC', topicId: 'grpc', part: 'Part IV. Error · Deadline · Retry', id: 'IV-2-2', kick: 'Part IV. Error · Deadline · Retry · 챕터 4 / 4',
+      title: 'Cancellation & Circuit Breaking', sub: '손을 뗀 요청은 끝까지 끊고, 죽은 곳으로 가는 호출은 문 앞에서 막는다.',
+      chips: ['중급'], back: '../index.html', old: '../part4/IV-2-2.html', next: './V-1-1.html',
+    },
+    hud: [
+      { k: 'ctx', label: 'Search 서버의 ctx', tone: (v) => (typeof v === 'string' && /Canceled|Deadline/.test(v) ? 'bad' : '') },
+      { k: 'cb', label: '회로 (ranker 앞)', tone: cbTone },
+      { k: 'fail', label: '연속 실패', fmt: (v) => Math.round(v) + '<small>회</small>', tone: (v) => (v >= 5 ? 'bad' : '') },
+    ],
+    init: { ctx: null, cb: null, fail: null },
+    viewBox: [-330, -195, 900, 560],
+    boardPos: 'bl',
+    resetRun: true,
+    legend: [['#fde0a8', '요청 · 진행 중 작업'], ['#c5e9b7', '응답 · CLOSED'], ['#f8bdbd', 'RST_STREAM · 실패 · OPEN'], ['#e6e6e1', '멈춤 · 축출']],
+    code: CODE,
+    learn: [['취소가 서버까지 전해지는 길', 0], ['Go 클라이언트에서 취소를 거는 법', 3], ['서버가 취소를 감지하고 아래로 넘기는 법', 6], ['회로 차단으로 폭포 장애를 끊는 법', 8]],
+
+    build(ctx) {
+      const { L, node, tag, spot } = ctx;
+      const wire = node('wire', el('g', { class: 'n' }, L.link)); link(wire, R.c2s);
+      const ow = node('owire', el('g', { class: 'n' }, L.link)); link(ow, R.c2o);
+      const dw = node('dwire', el('g', { class: 'n' }, L.link)); link(dw, R.s2d);
+      const down = node('down', el('g', { class: 'n' }, L.link)); link(down, R.s2r); link(down, R.s2r0); link(down, R.s2r2);
+
+      const clG = node('cl', el('g', { class: 'n' }, L.node));
+      box(clG, { x: -35, y: -35, w: 70, d: 70, h: 55, tone: 'mute' });
+      const srvG = node('srv', el('g', { class: 'n' }, L.node));
+      server(srvG, { x: 185, y: -35, w: 70, d: 70, h: 60, tone: 'app' });
+      const bar = box(srvG, { x: 211, y: -9, w: 18, d: 18, h: 1, z: 60, tone: 'user', noShadow: true });
+      const barT = label(L.fx, { at: [220, 0, 60], text: '', dy: -10, cls: 'mono halo', size: 13 });
+      const oG = node('osaka', el('g', { class: 'n' }, L.node));
+      const osaka = server(oG, { x: -35, y: -255, w: 70, d: 70, h: 60, tone: 'app' });
+      const db = node('db', cyl(L.node, { x: 220, y: -200, r: 30, h: 55, tone: 'db' }));
+
+      // 회로 차단기: 낮은 문 + 위의 신호등
+      const gateG = node('gate', el('g', { class: 'n' }, L.node));
+      box(gateG, { x: 318, y: -22, w: 24, d: 44, h: 34, tone: 'mute' });
+      const lamp = box(gateG, { x: 322, y: -8, w: 16, d: 16, h: 12, z: 34, tone: 'ok', noShadow: true });
+      // Envoy 사이드카 (같은 자리)
+      const envG = node('envoy', el('g', { class: 'n' }, L.node));
+      box(envG, { x: 312, y: -26, w: 36, d: 52, h: 42, tone: 'cache' });
+
+      // ranker 셋
+      const rk = node('rk', el('g', { class: 'n' }, L.node));
+      const pods = [-65, 0, 65].map((y) => server(rk, { x: 450, y: y - 25, w: 50, d: 50, h: 45, tone: 'app' }));
+
+      spot('cl', [0, 0], 60); spot('srv', [220, 0], 64); spot('osaka', [0, -220], 60); spot('db', [220, -200], 50);
+      spot('gate', [330, 0], 46); spot('rk', [475, 0], 100);
+
+      tag('cl', { at: [-35, 35, 0], text: 'Client', dx: -40, dy: 34 });
+      tag('srv', { at: [185, 35, 0], text: 'Search 서버 (tokyo)', dx: -30, dy: 40 });
+      tag('osaka', { at: [35, -185, 0], text: 'Search (osaka)', dx: 60, dy: 14 });
+      tag('db', { at: [250, -200, 40], text: 'DB · QueryContext(ctx)', dx: 50, dy: -24 });
+      tag('gate', { at: [342, -22, 46], text: 'gobreaker', dx: 30, dy: -60, tone: 'mono' });
+      tag('envoy', { at: [348, -26, 42], text: 'Envoy 사이드카', dx: 30, dy: -60 });
+      tag('rk', { at: [500, 90, 0], text: 'ranker × 3', dx: 40, dy: 26 });
+      tag('gone', { at: [0, 0, 55], text: '클라이언트는 이미 떠났다', dx: -60, dy: -70, hand: true, tone: 'bad' });
+      tag('rst', { at: [110, 0, 0], text: 'RST_STREAM', dx: 0, dy: 56, tone: 'bad mono' });
+      tag('rstO', { at: [0, -110, 0], text: 'RST_STREAM', dx: -70, dy: -20, tone: 'bad mono' });
+      tag('leak', { at: [0, 0, 55], text: 'defer cancel() 없음 → 타이머가 남는다', dx: -50, dy: -70, hand: true, tone: 'bad' });
+      tag('eject', { at: [500, 25, 45], text: '연속 5xx 5회 → 30s 축출', dx: 50, dy: -40, tone: 'bad' });
+      tag('ff', { at: [318, 22, 0], text: 'ErrOpenState 즉시 반환', dx: -60, dy: 90, tone: 'bad mono' });
+
+      const last = {};
+      let pgNow = 0;
+      return {
+        pg: () => pgNow,
+        draw(v) {
+          const pg = v.pg == null ? 0 : v.pg; pgNow = pg;
+          const k1 = Math.round(pg) + '|' + (v.stop ? 1 : 0);
+          if (last.pg !== k1) {
+            last.pg = k1;
+            const h = Math.max(1, pg * 1.6);
+            reshape(bar, { h }); paint(bar, v.stop ? 'bad' : 'user');
+            bar.style.display = pg < 0.5 ? 'none' : '';
+            barT._say(pg > 0 ? Math.round(pg) + '/' + PG + ' 페이지' : '');
+            barT.setAttribute('y', (ISO.P(220, 0, 60 + h)[1] - 8).toFixed(1));
+          }
+          const cb = v.cb || 'CLOSED';
+          if (last.cb !== cb) { last.cb = cb; paint(lamp, cb === 'OPEN' ? 'bad' : cb === 'HALF_OPEN' ? 'user' : 'ok'); }
+          const ps = v.pods || 'ooo';
+          if (last.ps !== ps) {
+            last.ps = ps;
+            pods.forEach((p, i) => { const c = ps[i]; dashed(p, c === 'x'); paint(p, c === 'b' ? 'bad' : c === 'x' ? 'mute' : c === 's' ? 'mute' : 'app'); });
+          }
+          const dbs = v.db || 'on';
+          if (last.db !== dbs) { last.db = dbs; paint(db, dbs === 'off' ? 'mute' : dbs === 'run' ? 'user' : 'db'); }
+          const os = v.os || 'on';
+          if (last.os !== os) { last.os = os; paint(osaka, os === 'off' ? 'mute' : os === 'ok' ? 'ok' : 'app'); }
+        },
+        enter() { for (const k in last) delete last[k]; },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '떠난 클라이언트', title: '아무도 기다리지 않는 계산',
+        body: ['클라이언트가 검색을 던지고 곧 포기합니다. 사용자가 탭을 닫았을 수도, 마감이 지났을 수도 있습니다. 그런데 서버는 그 사실을 모른 채 50페이지를 끝까지 훑습니다.', '응답을 받을 사람은 없습니다. 그동안 <b>CPU와 DB 커넥션</b>을 태우고, 아래로 부른 호출까지 유령처럼 남습니다. 취소는 이 낭비를 끊는 장치입니다.'],
+        code: ['cancel_overview.go', 18, 21, [18, 19, 20, 21]],
+        v: { ...D, ctx:'살아 있음', cb: null, fail: null, pg: 0 },
+        show: CAN, tags: ['cl', 'srv', 'gone'], spot: 'srv', flows: [],
+        board: { h: '취소를 모르는 서버', l: 'Client: 포기\nServer: 1 … 50페이지 계속 스캔' },
+        run: async (api) => {
+          api.hide('gone');
+          await api.wait(300);
+          await api.shoot({ path: R.c2s, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          api.set({ pg: PG }, 6000);
+          await api.wait(1200); if (!api.alive()) return;
+          api.burst([0, 0, 55]); api.show('gone');
+        } },
+      { g: '원리', nm: '세 갈래', title: '취소는 세 길로 와서 ctx.Done() 하나로 닫힌다',
+        body: ['취소는 세 가지로 일어납니다. 클라이언트가 cancel()을 부르거나, deadline이 지나거나, 연결이 끊깁니다. 앞의 둘은 HTTP/2 <b>RST_STREAM</b> 프레임으로, 마지막은 연결이 닫히는 것으로 서버에 전해집니다.', '어느 길로 오든 서버 핸들러의 ctx가 취소되고 ctx.Done() 채널이 닫힙니다. ctx.Err()는 context.Canceled나 DeadlineExceeded이고, 각각 같은 이름의 gRPC 코드가 됩니다.'],
+        code: ['cancel_overview.go', 3, 10, [5, 6, 7, 9, 10]],
+        v: { ...D, ctx:'살아 있음', cb: null, fail: null, pg: 0 },
+        show: CAN, tags: ['cl', 'srv', 'rst'], spot: null, flows: [],
+        board: { h: '취소의 세 길', l: 'cancel()      → RST_STREAM\ndeadline 만료 → RST_STREAM\n연결 끊김     → 연결 종료\n→ 서버 <span class="bad">ctx.Done()</span> 닫힘' },
+        run: async (api) => {
+          api.hide('rst');
+          await api.wait(300);
+          await api.shoot({ path: R.c2s, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          api.set({ pg: PG }, 6000);
+          await api.wait(900); if (!api.alive()) return;
+          api.show('rst');
+          await api.shoot({ path: R.c2s, tone: 'bad', speed: 300 }); if (!api.alive()) return;
+          api.set({ pg: api.scene.pg(), stop: 1, ctx: 'Done · Canceled' }, 10);
+          api.burst([220, 0, 60]);
+        } },
+      { g: '원리', nm: 'select 감시', title: '긴 일은 잘게 쪼개고 틈마다 본다',
+        body: ['ctx.Done()은 저절로 일을 멈추지 않습니다. 핸들러가 직접 봐야 합니다. 긴 작업을 작은 덩어리로 쪼개고, 덩어리마다 <b>select</b>로 확인합니다.', 'Done이 닫혀 있으면 그 갈래로 들어가 status.FromContextError로 코드를 만들어 바로 돌려줍니다. 아니면 default로 떨어져 한 덩어리를 처리하고 다음으로 넘어갑니다.'],
+        code: ['cancel_overview.go', 23, 38, [25, 26, 28, 29, 30, 37, 38]],
+        v: { ...D, ctx:'살아 있음', cb: null, fail: null, pg: 0 },
+        show: CAN, tags: ['cl', 'srv'], spot: 'srv', flows: [],
+        board: { h: '감시 지점', l: 'select {\ncase &lt;-ctx.Done(): return <span class="bad">Canceled</span>\ndefault: doOneChunk(i)\n}' },
+        run: async (api) => {
+          await api.wait(300);
+          await api.shoot({ path: R.c2s, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          api.set({ pg: PG }, 6000);
+          await api.wait(1500); if (!api.alive()) return;
+          await api.shoot({ path: R.c2s, tone: 'bad', speed: 320 }); if (!api.alive()) return;
+          api.set({ pg: api.scene.pg(), stop: 1, ctx: 'Done · Canceled' }, 10);
+          await api.shoot({ path: R.s2c, tone: 'bad', speed: 300 });
+        } },
+      { g: '해법', nm: '첫 응답만', title: '두 곳에 던지고 먼저 온 것만 쓴다',
+        body: ['context.WithCancel은 ctx와 cancel 함수를 한 쌍으로 돌려줍니다. 같은 ctx로 tokyo와 osaka에 동시에 검색을 던지고, 먼저 온 응답 하나를 받자마자 <b>cancel()</b>을 부릅니다.', '그 순간 아직 달리는 osaka 호출에 RST_STREAM이 나가고 클라이언트 쪽 호출은 Canceled로 끝납니다. defer cancel()은 함수가 어떤 길로 나가든 남은 호출을 정리하는 안전장치입니다.'],
+        code: ['client_cancel.go', 15, 37, [17, 18, 26, 28, 34, 35]],
+        v: { ...D, ctx:'살아 있음', cb: null, fail: null, pg: 0, os: 'on' },
+        show: [...CAN, 'osaka', 'owire'], tags: ['cl', 'srv', 'osaka', 'rstO'], spot: 'osaka', flows: [], view: [-330, -250, 900, 560],
+        board: { h: '패턴 A', l: 'ctx, cancel := WithCancel(bg)\ngo Query(ctx, tokyo) · go Query(ctx, osaka)\nfirst := &lt;-ch;  <span class="bad">cancel()</span>' },
+        run: async (api) => {
+          api.hide('rstO');
+          await api.wait(300);
+          const slow = api.shoot({ path: R.c2o, tone: 'user', speed: 70 });
+          await api.shoot({ path: R.c2s, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          await api.shoot({ path: R.s2c, tone: 'ok', speed: 300 }); if (!api.alive()) return;
+          api.burst([0, 0, 55], 'ok');
+          api.show('rstO');
+          await api.shoot({ path: R.c2o, tone: 'bad', speed: 300 }); if (!api.alive()) return;
+          api.set({ os: 'off' }, 10);
+          api.burst([0, -220, 60]);
+          await slow;
+        } },
+      { g: '해법', nm: 'deadline과 코드', title: 'WithTimeout도 결국 취소다',
+        body: ['context.WithTimeout(bg, 2s)는 2초 뒤 스스로 취소되는 ctx입니다. 마감이 지나면 RST_STREAM이 나가고 서버 ctx가 닫힙니다. 그래도 cancel()은 defer로 직접 불러야 합니다.', '실패 원인은 status.Code(err)로 가릅니다. <b>Canceled</b>는 내가 포기한 것, DeadlineExceeded는 시간이 모자란 것입니다. 로그를 따로 남기면 원인을 금방 찾습니다.'],
+        code: ['client_cancel.go', 39, 57, [41, 42, 44, 48, 49, 51]],
+        v: { ...D, ctx:'살아 있음', cb: null, fail: null, pg: 0 },
+        show: CAN, tags: ['cl', 'srv', 'rst'], spot: 'srv', flows: [],
+        board: { h: '패턴 B', l: 'WithTimeout(bg, 2s); defer cancel()\nCanceled         → 내가 포기\nDeadlineExceeded → 2초 넘김' },
+        run: async (api) => {
+          api.hide('rst');
+          await api.wait(300);
+          await api.shoot({ path: R.c2s, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          api.set({ pg: PG }, 6000);
+          await api.wait(2000); if (!api.alive()) return;
+          api.show('rst'); api.say('rst', 'RST_STREAM (2초 마감)');
+          await api.shoot({ path: R.c2s, tone: 'bad', speed: 320 }); if (!api.alive()) return;
+          api.set({ pg: api.scene.pg(), stop: 1, ctx: 'Done · DeadlineExceeded' }, 10);
+        } },
+      { g: '주의', nm: 'defer 누락', title: 'cancel()을 안 부르면 새어 나간다',
+        body: ['WithCancel·WithTimeout이 돌려준 cancel을 부르지 않으면, 부모 context가 끝날 때까지 자식 context가 매달려 있고 WithTimeout의 타이머는 마감까지 살아 있습니다. 요청마다 쌓이면 <b>메모리 누수</b>입니다.', 'go vet의 lostcancel 검사가 cancel을 버린 코드를 잡아 줍니다. 만들자마자 defer cancel()을 붙이는 습관이 제일 쌉니다.'],
+        call: ['주의', 'ctx를 만들었으면 바로 다음 줄에 defer cancel().'],
+        code: ['client_cancel.go', 59, 62, [59, 60, 61, 62]],
+        v: { ...D, ctx:null, cb: null, fail: null, pg: 0 },
+        show: CAN, tags: ['cl', 'leak'], spot: 'cl', flows: [],
+        board: { h: '남는 것', l: '자식 context  → 부모에 매달림\n타이머        → 마감까지 살아 있음\ngo vet: <span class="bad">lostcancel</span>' } },
+      { g: '해법', nm: '감지와 전파', title: '서버는 감지하고, 받은 ctx를 아래로 넘긴다',
+        body: ['Search 핸들러는 페이지 루프마다 select로 ctx.Done()을 봅니다. DB에는 <b>QueryContext(ctx)</b>로, ranker에는 rank.Score(ctx, …)로 받은 ctx를 그대로 넘깁니다.', '그래야 클라이언트의 취소가 드라이버와 다운스트림까지 흘러갑니다. 여기서 context.Background()를 새로 만들면 위의 취소가 아래에 닿지 않아 자원이 샙니다.'],
+        code: ['server_cancel.go', 19, 53, [24, 26, 29, 37, 40, 47]],
+        v: { ...D, ctx:'살아 있음', cb: null, fail: null, pg: 0, db: 'on', pods: 'ooo' },
+        show: [...CHAIN, 'dwire'], tags: ['cl', 'srv', 'db', 'rk'], spot: 'srv', flows: [],
+        board: { h: 'Query 핸들러', l: 'for page { select ctx.Done() }\ndb.QueryContext(<span class="hi">ctx</span>, …)\nrank.Score(<span class="hi">ctx</span>, …)' },
+        run: async (api) => {
+          await api.wait(300);
+          await api.shoot({ path: R.c2s, tone: 'user', speed: 300 }); if (!api.alive()) return;
+          api.set({ pg: PG }, 1500);
+          await api.wait(1600); if (!api.alive()) return;
+          api.set({ db: 'run' }, 10);
+          await api.shoot({ path: R.s2d, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          await api.shoot({ path: R.d2s, tone: 'ok', speed: 260 }); if (!api.alive()) return;
+          api.set({ db: 'on' }, 10);
+          await api.shoot({ path: R.s2r, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          await api.shoot({ path: R.r2s, tone: 'ok', speed: 260 }); if (!api.alive()) return;
+          await api.shoot({ path: R.s2c, tone: 'ok', speed: 300 });
+        } },
+      { g: '결과', nm: '취소 사슬', title: 'cancel 한 번이 트리 전체를 멈춘다',
+        body: ['클라이언트가 cancel을 부르면 Query 핸들러의 ctx.Done()이 닫힙니다. 같은 ctx를 받은 DB 쿼리가 끊기고, rank.Score 호출에도 RST_STREAM이 나가 ranker 쪽 ctx까지 닫힙니다.', '한 번의 취소가 위에서 아래로 차례로 번집니다. 핸들러마다 받은 ctx를 넘기기만 하면 이 사슬은 공짜로 생깁니다.'],
+        call: ['핵심', '받은 ctx를 넘기는 한 줄이 취소를 트리 끝까지 데려갑니다.'],
+        code: ['server_cancel.go', 55, 60, [56, 57, 58, 59, 60]],
+        v: { ...D, ctx:'살아 있음', cb: null, fail: null, pg: 0, db: 'run', pods: 'ooo' },
+        show: [...CHAIN, 'dwire'], tags: ['cl', 'srv', 'db', 'rk'], spot: null, flows: [],
+        board: { h: '취소 전파 사슬', l: 'client cancel\n→ Query ctx.Done()\n  → db.QueryContext 취소\n  → rank.Score(ctx) 취소' },
+        run: async (api) => {
+          api.set({ pg: 30 }, 10);
+          await api.wait(700); if (!api.alive()) return;
+          await api.shoot({ path: R.c2s, tone: 'bad', speed: 300 }); if (!api.alive()) return;
+          api.set({ stop: 1, ctx: 'Done · Canceled' }, 10);
+          api.burst([220, 0, 60]);
+          const a = api.shoot({ path: R.s2d, tone: 'bad', speed: 280 });
+          const b = api.shoot({ path: R.s2r, tone: 'bad', speed: 280 });
+          await a; if (!api.alive()) return; api.set({ db: 'off' }, 10);
+          await b; if (!api.alive()) return; api.set({ pods: 'sss' }, 10);
+        } },
+      { g: '문제', nm: '폭포 장애', title: 'ranker가 죽으면 Search까지 잠긴다',
+        body: ['ranker가 모두 죽었는데 Search는 요청마다 계속 부릅니다. 매번 타임아웃까지 기다리니 스레드와 커넥션이 묶이고, 결국 Search도 응답을 못 합니다. 장애가 위로 번지는 <b>폭포</b>입니다.', '회로 차단기는 다운스트림이 연속으로 실패하면 회로를 OPEN으로 엽니다. 그동안은 실제 호출 없이 바로 실패시킵니다. 상태는 CLOSED(통과) · OPEN(차단) · HALF_OPEN(시험) 셋입니다.'],
+        code: ['circuit_breaker.go', 12, 28, [13, 14, 15, 20, 22, 25]],
+        v: { ...D, ctx:null, cb: 'CLOSED', fail: 0, pg: 0, pods: 'bbb' },
+        show: [...CHAIN, 'gate'], tags: ['srv', 'gate', 'rk'], spot: 'gate', flows: [],
+        board: { h: 'gobreaker.Settings', l: 'ReadyToTrip: 연속 실패 ≥ 5 → OPEN\nTimeout 15s   OPEN 유지\nMaxRequests 3 HALF_OPEN 시험 수\nInterval 10s  카운트 리셋' },
+        run: async (api) => {
+          await api.wait(300);
+          for (let i = 1; i <= 5; i++) {
+            await api.shoot({ path: [R.s2r0, R.s2r, R.s2r2][i % 3], tone: 'user', speed: 380 }); if (!api.alive()) return;
+            api.set({ fail: i }, 200);
+            await api.shoot({ path: R.r2s, tone: 'bad', speed: 380 }); if (!api.alive()) return;
+          }
+          api.set({ cb: 'OPEN' }, 10);
+          api.burst([330, 0, 46]);
+        } },
+      { g: '해법', nm: 'fail fast', title: '회로가 열리면 문 앞에서 돌려보낸다',
+        body: ['gobreaker를 unary 인터셉터로 감싸 NewClient에 붙이면, 이 연결의 모든 호출이 cb.Execute를 지납니다. OPEN이면 invoker를 부르지 않고 <b>ErrOpenState</b>를 바로 돌려줍니다. gRPC status가 아니라서 Unavailable로 감싸 주면 호출부가 다루기 쉽습니다.', '15초 뒤 HALF_OPEN이 되어 시험 요청을 몇 개 흘려 보고, 성공하면 CLOSED로 돌아옵니다. gRPC 라이브러리 자체에는 이런 연속 실패 차단기가 없지만, xDS로 설정받는 proxyless gRPC는 동시 요청 상한(gRFC A32)과 outlier detection(gRFC A50)을 지원합니다.'],
+        code: ['circuit_breaker.go', 30, 56, [38, 39, 42, 43, 51, 55, 56]],
+        v: { ...D, ctx:null, cb: 'OPEN', fail: 5, pg: 0, pods: 'bbb' },
+        show: [...CHAIN, 'gate'], tags: ['srv', 'gate', 'rk', 'ff'], spot: 'gate', flows: [],
+        board: { h: '인터셉터', l: 'cb.Execute(func() { invoker(…) })\nOPEN → <span class="bad">ErrOpenState</span> 즉시\n15s 뒤 HALF_OPEN → 성공 → CLOSED' },
+        run: async (api) => {
+          await api.wait(300);
+          for (let i = 0; i < 3; i++) {
+            await api.shoot({ path: R.s2g, tone: 'user', speed: 320 }); if (!api.alive()) return;
+            api.burst([330, 0, 46]);
+            await api.shoot({ path: R.g2s, tone: 'bad', speed: 320 }); if (!api.alive()) return;
+          }
+          api.set({ pods: 'ooo' }, 10);
+          await api.wait(700); if (!api.alive()) return;
+          api.set({ cb: 'HALF_OPEN' }, 10);
+          await api.shoot({ path: R.s2r, tone: 'user', speed: 260 }); if (!api.alive()) return;
+          await api.shoot({ path: R.r2s, tone: 'ok', speed: 260 }); if (!api.alive()) return;
+          api.set({ cb: 'CLOSED', fail: 0 }, 300);
+        } },
+      { g: '해법', nm: 'Envoy', title: '메시에서는 Envoy가 두 겹으로 막는다',
+        body: ['Envoy의 <b>circuit_breakers</b>는 클러스터 전체의 연결·대기 큐·동시 요청·동시 재시도에 상한을 겁니다. 넘친 요청은 큐에 쌓지 않고 바로 실패시킵니다.', 'outlier_detection은 인스턴스 하나를 봅니다. gRPC 응답은 grpc-status를 HTTP 코드로 바꿔(UNAVAILABLE은 503) 세고, 연속 5xx가 5회인 host를 30초 동안 LB 풀에서 뺍니다. 최대 50%까지만 빼서 전멸을 막습니다.'],
+        code: ['envoy_circuit_breaking.yaml', 4, 26, [11, 15, 16, 21, 23, 24, 25]],
+        v: { ...D, ctx:null, cb: null, fail: 0, pg: 0, pods: 'ooo' },
+        show: ['srv', 'down', 'rk', 'envoy'], tags: ['srv', 'envoy', 'rk', 'eject'], spot: 'rk', flows: [],
+        board: { h: '두 겹', l: 'circuit_breakers  클러스터 전체 상한\noutlier_detection 병든 host 축출\nconsecutive_5xx 5 · 30s · 최대 50%' },
+        run: async (api) => {
+          api.hide('eject');
+          await api.wait(300);
+          for (let i = 1; i <= 5; i++) {
+            await api.shoot({ path: R.s2r, tone: 'user', speed: 380 }); if (!api.alive()) return;
+            api.set({ pods: 'obo', fail: i }, 200);
+            await api.shoot({ path: R.r2s, tone: 'bad', speed: 380 }); if (!api.alive()) return;
+          }
+          api.set({ pods: 'oxo' }, 10); api.show('eject');
+          await api.wait(400); if (!api.alive()) return;
+          await api.shoot({ path: R.s2r0, tone: 'user', speed: 300 }); if (!api.alive()) return;
+          await api.shoot({ path: R.s2r2, tone: 'user', speed: 300 });
+        } },
+      { g: '정리', nm: '두 축', title: '취소는 낭비를, 회로 차단은 번짐을 막는다',
+        body: ['취소는 언어의 ctx 하나로 끝납니다. 모든 핸들러가 받은 ctx를 아래로 넘기고, 긴 일에서 ctx.Done()을 봅니다. 회로 차단은 코드(gobreaker)와 인프라(Envoy·Istio)를 겹쳐 씁니다.', '방어선은 셋입니다. 프로세스 안에서 fail fast하는 gobreaker, 클러스터 과부하를 막는 circuit_breakers, 병든 인스턴스를 빼는 outlier_detection. <b>겹쳐야</b> 폭포가 멈춥니다.'],
+        call: ['정리', '다음 장은 grpc-gateway로 REST/JSON 클라이언트를 잇는 방법입니다.'],
+        code: ['envoy_circuit_breaking.yaml', 28, 43, [32, 33, 34, 35, 37, 38, 39]],
+        v: { ...D, ctx:null, cb: 'CLOSED', fail: 0, pg: 0, pods: 'oxo' },
+        show: [...CHAIN, 'dwire', 'gate'], tags: ['cl', 'srv', 'db', 'gate', 'rk'], spot: null, flows: [],
+        board: { h: '방어선 셋', head: true, rows: [['도구', '막는 것'], ['ctx 취소', '헛계산'], ['gobreaker', '죽은 곳 호출'], ['Envoy 상한', '과부하'], ['outlier', '병든 host']] } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

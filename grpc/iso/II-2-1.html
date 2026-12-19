@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client Streaming — N 요청 / 1 응답 · gRPC</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* gRPC II-2-1. Client Streaming — 클라이언트 위 파일 더미가 청크 메시지로 줄지어 떠나고, 서버 sink 가 차오른 뒤 응답 하나가 돌아온다 */
+(() => {
+  const { el, box, server, link, faceText, reshape, TONES } = ISO;
+
+  // 기존 챕터의 코드 (grpc/part2/II-2-1.html 에서. client_upload.go 56줄, recap.proto 27줄만 고침)
+  const CODE = {
+    'upload.proto': ["// Step 1. Client Streaming — .proto 정의","","syntax = \"proto3\";","package upload.v1;","","service UploadService {","  // stream 이 \"요청 타입\" 앞에만 붙는다 → Client Streaming","  //   클라이언트: 여러 UploadRequest 를 연속 전송","  //   서버:       마지막에 UploadResponse 1개 반환","  rpc Upload(stream UploadRequest) returns (UploadResponse);","","  // 비교) Unary — stream 없음, 1:1","  //   rpc GetInfo(InfoRequest) returns (InfoResponse);","  // 비교) Server Streaming — 응답 쪽에 stream","  //   rpc Watch(WatchRequest) returns (stream Event);","}","","// 파일 청크 업로드용 요청 — 한 번에 64KB 씩","message UploadRequest {","  oneof payload {","    FileMeta meta  = 1;   // 첫 메시지: 파일 이름/전체 크기","    bytes    chunk = 2;   // 이후 메시지들: 바이트 청크","  }","}","","message FileMeta {","  string filename    = 1;","  int64  total_bytes = 2;","}","","// 스트림이 끝나야 서버가 딱 1개 반환","message UploadResponse {","  string file_id      = 1;   // 저장된 파일 ID","  int64  bytes_stored = 2;   // 실제 저장 바이트","  uint32 chunk_count  = 3;   // 받은 청크 수","}","","// ─────────────────────────────────────────────","// 언제 쓰나 — 3 대 용도","// ─────────────────────────────────────────────","//  ① 파일/미디어 업로드  : 큰 입력을 청크로 분할 전송","//  ② 배치 집계          : 대량 레코드 → 합계/평균/카운트 1개","//  ③ 대량 로그/메트릭 수집: 이벤트 스트림 → 저장 완료 요약","//","// 공통점: \"많이 보내고, 결과는 하나\" → 왕복(round-trip) 최소화"],
+    'client_upload.go': ["// Step 2. Go 클라이언트 — Send 루프 + CloseAndRecv","package main","","import (","    \"context\"","    \"io\"","    \"log\"","    \"os\"","    \"time\"","","    \"google.golang.org/grpc\"","    \"google.golang.org/grpc/credentials/insecure\"","    pb \"example.com/upload/v1\"",")","","const chunkSize = 64 * 1024 // 64KB","","func uploadFile(client pb.UploadServiceClient, path string) error {","    ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)","    defer cancel()","","    // (1) 스트림 열기 — 아직 아무것도 안 보냄","    stream, err := client.Upload(ctx)","    if err != nil {","        return err","    }","","    file, err := os.Open(path)","    if err != nil {","        return err","    }","    defer file.Close()","","    // (2) 첫 메시지: 메타데이터","    info, _ := file.Stat()","    if err := stream.Send(&pb.UploadRequest{","        Payload: &pb.UploadRequest_Meta{","            Meta: &pb.FileMeta{","                Filename:   info.Name(),","                TotalBytes: info.Size(),","            },","        },","    }); err != nil {","        return err","    }","","    // (3) 청크를 반복 Send — 여기가 \"N 요청\"","    buf := make([]byte, chunkSize)","    for {","        n, err := file.Read(buf)","        if n > 0 {","            // Send 는 flow control 로 백프레셔가 걸린다","            if err := stream.Send(&pb.UploadRequest{","                Payload: &pb.UploadRequest_Chunk{Chunk: buf[:n]},","            }); err != nil {","                if err == io.EOF { _, err = stream.CloseAndRecv() }; return err // io.EOF 면 진짜 status 를 꺼낸다","            }","        }","        if err == io.EOF {","            break // 파일 끝 → 전송 루프 종료","        }","        if err != nil {","            return err","        }","    }","","    // (4) CloseAndRecv — 스트림 닫고 응답 1개 수신","    //     이 한 줄이 EOF 전송 + 응답 대기를 동시에 한다","    resp, err := stream.CloseAndRecv()","    if err != nil {","        return err","    }","","    log.Printf(\"업로드 완료: id=%s bytes=%d chunks=%d\",","        resp.FileId, resp.BytesStored, resp.ChunkCount)","    return nil","}","","func main() {","    conn, err := grpc.NewClient(","        \"localhost:50051\",","        grpc.WithTransportCredentials(insecure.NewCredentials()),","    )","    if err != nil { log.Fatal(err) }","    defer conn.Close()","","    client := pb.NewUploadServiceClient(conn)","    if err := uploadFile(client, \"./video.mp4\"); err != nil {","        log.Fatal(err)","    }","}"],
+    'server_upload.go': ["// Step 3. Go 서버 — Recv 루프 + SendAndClose","package main","","import (","    \"io\"","    \"log\"","    \"net\"","","    \"google.golang.org/grpc\"","    \"google.golang.org/grpc/codes\"","    \"google.golang.org/grpc/status\"","    pb \"example.com/upload/v1\"",")","","type uploadServer struct {","    pb.UnimplementedUploadServiceServer","}","","// Upload 는 스트림 핸들 하나만 받는다 (ctx 는 stream 안에)","func (s *uploadServer) Upload(stream pb.UploadService_UploadServer) error {","    var (","        filename   string","        totalBytes int64","        chunkCount uint32","    )","    sink := newFileSink() // 실제로는 임시 파일/오브젝트 스토리지","","    // (1) Recv 루프 — \"N 요청\" 을 하나씩 꺼낸다","    for {","        req, err := stream.Recv()","        if err == io.EOF {","            break // 클라이언트가 스트림을 닫음 → 집계 마무리","        }","        if err != nil {","            return err // 클라 취소/전송 오류","        }","","        // (2) 메시지 종류별 누적 — 답하지 않고 모으기만","        switch p := req.Payload.(type) {","        case *pb.UploadRequest_Meta:","            filename = p.Meta.Filename","            totalBytes = p.Meta.TotalBytes","            log.Printf(\"수신 시작: %s (%d bytes)\", filename, totalBytes)","        case *pb.UploadRequest_Chunk:","            if _, err := sink.Write(p.Chunk); err != nil {","                // (3) 부분 실패 — EOF 안 기다리고 즉시 종료","                return status.Errorf(codes.Internal,","                    \"청크 저장 실패: %v\", err)","            }","            chunkCount++","        }","    }","","    // (4) 스트림 종료 후 최종 응답 1개 생성","    fileID, stored, err := sink.Commit(filename)","    if err != nil {","        return status.Errorf(codes.Internal, \"commit 실패: %v\", err)","    }","","    // (5) SendAndClose — 응답 전송 + 스트림 닫기","    return stream.SendAndClose(&pb.UploadResponse{","        FileId:      fileID,","        BytesStored: stored,","        ChunkCount:  chunkCount,","    })","}","","func main() {","    lis, _ := net.Listen(\"tcp\", \":50051\")","    srv := grpc.NewServer()","    pb.RegisterUploadServiceServer(srv, &uploadServer{})","    log.Println(\"listening :50051\")","    srv.Serve(lis)","}"],
+    'upload_python.py': ["# Step 4. Python gRPC — 클라이언트 + 서버 동시","","import grpc","import upload_pb2","import upload_pb2_grpc","from concurrent import futures","from typing import Iterator","","CHUNK_SIZE = 64 * 1024  # 64KB","","# ─────────────────────────────────────────────","# 1) 클라이언트 — 요청을 yield 하는 제너레이터","# ─────────────────────────────────────────────","","def request_chunks(path: str) -> Iterator[upload_pb2.UploadRequest]:","    \"\"\"파일을 청크로 나눠 요청 메시지를 하나씩 흘려보낸다.\"\"\"","    import os","    size = os.path.getsize(path)","    # 첫 메시지: 메타데이터","    yield upload_pb2.UploadRequest(","        meta=upload_pb2.FileMeta(filename=os.path.basename(path),","                                 total_bytes=size),","    )","    # 이후: 청크 반복 yield (\"N 요청\")","    with open(path, \"rb\") as f:","        while True:","            chunk = f.read(CHUNK_SIZE)","            if not chunk:","                break","            yield upload_pb2.UploadRequest(chunk=chunk)","","","def upload_file(stub, path: str) -> None:","    \"\"\"제너레이터를 그대로 넘기면 응답 1개가 돌아온다.\"\"\"","    # 반환값 = 서버 응답 1개 (Go 의 CloseAndRecv 에 해당)","    resp = stub.Upload(request_chunks(path), timeout=30.0)","    print(f\"업로드 완료: id={resp.file_id} \"","          f\"bytes={resp.bytes_stored} chunks={resp.chunk_count}\")","","","# ─────────────────────────────────────────────","# 2) 서버 — request_iterator 를 for 로 소진","# ─────────────────────────────────────────────","","class UploadService(upload_pb2_grpc.UploadServiceServicer):","    \"\"\"청크 스트림을 받아 저장하고 요약 1개를 반환한다.\"\"\"","","    def Upload(self, request_iterator, context) -> upload_pb2.UploadResponse:","        filename = \"\"","        chunk_count = 0","        stored = 0","        sink = FileSink()","","        # for 문이 스트림 종료(EOF)를 알아서 처리","        for req in request_iterator:","            kind = req.WhichOneof(\"payload\")","            if kind == \"meta\":","                filename = req.meta.filename","                print(f\"수신 시작: {filename} ({req.meta.total_bytes} bytes)\")","            elif kind == \"chunk\":","                try:","                    stored += sink.write(req.chunk)","                except OSError as e:","                    # 부분 실패 — 즉시 중단","                    context.abort(grpc.StatusCode.INTERNAL,","                                  f\"청크 저장 실패: {e}\")","                chunk_count += 1","","        # 루프 종료 후 최종 응답 1개 return (= SendAndClose)","        file_id = sink.commit(filename)","        return upload_pb2.UploadResponse(","            file_id=file_id,","            bytes_stored=stored,","            chunk_count=chunk_count,","        )","","","def serve() -> None:","    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))","    upload_pb2_grpc.add_UploadServiceServicer_to_server(UploadService(), server)","    server.add_insecure_port(\"[::]:50051\")","    server.start()","    print(\"listening :50051\")","    server.wait_for_termination()","","","if __name__ == \"__main__\":","    serve()"],
+    'recap.proto': ["// Step 5. Client Streaming 한 장 요약","","// ─────────────────────────────────────────────","// 4 스트리밍 패턴 속 위치","// ─────────────────────────────────────────────","//  Unary            : rpc F(Req) returns (Resp)              1:1","//  Server Streaming : rpc F(Req) returns (stream Resp)       1:N","//  Client Streaming : rpc F(stream Req) returns (Resp)   ← 여기 N:1","//  Bidirectional    : rpc F(stream Req) returns (stream Resp) N:N","","// ─────────────────────────────────────────────","// 송신 / 수신 API 매핑","// ─────────────────────────────────────────────","//  방향        |  Go                        |  Python","//  ─────────  +  ───────────────────────  +  ─────────────────────","//  클라 전송   |  stream.Send(&req) 반복    |  yield req (제너레이터)","//  클라 종료   |  stream.CloseAndRecv()     |  제너레이터 소진","//  클라 수신   |  CloseAndRecv 의 반환값    |  stub.Upload(...) 반환값","//  서버 수신   |  stream.Recv() + io.EOF    |  for req in iterator","//  서버 응답   |  stream.SendAndClose(&r)   |  return resp","","// ─────────────────────────────────────────────","// 3 대 함정","// ─────────────────────────────────────────────","//  ⚠ 종료 신호 누락","//    CloseAndRecv / 제너레이터 종료를 빠뜨리면","//    → 서버가 io.EOF 를 못 받아 데드라인/취소까지 대기 (행)","//","//  ⚠ 응답은 반드시 1개","//    루프 안에서 여러 번 응답하려 하면 X","//    → 그건 Bidirectional 스트리밍의 영역","//","//  ⚠ 부분 실패는 즉시 에러","//    중간 오류 시 EOF 를 기다리지 말고","//    → status.Error / context.abort 로 바로 끊어 자원 절약","","// ─────────────────────────────────────────────","// 백프레셔 (backpressure)","// ─────────────────────────────────────────────","//   HTTP/2 flow control 이 자동 처리","//   클라가 서버보다 빠르면 Send 가 자연히 대기","//   → 메모리 폭주 없이 안전하게 대량 전송","","// ─────────────────────────────────────────────","// 다음 챕터(II-2-2): Bidirectional Streaming — N 요청 ↔ N 응답","// ─────────────────────────────────────────────","//   양쪽 모두 stream: 클라와 서버가 각자 원할 때 계속 보낸다","//   실시간 채팅, 협업 편집, 게임 상태 동기화 등"],
+  };
+
+  // 세계 좌표: 클라이언트(왼쪽 위, 위에 파일 더미) → HTTP/2 연결 → 서버(오른쪽 아래, 뒤에 sink)
+  const W0 = 40, W1 = 360, REQ_Y = -14, RES_Y = 14, WZ = 4;
+  const META = ['#fde7f3', '#f9c6df', '#f2a5c9']; // FileMeta 메시지
+  const R = {
+    req: [[W0, REQ_Y, WZ], [W1, REQ_Y, WZ]],
+    res: [[W1, RES_Y, WZ], [W0, RES_Y, WZ]],
+    sink: [[430, -45, 0], [432, -100, 0]],
+  };
+  const CH = 65536, TOTAL = 4 * CH; // 예시: 64KB 청크 4개
+  const FULL = { sent: 0, stored: 0, resp: 0, code: null, left: 4, meta: 1, win: 0 };
+  const DONE = { sent: 5, stored: TOTAL, resp: 1, code: 'OK (0)', left: 0, meta: 0, win: 0 };
+  const BASE = ['client', 'server', 'wire', 'lanes', 'file', 'sink'];
+  const SV = [405, 0, 100], CL = [0, 0, 90];
+
+  // 업로드 한 번: meta → 청크 4개 → (닫기) → 응답 1개. o.failAt: 그 번째 청크에서 서버 저장 실패, o.noClose: 닫지 않음
+  async function upload(api, o = {}) {
+    let sent = 0; const ps = [];
+    const arrive = (p, f) => ps.push(p.then(() => { if (api.alive()) f(); }));
+    api.set({ meta: 0 }, 1);
+    arrive(api.shoot({ path: R.req, tone: META, speed: 260 }), () => { api.set({ sent: ++sent }, 120); api.burst(SV, 'warn'); });
+    for (let i = 1; i <= 4; i++) {
+      await api.wait(o.gap || 420); if (!api.alive()) return false;
+      if (o.failAt && i > o.failAt) { api.show('sendEof'); break; }
+      api.set({ left: 4 - i }, 1);
+      arrive(api.shoot({ path: R.req, tone: 'user', speed: 260 }), () => {
+        api.set({ sent: ++sent }, 120);
+        if (o.failAt === i) return;
+        api.set({ stored: i * CH }, 300); api.shoot({ path: R.sink, tone: 'user', speed: 200 });
+      });
+      if (o.failAt === i) {
+        await Promise.all(ps); if (!api.alive()) return false;
+        api.burst(SV); api.show('internal');
+        await api.shoot({ path: R.res, tone: 'bad', speed: 280 }); if (!api.alive()) return false;
+        api.burst(CL); api.set({ code: 'Internal (13)' }, 1);
+      }
+    }
+    await Promise.all(ps); if (!api.alive()) return false;
+    if (o.failAt) return true;
+    if (o.noClose) { api.show('hang'); return true; }
+    await api.wait(300); if (!api.alive()) return false;
+    await api.shoot({ path: R.req, tone: 'dark', speed: 280 }); if (!api.alive()) return false;
+    api.burst(SV, 'ok');
+    await api.wait(450); if (!api.alive()) return false;
+    await api.shoot({ path: R.res, tone: 'ok', speed: 260, size: 13 }); if (!api.alive()) return false;
+    api.burst(CL, 'ok'); api.set({ resp: 1, code: 'OK (0)' }, 200);
+    return api.alive();
+  }
+
+  ISO.Lesson({
+    meta: {
+      topic: 'gRPC', topicId: 'grpc', part: 'Part II. Streaming — 4가지 RPC 모드', id: 'II-2-1', kick: 'Part II. Streaming — 4가지 RPC 모드 · 챕터 3 / 4',
+      title: 'Client Streaming — N 요청 / 1 응답', sub: '청크를 줄지어 보내고, 다 받은 서버가 결과 하나를 돌려준다.',
+      chips: ['중급'], back: '../index.html', old: '../part2/II-2-1.html', next: './II-2-2.html',
+    },
+    resetRun: true,
+    hud: [
+      { k: 'sent', label: '보낸 요청 메시지', fmt: 'int' },
+      { k: 'stored', label: '서버 누적 바이트 (예시)', fmt: 'int' },
+      { k: 'resp', label: '받은 응답 메시지', fmt: 'int' },
+      { k: 'code', label: '상태 코드', tone: (v) => (v && !/^OK/.test(v) ? 'bad' : v ? 'good' : '') },
+    ],
+    init: FULL,
+    viewBox: [-260, -185, 940, 450],
+    boardPos: 'bl',
+    legend: [[META[1], 'FileMeta (첫 메시지)'], ['#fde0a8', '청크 메시지 64KB'], ['#2c313b', '클라이언트 닫기 (EOF)'], ['#c5e9b7', 'UploadResponse'], ['#f8bdbd', '오류 status']],
+    code: CODE,
+    learn: [['stream이 요청 쪽에만 붙는 계약', 1], ['Send 반복과 CloseAndRecv', 3], ['서버 Recv 루프와 SendAndClose', 6], ['종료 신호 · 응답 1개 · 부분 실패', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // HTTP/2 연결
+      node('wire', box(L.floor, { x: W0, y: -30, w: W1 - W0, d: 60, h: WZ, tone: 'mute' }));
+      const lanes = node('lanes', el('g', { class: 'n' }, L.link));
+      link(lanes, R.req, 'soft'); link(lanes, R.res, 'soft');
+
+      // 클라이언트 · 서버
+      const cl = node('client', server(L.node, { x: -40, y: -40, w: 80, d: 80, h: 90, tone: 'app' }));
+      const clT = faceText(L.node, { at: [-32, 40, 34], face: 'left', text: 'Go client', size: 12, fit: 66 });
+      node('server', server(L.node, { x: 360, y: -45, w: 90, d: 90, h: 100, tone: 'cache' }));
+      faceText(L.node, { at: [366, 45, 40], face: 'left', text: 'UploadService', size: 12, fit: 80 });
+
+      // 파일 더미: 클라이언트 위 청크 4장 + 맨 위 FileMeta
+      const fg = node('file', el('g', { class: 'n' }, L.node));
+      const chunks = [];
+      for (let k = 0; k < 4; k++) chunks.push(box(fg, { x: -28, y: -28, w: 56, d: 56, h: 10, z: 92 + k * 12, tone: 'user', noShadow: true }));
+      const meta = box(fg, { x: -22, y: -22, w: 44, d: 44, h: 6, z: 140, tone: META, noShadow: true });
+
+      // sink: 서버 뒤 그릇, 받은 바이트만큼 찬다
+      const sg = node('sink', el('g', { class: 'n' }, L.node));
+      link(sg, R.sink, 'soft');
+      box(sg, { x: 400, y: -160, w: 64, d: 60, h: 3, tone: 'mute' });
+      const fill = box(sg, { x: 404, y: -156, w: 56, d: 52, h: 1, z: 3, tone: 'user', noShadow: true });
+      box(sg, { x: 400, y: -160, w: 64, d: 60, h: 66, dash: true });
+
+      // 서버 쪽 HTTP/2 수신 윈도우 (4칸)
+      const winG = node('window', el('g', { class: 'n' }, L.node));
+      box(winG, { x: 256, y: -52, w: 84, d: 18, h: 3, tone: 'mute' });
+      const slots = [];
+      for (let i = 0; i < 4; i++) slots.push(box(winG, { x: 260 + i * 20, y: -49, w: 16, d: 12, h: 9, z: 3, tone: 'mute', noShadow: true }));
+
+      // 바닥 강조 고리
+      spot('client', [0, 0], 70); spot('server', [405, 0], 76); spot('wire', [200, 0], 110); spot('sink', [432, -130], 52);
+      spot('window', [298, -43], 52);
+      ctx.spot('file', [0, 0], 46, { front: true });
+
+      // 꼬리표
+      tag('file', { at: [-28, 28, 140], text: 'video.mp4 · 64KB 청크', dx: -90, dy: -10 });
+      tag('meta', { at: [22, -22, 146], text: 'FileMeta 먼저', dx: 80, dy: -10, tone: 'mono' });
+      tag('client', { at: [-40, 40, 20], text: 'stream.Send(&req) 반복', dx: -40, dy: 70, tone: 'mono' });
+      tag('server', { at: [450, 0, 60], text: 'Upload(stream) error', dx: 70, dy: 50, tone: 'mono' });
+      tag('sink', { at: [464, -130, 66], text: 'sink · 임시 파일', dx: 60, dy: -30 });
+      tag('close', { at: [40, 0, 45], text: 'CloseAndRecv()', dx: 70, dy: -70, tone: 'mono' });
+      tag('eof', { at: [360, 0, 60], text: 'Recv → io.EOF', dx: -50, dy: -100, tone: 'brand mono' });
+      tag('resp', { at: [W0, RES_Y, WZ], text: 'UploadResponse 1개', dx: 110, dy: 60, tone: 'brand' });
+      tag('handle', { at: [40, 0, 45], text: 'stream 핸들 · 보낸 것 0개', dx: 70, dy: -70, tone: 'mono' });
+      tag('window', { at: [300, -45, 12], text: 'HTTP/2 수신 윈도우', dx: 30, dy: -80 });
+      tag('sendwait', { at: [0, 0, 150], text: 'Send 대기', dx: 90, dy: -10, hand: true, tone: 'bad' });
+      tag('hang', { at: [405, 0, 100], text: '언제 끝나지?', dx: 100, dy: -60, hand: true, tone: 'bad' });
+      tag('internal', { at: [405, 0, 100], text: 'Internal (13) 즉시 반환', dx: 90, dy: -80, tone: 'bad mono' });
+      tag('sendEof', { at: [0, 0, 150], text: '다음 Send → io.EOF', dx: 90, dy: -10, tone: 'bad mono' });
+      tag('once', { at: [200, RES_Y, 4], text: '응답은 끝에 1개', dx: 150, dy: -60, hand: true, tone: 'brand' });
+      tag('big', { at: [200, REQ_Y, 4], text: '통째로 한 덩어리', dx: 20, dy: -90, hand: true, tone: 'bad' });
+      tag('pyc', { at: [-40, 40, 20], text: 'yield UploadRequest(...)', dx: -40, dy: 70, tone: 'mono' });
+      tag('pys', { at: [450, 0, 60], text: 'for req in request_iterator', dx: 60, dy: 50, tone: 'mono' });
+
+      // 상시 흐름 (정리 단계): 청크가 줄지어 서버로
+      Object.assign(FLOW, {
+        chunks: { path: R.req, rate: 2, speed: 240, tone: 'user' },
+        store: { path: R.sink, rate: 2, speed: 200, tone: 'user' },
+      });
+
+      let nl = -1, nw = -1;
+      return {
+        enter(s) {
+          const py = s.nm === 'Python';
+          ISO.paint(cl, py ? 'user' : 'app');
+          clT._say(py ? 'Python' : 'Go client');
+        },
+        draw(v) {
+          const l = Math.round(v.left);
+          if (l !== nl) { chunks.forEach((c, k) => c.classList.toggle('off', k >= l)); nl = l; }
+          meta.classList.toggle('off', v.meta < 0.5);
+          reshape(fill, { h: 1 + 60 * Math.max(0, Math.min(1, v.stored / TOTAL)) });
+          const w = Math.round(v.win);
+          if (w !== nw) {
+            slots.forEach((b, i) => { const t = TONES[i < w ? (w >= 4 ? 'bad' : 'user') : 'mute']; b._faces.top.setAttribute('fill', t[0]); b._faces.left.setAttribute('fill', t[1]); b._faces.right.setAttribute('fill', t[2]); });
+            nw = w;
+          }
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '통째 업로드', title: '수백 MB 파일을 요청 하나에 담으면',
+        body: ['Unary로 파일을 올리면 파일 전체가 요청 메시지 하나에 들어갑니다. 수백 MB라면 클라이언트도 서버도 그만큼을 메모리에 통째로 올려야 하고, 전송이 끝나기 전에는 서버가 아무 일도 시작하지 못합니다.', '배치 집계나 로그 수집도 같습니다. 보낼 것은 많고 돌려받을 결과는 <b>하나</b>뿐인데, 한 번에 다 싸서 보내거나 건마다 왕복하는 수밖에 없습니다.'],
+        code: ['upload.proto', 38, 45, [41, 42, 43, 45]],
+        v: FULL, show: BASE, tags: ['big', 'file', 'sink'], spot: 'wire', flows: [],
+        board: { h: '많이 보내고 결과는 하나', head: true, rows: [['용도', '보내는 것', '받는 것'], ['파일 업로드', '청크 여러 개', '저장 결과'], ['배치 집계', '레코드 여러 건', '합계 · 평균'], ['로그 수집', '이벤트 여러 건', '저장 요약']] },
+        run: async (api) => {
+          await api.wait(400);
+          api.set({ left: 0, meta: 0 }, 1);
+          await api.shoot({ path: R.req, tone: 'user', speed: 110, size: 26 }); if (!api.alive()) return;
+          api.burst(SV, 'warn'); api.set({ sent: 1, stored: TOTAL }, 600);
+        } },
+      { g: '원리', nm: '요청 쪽 stream', title: 'stream은 요청 타입 앞에만',
+        body: ['Client Streaming은 클라이언트가 한 RPC 위에서 요청 메시지를 여러 개 연달아 보내고, 서버는 그 스트림이 끝났을 때 응답을 <b>1개</b>만 돌려줍니다.', '.proto에서는 요청 타입 앞에만 stream이 붙습니다. 서버는 메시지마다 답하지 않고 모으기만 하다가, 끝났다는 신호를 받고 최종 결과를 만듭니다. 예시로 meta 1개와 64KB 청크 4개를 보냅니다.'],
+        call: ['핵심', '요청 쪽 stream = N 요청 / 1 응답. 왕복이 한 번으로 줄어듭니다.'],
+        code: ['upload.proto', 6, 16, [7, 8, 9, 10]],
+        v: FULL, show: BASE, tags: ['file', 'once', 'sink'], spot: 'wire', flows: [],
+        board: { h: 'stream이 붙는 자리', head: true, rows: [['모드', '요청', '응답'], ['Unary', 'Req', 'Resp'], ['Server Streaming', 'Req', 'stream Resp'], ['<span class="hi">Client Streaming</span>', '<span class="hi">stream Req</span>', 'Resp']] },
+        run: async (api) => { await api.wait(400); await upload(api); } },
+      { g: '원리', nm: 'oneof 메시지', title: '첫 메시지는 meta, 나머지는 chunk',
+        body: ['UploadRequest는 oneof payload로 두 얼굴을 갖습니다. 첫 메시지에는 FileMeta(파일 이름과 전체 크기)를 담아 서버가 저장 위치와 크기를 미리 잡게 하고, 이후 메시지에는 bytes chunk를 담습니다.', '응답 UploadResponse에는 file_id, bytes_stored, chunk_count가 들어갑니다. 응답 타입 앞에는 stream이 없으니 <b>최종 결과 하나</b>뿐입니다.'],
+        code: ['upload.proto', 18, 36, [20, 21, 22, 27, 28, 33, 34, 35]],
+        v: FULL, show: BASE, tags: ['meta', 'file'], spot: 'file', flows: [],
+        board: { h: '한 스트림 안의 메시지', l: '#1  meta  {filename, total_bytes}\n#2  chunk 64KB\n#3  chunk 64KB\n…\n응답 {file_id, bytes_stored, chunk_count}' },
+        run: async (api) => { await api.wait(400); await upload(api); } },
+      { g: '해법', nm: '열고 meta 보내기', title: 'Upload(ctx)는 핸들만 주고, 첫 Send는 meta',
+        body: ['client.Upload(ctx)는 스트림 핸들만 돌려줍니다. 이 시점에 보낸 메시지는 0개입니다. 데드라인 30초는 업로드 전체에 걸립니다. 파일을 열고 defer로 닫기를 예약한 뒤, Stat()으로 얻은 이름과 크기를 FileMeta로 감싸 <b>첫 Send</b>를 보냅니다.', 'Send가 실패하면 스트림은 이미 깨진 상태입니다. 루프로 들어가지 않고 바로 반환하고, 재시도는 새 스트림에서 합니다.'],
+        code: ['client_upload.go', 22, 45, [23, 28, 35, 36, 37, 38, 39, 40, 44]],
+        v: FULL, show: BASE, tags: ['handle', 'meta'], spot: 'client', flows: [],
+        board: { h: '지금까지', l: 'stream, _ := client.Upload(ctx)\n보낸 메시지  0 → <span class="hi">1 (meta)</span>\n데드라인      30초 (업로드 전체)' },
+        run: async (api) => {
+          await api.wait(900); if (!api.alive()) return;
+          api.set({ meta: 0 }, 1);
+          await api.shoot({ path: R.req, tone: META, speed: 240 }); if (!api.alive()) return;
+          api.set({ sent: 1 }, 150); api.burst(SV, 'warn');
+        } },
+      { g: '해법', nm: '청크 Send 반복', title: '64KB 버퍼 하나로 읽고 Send를 반복',
+        body: ['버퍼 64KB를 한 번 만들어 돌려 쓰므로 파일 크기와 상관없이 메모리가 일정합니다. 읽은 만큼 buf[:n]을 잘라 Send하고, file.Read가 io.EOF를 주면 루프를 나옵니다. 이것은 <b>파일의 끝</b>이지 스트림의 끝이 아닙니다.', '서버가 느리면 HTTP/2 흐름 제어가 Send를 알아서 기다리게 합니다. 서버 쪽 수신 윈도우가 차면 클라이언트는 자리가 날 때까지 멈춥니다.'],
+        code: ['client_upload.go', 47, 65, [48, 50, 52, 53, 54, 59, 60]],
+        v: { ...FULL, meta: 0, sent: 1 }, show: [...BASE, 'window'], tags: ['client', 'window'], spot: 'window', flows: [],
+        board: { h: '파일 EOF ≠ 스트림 EOF', l: 'file.Read → io.EOF\n→ for 루프만 끝\n→ 서버는 <span class="bad">아직 모름</span>' },
+        run: async (api) => {
+          await api.wait(400);
+          for (let i = 1; i <= 4; i++) { api.set({ left: 4 - i }, 1); await api.shoot({ path: [[W0, REQ_Y, WZ], [270, REQ_Y, WZ]], tone: 'user', speed: 300 }); if (!api.alive()) return; api.set({ sent: 1 + i, win: i }, 120); }
+          api.show('sendwait');
+          await api.wait(1500); if (!api.alive()) return;
+          api.hide('sendwait');
+          for (let i = 1; i <= 4; i++) { api.shoot({ path: [[270, REQ_Y, WZ], [W1, REQ_Y, WZ]], tone: 'user', speed: 240 }).then(() => { if (api.alive()) { api.set({ stored: i * CH }, 200); api.shoot({ path: R.sink, tone: 'user', speed: 200 }); } }); api.set({ win: 4 - i }, 150); await api.wait(450); if (!api.alive()) return; }
+        } },
+      { g: '해법', nm: 'CloseAndRecv', title: 'CloseAndRecv 한 줄로 닫고 받는다',
+        body: ['stream.CloseAndRecv()는 두 가지를 한 번에 합니다. 클라이언트 → 서버 방향을 닫아 서버에 EOF를 보내고, 그 자리에서 서버가 만든 응답 1개를 기다려 받습니다.', '이 줄을 빠뜨리면 서버는 스트림이 끝났다는 걸 모른 채 계속 기다립니다. 받은 응답에서 FileId, BytesStored, ChunkCount를 꺼내 기록합니다.'],
+        call: ['핵심', '다 보냈어도 닫지 않으면 서버는 응답을 만들지 않습니다.'],
+        code: ['client_upload.go', 67, 77, [69, 70, 74, 75]],
+        v: { ...FULL, meta: 0, left: 0, sent: 5, stored: TOTAL }, show: BASE, tags: ['close', 'resp'], spot: 'client', flows: [],
+        board: { h: 'CloseAndRecv', l: '→ EOF (보내기 닫음)\n← UploadResponse 1개\n   file_id · bytes_stored · chunk_count' },
+        run: async (api) => {
+          await api.wait(500);
+          await api.shoot({ path: R.req, tone: 'dark', speed: 280 }); if (!api.alive()) return;
+          api.burst(SV, 'ok'); await api.wait(450); if (!api.alive()) return;
+          await api.shoot({ path: R.res, tone: 'ok', speed: 260, size: 13 }); if (!api.alive()) return;
+          api.burst(CL, 'ok'); api.set({ resp: 1, code: 'OK (0)' }, 200);
+        } },
+      { g: '해법', nm: '서버 Recv 루프', title: '서버는 stream 하나를 받아 Recv를 돈다',
+        body: ['서버 핸들러는 ctx와 req가 아니라 스트림 핸들 하나만 받습니다. ctx는 stream.Context()에 있습니다. UploadService_UploadServer는 지금 생성기에서 grpc.ClientStreamingServer[UploadRequest, UploadResponse]의 별칭입니다.', '응답 하나를 만들려면 루프 밖에 누적할 그릇(파일명, 크기, 청크 수, sink)이 있어야 합니다. Recv가 <b>io.EOF</b>를 주면 클라이언트가 닫았다는 뜻이라 루프를 나오고, 그 밖의 error면 지금까지 모은 것을 버리고 반환합니다.'],
+        code: ['server_upload.go', 19, 37, [20, 21, 26, 30, 31, 32, 34, 35]],
+        v: FULL, show: BASE, tags: ['server', 'eof'], spot: 'server', flows: [],
+        board: { h: 'Recv가 돌려주는 것', l: 'req, nil     → 누적하고 계속\nnil, <span class="ok">io.EOF</span>  → 루프 끝 (정상)\nnil, err      → <span class="bad">return err</span>' },
+        run: async (api) => { await api.wait(400); await upload(api); } },
+      { g: '해법', nm: '모으기만 한다', title: '답하지 않고 모으기만 한다',
+        body: ['oneof는 타입 스위치로 가릅니다. meta면 파일 이름과 전체 크기를 받아 두고, chunk면 sink에 쓰고 개수만 셉니다. 메시지마다 응답하지 않는 것이 Client Streaming 서버의 규칙입니다.', '쓰기가 실패하면 EOF를 기다리지 않고 바로 status.Errorf(codes.<b>Internal</b>, ...)를 반환합니다. 그러면 클라이언트의 CloseAndRecv가 그 에러를 받습니다.'],
+        code: ['server_upload.go', 38, 52, [39, 40, 41, 44, 45, 47, 50]],
+        v: FULL, show: BASE, tags: ['sink'], spot: 'sink', flows: [],
+        board: { h: '누적 (예시)', l: 'meta   → filename, totalBytes\nchunk  → sink.Write, chunkCount++\n× 4    → 262,144 바이트' },
+        run: async (api) => { await api.wait(400); await upload(api); } },
+      { g: '결과', nm: 'SendAndClose', title: 'EOF 뒤에 커밋하고 응답 하나',
+        body: ['루프를 빠져나온 뒤에야 sink.Commit으로 최종 파일 ID와 저장 바이트를 확정합니다. 집계 마무리는 반드시 루프 밖에서 합니다.', 'stream.SendAndClose(&resp)가 응답 1개를 보내면서 서버 → 클라이언트 방향을 닫습니다. 이것으로 스트림이 완전히 끝납니다.'],
+        code: ['server_upload.go', 54, 66, [55, 61, 62, 63, 64]],
+        v: FULL, show: BASE, tags: ['once', 'sink'], spot: 'server', flows: [],
+        board: { h: '응답 (예시)', l: 'file_id       "f-8kd2"\nbytes_stored  262,144\nchunk_count   4' },
+        run: async (api) => { await api.wait(400); await upload(api); } },
+      { g: '해법', nm: 'Python', title: 'Python: 제너레이터를 넘기면 응답이 온다',
+        body: ['Python 클라이언트는 요청을 yield하는 제너레이터를 만들어 stub.Upload(request_chunks(path), timeout=30.0)에 넘깁니다. gRPC가 제너레이터를 소진하며 보내고, 제너레이터가 끝나면 그것이 닫기 신호입니다. 반환값이 응답 1개입니다.', '서버는 request_iterator를 <b>for</b>로 돌며 누적하고, 루프가 끝나면 return으로 응답을 돌려줍니다. io.EOF는 for 문이 처리하고, 부분 실패는 context.abort(code, msg)로 바로 끊습니다.'],
+        code: ['upload_python.py', 15, 38, [20, 30, 36]],
+        v: FULL, show: BASE, tags: ['pyc', 'pys'], spot: null, flows: [],
+        board: { h: 'Go ↔ Python', head: true, rows: [['방향', 'Go', 'Python'], ['클라 전송', 'Send 반복', 'yield req'], ['클라 종료', 'CloseAndRecv', '제너레이터 끝'], ['서버 수신', 'Recv + io.EOF', 'for req in'], ['서버 응답', 'SendAndClose', 'return resp']] },
+        run: async (api) => { await api.wait(400); await upload(api); } },
+      { g: '주의', nm: '세 가지 함정', title: '닫기 누락 · 응답 여러 개 · 부분 실패',
+        body: ['CloseAndRecv나 제너레이터 종료를 빠뜨리면 서버는 io.EOF를 못 받아 데드라인이나 취소가 올 때까지 기다립니다. 응답은 반드시 1개입니다. 루프 안에서 여러 번 답하고 싶다면 Bidirectional을 골라야 합니다.', '중간에 실패하면 EOF를 기다리지 말고 바로 끊어야 대역폭과 디스크를 아낍니다. 이때 클라이언트의 다음 Send는 <b>io.EOF</b>를 돌려주고, 진짜 status는 CloseAndRecv로 꺼냅니다. 원본 56줄은 io.EOF를 그대로 반환해 원인을 잃었기에 고쳤습니다.'],
+        call: ['주의', '서버가 먼저 끝내면 Send는 io.EOF만 줍니다. 원인은 CloseAndRecv에 있습니다.'],
+        code: ['recap.proto', 22, 35, [25, 27, 29, 33, 35]],
+        v: FULL, show: BASE, tags: [], spot: 'sink', flows: [],
+        board: { h: '두 번째 청크에서 실패', l: '#2 chunk → sink.Write <span class="bad">실패</span>\n서버 → Internal (13) 즉시\n클라 Send → io.EOF\nCloseAndRecv → <span class="bad">Internal</span>' },
+        run: async (api) => { await api.wait(400); await upload(api, { failAt: 2 }); } },
+      { g: '정리', nm: '한 장 정리', title: '많이 보내고, 결과는 하나',
+        body: ['Client Streaming은 N 요청 · 1 응답입니다. 클라이언트는 Send를 반복한 뒤 CloseAndRecv(Python은 제너레이터 소진), 서버는 Recv를 io.EOF까지 돌고 SendAndClose(Python은 return)로 답합니다.', '백프레셔는 HTTP/2 흐름 제어가 맡아 클라이언트가 빨라도 메모리가 터지지 않습니다. 다음 장은 양쪽이 모두 스트림인 Bidirectional Streaming입니다.'],
+        call: ['정리', '종료 신호는 필수, 응답은 1개, 부분 실패는 즉시 에러.'],
+        code: ['recap.proto', 37, 48, [40, 41, 42, 45, 47]],
+        v: { ...DONE, left: 4, meta: 1 }, show: BASE, tags: ['once', 'sink'], spot: null, flows: ['chunks', 'store'],
+        board: { h: '4가지 모드', head: true, rows: [['모드', '요청', '응답'], ['Unary', '1', '1'], ['Server Streaming', '1', 'N'], ['<span class="hi">Client Streaming</span>', 'N', '1'], ['Bidirectional', 'N', 'N']] } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
