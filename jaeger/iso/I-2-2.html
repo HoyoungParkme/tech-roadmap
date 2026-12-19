@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Instrumentation (계측) · Jaeger</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Jaeger I-2-2. Instrumentation — 한 서비스의 라이브러리 블록에 계측 뚜껑을 씌우고, 앞 판에 span 이 줄줄이 생기고, SDK 파이프라인으로 Jaeger 에 보내고, 옆 서비스로 문맥을 넘긴다 */
+(() => {
+  const { el, box, server, link, faceText, paint, dashed } = ISO;
+
+  // 기존 챕터의 코드 (jaeger/part1/I-2-2.html). 고친 줄: propagation 27(전파 누락 span 은 새 trace 로 떨어짐),
+  // pitfalls 18~25(고유값은 span 이름에 넣을 때 폭발한다. trace 에서 order.id 같은 고유값 attribute 는 검색 키로 쓰는 게 정상이고, event 로 옮겨도 Jaeger 저장소는 log 필드까지 검색한다)
+  const CODE = {
+    'auto_instrument.py': ['# 자동 계측: 라이브러리를 instrument() 하면','# HTTP 요청 / DB 쿼리마다 span 이 자동으로 생긴다.','from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor','from opentelemetry.instrumentation.psycopg2 import Psycopg2Instrumentor','from opentelemetry.instrumentation.requests import RequestsInstrumentor','from fastapi import FastAPI','','app = FastAPI()','','# ① 프레임워크/라이브러리 계측 — 각 한 줄이면 끝','FastAPIInstrumentor.instrument_app(app)   # 모든 라우트에 서버 span','Psycopg2Instrumentor().instrument()       # 모든 SQL 에 client span','RequestsInstrumentor().instrument()       # 모든 외부 HTTP 호출에 span','','@app.get("/checkout")','def checkout(user_id: int):','    # ↓ 이 두 줄은 자동으로 span 이 생긴다 (내가 안 짜도)','    cart = db.query("SELECT * FROM cart WHERE user_id = %s", user_id)','    quote = requests.get(f"http://pricing/quote?u={user_id}")','','    # ↓ 하지만 이 함수는 순수 파이썬 — 자동 계측 대상 아님','    total = calc_discount(cart, quote.json())   # span 안 생김 (공백)','    return {"total": total}','','# → 자동 계측만으로 요청 경로의 "뼈대" span 이 잡힘','# → 단, 우리 비즈니스 로직은 blind spot 으로 남음'],
+    'manual_instrument.py': ['# 수동 계측: 자동 계측이 못 보는 비즈니스 로직을','# 직접 span 으로 감싸고 의미 있는 태그를 붙인다.','from opentelemetry import trace','','tracer = trace.get_tracer("checkout-service")','','def calc_discount(cart: list, quote: dict) -> int:','    # ① with 블록으로 코드 구간을 span 으로 감싼다','    with tracer.start_as_current_span("calc_discount") as span:','        rule = pick_rule(cart)','','        # ② 비즈니스 문맥을 태그(attribute)로 박는다','        #    → 나중에 Jaeger UI 에서 이 값으로 검색/필터','        span.set_attribute("discount.rule", rule.name)','        span.set_attribute("cart.item_count", len(cart))','','        total = apply_rule(rule, cart, quote)','','        # ③ 실패는 span 에 기록 (UI 에서 빨간 표시)','        if total < 0:','            span.set_status(trace.StatusCode.ERROR, "negative total")','        return total','','# → 이제 UI 폭포수에서 calc_discount 의 시간/태그가 보임','# → "discount.rule=BLACK_FRIDAY 만 느리다" 같은 진단 가능'],
+    'otel_setup.py': ['# OpenTelemetry SDK 를 켜고 span 을 Jaeger 로 내보낸다.','from opentelemetry import trace','from opentelemetry.sdk.trace import TracerProvider','from opentelemetry.sdk.trace.export import BatchSpanProcessor','from opentelemetry.sdk.resources import Resource','from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (','    OTLPSpanExporter,',')','','# ① 서비스 이름 — Jaeger UI 의 Service 드롭다운에 뜬다','resource = Resource.create({"service.name": "checkout-service"})','provider = TracerProvider(resource=resource)','','# ② Exporter: Jaeger 의 OTLP 수신 포트(4317)로 전송','exporter = OTLPSpanExporter(endpoint="http://jaeger:4317", insecure=True)','','# ③ BatchProcessor: span 을 모아 배치로 비동기 전송','#    → 요청 응답 지연에 거의 영향 없음 (성능 안전장치)','provider.add_span_processor(BatchSpanProcessor(exporter))','','# ④ 전역 등록 — 이후 모든 tracer 가 이 파이프라인 사용','trace.set_tracer_provider(provider)','','# → 운영 전환은 endpoint 주소만 바꾸면 끝 (코드 동일)','# → 개발 중엔 ConsoleSpanExporter 로 터미널 확인 가능'],
+    'propagation.py': ['# 문맥 전파: HTTP 헤더로 trace_id 를 다음 서비스에 넘긴다.','# (requests/httpx 자동 계측 시 아래는 자동 처리되지만,','#  직접 클라이언트를 쓸 땐 수동으로 inject 해야 한다.)','from opentelemetry import trace','from opentelemetry.propagate import inject, extract','import requests','','# ── 보내는 쪽 (checkout) ──────────────────────','def call_pricing(user_id: int):','    headers = {}','    # ① 현재 문맥의 trace_id 를 헤더에 주입','    inject(headers)   # {"traceparent": "00-<trace_id>-<span_id>-01"}','    return requests.get(','        f"http://pricing/quote?u={user_id}",','        headers=headers,   # ← 헤더를 반드시 실어 보낸다','    )','','# ── 받는 쪽 (pricing) ────────────────────────','def handle_quote(request):','    # ② 헤더에서 부모 문맥을 복원 (extract)','    ctx = extract(request.headers)','    tracer = trace.get_tracer("pricing")','    # ③ 복원한 ctx 를 부모로 삼아 span 시작 → 한 trace 로 연결','    with tracer.start_as_current_span("quote", context=ctx):','        return compute_quote(request)','','# → 헤더 전파를 빠뜨리면 pricing span 은 새 trace 로 떨어져 나감'],
+    'pitfalls.py': ['# 계측 함정과 올바른 대안','from opentelemetry import trace','tracer = trace.get_tracer("orders")','','# ❌ 과다 계측: 루프 매 반복마다 span → 수천 개 폭증','def process_bad(items):','    for it in items:','        with tracer.start_as_current_span("item"):   # 안티패턴','            handle(it)','','# ✅ 대안: 루프는 하나의 span 으로 묶고, 개수는 태그로 요약','def process_good(items):','    with tracer.start_as_current_span("process_items") as span:','        span.set_attribute("items.count", len(items))','        for it in items:','            handle(it)','','# ❌ 카디널리티 폭발: 고유값을 span 이름에 (operation 목록 폭증)','def name_bad(order):','    with tracer.start_as_current_span(f"order-{order.id}"):  # 매번 새 이름','        handle(order)','# ✅ 대안: 이름은 고정, 고유값은 attribute 로 (trace 검색 키)','def tag_good(span, order):','    span.set_attribute("order.tier", order.tier)  # gold/silver 등','    span.set_attribute("order.id", order.id)      # 검색용 고유값','','# 원칙: 서비스 경계 · 외부 호출 · 핵심 결정 지점만 span','#       나머지 세부는 태그/이벤트로 요약한다'],
+  };
+
+  // 세계 좌표: checkout 판(라이브러리 블록 넷) · 앞쪽 span 판 · 오른쪽으로 SDK 파이프라인 → Jaeger · 뒤쪽 pricing
+  const BLK = { route: -100, db: -40, http: 20, calc: 80 }, BW = 52;
+  const WF = { x: -110, y: 80, w: 360, d: 225 }, RY = (i) => WF.y + 12 + i * 42, RD = 28;
+  const ROWS = [
+    { id: 'rServer', name: 'GET /checkout', x0: 10, x1: 235 },
+    { id: 'rDb', name: 'SELECT cart', x0: 20, x1: 68 },
+    { id: 'rHttp', name: 'GET pricing/quote', x0: 76, x1: 150 },
+    { id: 'rCalc', name: 'calc_discount', x0: 158, x1: 222 },
+    { id: 'rQuote', name: 'quote (pricing)', x0: 90, x1: 140 },
+  ];
+  const PR = { x: 330, y: 29 }; // pricing 서비스 (문맥 전파 단계에서만, SDK 자리에 선다)
+  const PRP = [[BLK.http + BW / 2, 22], [BLK.http + BW / 2, 55], [PR.x, 55]]; // 문맥이 넘어가는 길 (판 앞을 따라)
+  const SDK = ['provider', 'batch', 'exporter', 'jaeger', 'sdkLine'];
+  const SVC = ['plat', 'bRoute', 'bDb', 'bHttp', 'bCalc'];
+  const CAPS = ['cRoute', 'cDb', 'cHttp'];
+  const WFALL = ['wf', 'rServer', 'rDb', 'rHttp'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Jaeger', topicId: 'jaeger', part: 'Part I. 분산 추적 기초', id: 'I-2-2', kick: 'Part I. 분산 추적 기초 · 챕터 4 / 4',
+      title: 'Instrumentation (계측)', sub: '코드가 자기 실행을 span으로 남기게 하려면 무엇을 해야 할까.',
+      chips: ['입문'], back: '../index.html', old: '../part1/I-2-2.html', next: './II-1-1.html',
+    },
+    hud: [
+      { k: 'spans', label: '요청 하나의 span', fmt: (v) => (typeof v === 'string' ? v : String(Math.round(v))), tone: (v) => (typeof v === 'string' ? 'bad' : '') },
+      { k: 'mode', label: '계측 방식', fmt: (v) => String(v) },
+      { k: 'dest', label: '내보내는 곳', fmt: (v) => String(v) },
+    ],
+    init: { spans: 0, mode: '없음', dest: '—' },
+    viewBox: [-370, -150, 880, 480],
+    boardPos: 'tr',
+    resetRun: true,
+    legend: [['#c2d5f7', '라이브러리 블록 · span'], ['#a3e1d5', '자동 계측 뚜껑'], ['#c5e9b7', '수동 span'], ['#fde0a8', '요청 · span 패킷'], ['#f8bdbd', '공백 · 함정']],
+    code: CODE,
+    learn: [['자동 계측이 잡는 것과 못 잡는 것', 3], ['수동 span과 비즈니스 태그로 공백 메우기', 5], ['SDK를 조립해 OTLP로 Jaeger에 보내기', 8], ['문맥 전파와 과다 계측·이름 폭발 피하기', 11]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // checkout 서비스 판과 라이브러리 블록
+      const plat = node('plat', box(L.node, { x: -112, y: -45, w: 258, d: 90, h: 10, tone: 'mute' }));
+      faceText(plat, { at: [-104, 45, 2], face: 'left', text: 'checkout-service', size: 10, fit: 120 });
+      const blk = {};
+      const mk = (id, key, text, tone) => {
+        const x = BLK[key];
+        const g = node(id, box(L.node, { x, y: -22, w: BW, d: 44, h: 34, z: 10, tone }));
+        faceText(g, { at: [x + 4, 22, 19], face: 'left', text, size: 10, fit: BW - 8 });
+        blk[key] = g;
+      };
+      mk('bRoute', 'route', 'FastAPI', 'app'); mk('bDb', 'db', 'psycopg2', 'app'); mk('bHttp', 'http', 'requests', 'app'); mk('bCalc', 'calc', 'calc()', 'user');
+      const cap = (id, key, tone) => node(id, box(L.node, { x: BLK[key] - 3, y: -25, w: BW + 6, d: 50, h: 7, z: 44, tone, noShadow: true }));
+      cap('cRoute', 'route', 'cache'); cap('cDb', 'db', 'cache'); cap('cHttp', 'http', 'cache'); cap('cCalc', 'calc', 'ok');
+
+      // span 판 (UI 폭포수처럼 앞쪽 바닥에)
+      const wf = node('wf', box(L.floor, { x: WF.x, y: WF.y, w: WF.w, d: WF.d, h: 4, tone: 'mute' }));
+      faceText(wf, { at: [WF.x + 8, WF.y + WF.d - 6, 4], face: 'top', text: '한 요청의 span', size: 11, fit: 120 });
+      const bars = {};
+      ROWS.forEach((r, i) => {
+        const g = node(r.id, el('g', { class: 'n' }, L.node));
+        faceText(g, { at: [WF.x + 8, RY(i) + 19, 4], face: 'top', text: r.name, size: 10, fit: 108 });
+        bars[r.id] = box(g, { x: r.x0, y: RY(i), w: r.x1 - r.x0, d: RD, h: 9, z: 4, tone: i === 3 ? 'ok' : 'app', noShadow: true });
+      });
+      // 태그 스티커 (calc_discount 막대 위)
+      const stick = node('stick', el('g', { class: 'n' }, L.node));
+      [166, 192].forEach((x) => box(stick, { x, y: RY(3) + 6, w: 20, d: 16, h: 5, z: 13, tone: 'cache', noShadow: true }));
+
+      // 과다 계측: 루프 반복마다 생긴 span 들 / 대안: 하나로 묶은 span
+      const loopBad = node('loopBad', el('g', { class: 'n' }, L.node));
+      for (let k = 0; k < 12; k++) box(loopBad, { x: 14 + k * 18, y: WF.y + 10 + k * 17, w: 14, d: 12, h: 6, z: 4, tone: 'bad', noShadow: true });
+      const loopGood = node('loopGood', el('g', { class: 'n' }, L.node));
+      box(loopGood, { x: 10, y: RY(1), w: 225, d: RD, h: 9, z: 4, tone: 'ok', noShadow: true });
+      faceText(loopGood, { at: [WF.x + 8, RY(1) + 19, 4], face: 'top', text: 'process_items', size: 10, fit: 108 });
+      box(loopGood, { x: 30, y: RY(1) + 6, w: 30, d: 16, h: 5, z: 13, tone: 'cache', noShadow: true });
+
+      // SDK 파이프라인: Provider → Batch 큐 → OTLP exporter → Jaeger
+      const sdkLine = node('sdkLine', el('g', { class: 'n' }, L.link));
+      link(sdkLine, [[146, 0], [440, 0]]);
+      const prov = node('provider', server(L.node, { x: 168, y: -24, w: 52, d: 48, h: 44, tone: 'app' }));
+      faceText(prov, { at: [172, 24, 8], face: 'left', text: 'Provider', size: 10, fit: 44 });
+      const batch = node('batch', el('g', { class: 'n' }, L.node));
+      box(batch, { x: 244, y: -18, w: 84, d: 36, h: 4, tone: 'mute' });
+      for (let k = 0; k < 5; k++) box(batch, { x: 250 + k * 15, y: -8, w: 11, d: 14, h: 9, z: 4, tone: 'user', noShadow: true });
+      const exp = node('exporter', server(L.node, { x: 350, y: -24, w: 52, d: 48, h: 44, tone: 'app' }));
+      faceText(exp, { at: [354, 24, 8], face: 'left', text: 'OTLP', size: 10, fit: 44 });
+      const jg = node('jaeger', server(L.node, { x: 440, y: -32, w: 64, d: 64, h: 66, tone: 'cache' }));
+      faceText(jg, { at: [445, 32, 10], face: 'left', text: 'jaeger:4317', size: 10, fit: 56 });
+
+      // pricing 서비스와 문맥 전파 길
+      const prLine = node('prLine', el('g', { class: 'n' }, L.link));
+      link(prLine, PRP);
+      const pr = node('pricing', server(L.node, { x: PR.x, y: PR.y, w: 54, d: 52, h: 58, tone: 'app' }));
+      faceText(pr, { at: [PR.x + 4, PR.y + 52, 10], face: 'left', text: 'pricing', size: 10, fit: 46 });
+
+      spot('plat', [17, 0], 150); spot('calc', [106, 0], 46); spot('wf', [70, 192], 170); spot('sdk', [300, 0], 120); spot('pricing', [PR.x + 27, PR.y + 26], 52);
+
+      // 꼬리표
+      tag('import', { at: [-112, -45, 10], text: 'import만 · 아직 span 0', dx: -60, dy: -30, tone: 'mute' });
+      tag('patch', { at: [BLK.route, -25, 51], text: 'monkey-patch로 가로채기', dx: -110, dy: -10, tone: 'brand' });
+      tag('server', { at: [10, RY(0), 13], text: '서버 span (부모)', dx: 90, dy: -40 });
+      tag('gap', { at: [158, RY(3) + RD, 4], text: '여기는 span 없음', dx: 30, dy: 60, hand: true, tone: 'bad' });
+      tag('blind', { at: [BLK.calc + BW, 0, 44], text: '순수 파이썬 → 대상 아님', dx: 60, dy: -50, tone: 'bad' });
+      tag('manual', { at: [BLK.calc, -25, 51], text: 'with start_as_current_span', dx: -40, dy: 120, tone: 'mono' });
+      tag('rule', { at: [176, RY(3) + 14, 18], text: 'discount.rule · cart.item_count', dx: 90, dy: 50, tone: 'brand mono' });
+      tag('neg', { at: [158, RY(3) + RD, 13], text: 'total < 0 → ERROR', dx: -150, dy: 40, tone: 'bad' });
+      tag('svcname', { at: [194, -24, 44], text: 'service.name=checkout-service', dx: -150, dy: -50, tone: 'mono' });
+      tag('noop', { at: [168, 24, 0], text: 'Provider 없으면 API는 no-op', dx: -20, dy: 60, tone: 'mute' });
+      tag('batch', { at: [286, 18, 13], text: '모아서 별도 스레드로', dx: -10, dy: 60, tone: 'brand' });
+      tag('endpoint', { at: [472, 32, 0], text: 'endpoint만 바꾸면 전환', dx: -40, dy: 50, tone: 'brand' });
+      tag('console', { at: [376, -24, 44], text: '개발: ConsoleSpanExporter', dx: 60, dy: -40, tone: 'mute' });
+      tag('inject', { at: [BLK.http + BW / 2, 55, 0], text: 'inject → traceparent', dx: 60, dy: 70, tone: 'brand mono' });
+      tag('extract', { at: [PR.x + 27, PR.y + 26, 58], text: 'extract → 같은 trace_id', dx: 0, dy: -70, tone: 'brand mono' });
+      tag('loop', { at: [14 + 11 * 18 + 14, WF.y + 10 + 11 * 17, 10], text: 'items 1,000개 → span 1,000개', dx: 60, dy: 20, tone: 'bad' });
+      tag('count', { at: [60, RY(1) + 14, 18], text: 'items.count = 1000', dx: 120, dy: -40, tone: 'brand mono' });
+      tag('order', { at: [60, RY(1) + 14, 18], text: 'order.id는 attribute로', dx: 120, dy: -40, tone: 'brand' });
+      tag('rule3', { at: [-112, -45, 10], text: '경계 · 외부 호출 · 핵심 결정만 span', dx: -60, dy: -30, tone: 'brand' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        sdk: { path: [[146, 0], [440, 0]], rate: 0.6, speed: 160, tone: 'user', size: 12 },
+        prop: { path: PRP, rate: 0.5, speed: 200, tone: 'cache', back: true, backTone: 'ok' },
+      });
+
+      return {
+        enter(s) {
+          const m = s.my || {};
+          // 수동 span 전에는 calc_discount 자리가 빈칸(점선 빨강)
+          dashed(bars.rCalc, !m.calc);
+          paint(bars.rCalc, m.calc ? 'ok' : 'bad');
+          paint(blk.calc, m.calc ? 'ok' : 'user');
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: '계측이란', title: '계측은 코드가 자기 실행을 남기게 하는 일',
+        body: ['계측은 코드가 실행될 때 그 구간을 span으로 남기게 만드는 작업입니다. 가장 빠른 길은 <b>자동 계측</b>입니다. FastAPI, psycopg2, requests 같은 라이브러리 호출을 가로채 span을 대신 만들어 줍니다.', '첫 단계는 라이브러리마다 instrumentor를 import하는 것입니다. import만으로는 아무 span도 생기지 않습니다.'],
+        code: ['auto_instrument.py', 1, 8, [3, 4, 5]],
+        v: { spans: 0, mode: '없음', dest: '—' }, show: [...SVC], tags: ['import'], spot: 'plat',
+        board: { h: '라이브러리 → instrumentor', l: 'FastAPI   FastAPIInstrumentor\npsycopg2  Psycopg2Instrumentor\nrequests  RequestsInstrumentor' } },
+      { g: '해법', nm: 'instrument()', title: '한 줄씩 instrument()로 켠다',
+        body: ['각 라이브러리를 한 줄씩 instrument()하면 라우트, SQL, 외부 HTTP 호출이 자동으로 가로채집니다. 라이브러리 함수를 감싸 바꿔 끼우는 <b>monkey-patch</b> 방식입니다.', '코드를 한 줄도 고치지 않으려면 opentelemetry-instrument 명령으로 앱을 띄우는 zero-code 방식도 있습니다.'],
+        code: ['auto_instrument.py', 10, 13, [11, 12, 13]],
+        v: { spans: 0, mode: '자동', dest: '—' }, show: [...SVC, ...CAPS], tags: ['patch'], spot: 'plat',
+        board: { h: '각 줄이 만드는 span', l: 'FastAPI   → 서버 span\nPsycopg2  → SQL client span\nRequests  → HTTP client span' },
+        run: async (api) => {
+          for (const id of CAPS) { api.node(id, false); }
+          for (const id of CAPS) {
+            await api.wait(450); if (!api.alive()) return;
+            api.node(id, true);
+          }
+        } },
+      { g: '결과', nm: '자동 span', title: '요청 하나에 span이 셋 생긴다',
+        body: ['/checkout 요청이 들어오면 FastAPI가 <b>서버 span</b>을 열고, 그 아래에 SELECT cart와 GET pricing/quote가 자식 span으로 붙습니다. 개발자는 span 코드를 한 줄도 쓰지 않았습니다.', '요청 경로의 뼈대가 이렇게 잡히므로, 처음 도입할 때 가장 빠르게 커버리지를 얻는 방법입니다.'],
+        code: ['auto_instrument.py', 15, 19, [15, 18, 19]],
+        v: { spans: 3, mode: '자동', dest: '—' }, show: [...SVC, ...CAPS, ...WFALL], tags: ['server'], spot: 'wf',
+        board: { h: '자동으로 생긴 트리', l: 'GET /checkout        서버\n├ SELECT cart        psycopg2\n└ GET pricing/quote  requests' },
+        run: async (api) => {
+          for (const id of ['rServer', 'rDb', 'rHttp']) api.node(id, false);
+          for (const id of ['rServer', 'rDb', 'rHttp']) {
+            await api.wait(500); if (!api.alive()) return;
+            api.node(id, true);
+          }
+        } },
+      { g: '문제', nm: '공백', title: '우리 비즈니스 로직은 빈칸으로 남는다',
+        body: ['calc_discount()는 순수 파이썬 함수라 가로챌 라이브러리가 없습니다. 그래서 span이 생기지 않습니다.', '뼈대는 잡혔지만 할인 계산에 걸린 시간만 <b>보이지 않습니다</b>. 프레임워크가 모르는 코드는 자동 계측의 사각지대입니다.'],
+        code: ['auto_instrument.py', 21, 26, [22, 25, 26]],
+        v: { spans: 3, mode: '자동', dest: '—' }, show: [...SVC, ...CAPS, ...WFALL, 'rCalc'], tags: ['gap', 'blind'], spot: 'calc',
+        board: { h: '자동 계측의 한계', l: '라이브러리 호출   → span <span class="ok">있음</span>\n우리 함수        → span <span class="bad">없음</span>' } },
+      { g: '해법', nm: '수동 span', title: 'with 블록으로 구간을 span으로 감싼다',
+        body: ['자동 계측이 못 보는 구간은 <b>수동 계측</b>으로 채웁니다. get_tracer로 tracer를 얻고, tracer.start_as_current_span()으로 원하는 블록을 감쌉니다.', 'with 블록에 들어갈 때 span이 열리고, 나올 때 닫힙니다. 빈칸이던 자리가 span 하나로 메워지고, 현재 문맥의 서버 span을 부모로 잡습니다.'],
+        code: ['manual_instrument.py', 3, 10, [5, 9]],
+        v: { spans: 4, mode: '자동 + 수동', dest: '—' }, my: { calc: true }, show: [...SVC, ...CAPS, 'cCalc', ...WFALL, 'rCalc'], tags: ['manual'], spot: 'calc',
+        board: { h: '수동 span', l: 'tracer = trace.get_tracer(…)\nwith tracer.start_as_current_span(\n       "<span class="hi">calc_discount</span>"):' } },
+      { g: '해법', nm: '비즈니스 태그', title: '비즈니스 문맥을 태그로 붙인다',
+        body: ['set_attribute로 discount.rule과 cart.item_count를 span에 붙입니다. 이 값이 나중에 Jaeger UI의 검색 키가 되어 "BLACK_FRIDAY 규칙만 느린가?"를 바로 거를 수 있습니다.', '총액이 음수면 set_status로 ERROR를 남겨 폭포수에서 빨갛게 보이게 합니다. 무엇을 span으로 만들지가 곧 관측의 <b>해상도</b>입니다. 병목이 의심되거나 실패가 잦은 핵심 로직부터 감쌉니다.'],
+        code: ['manual_instrument.py', 12, 25, [14, 15, 20, 21]],
+        v: { spans: 4, mode: '자동 + 수동', dest: '—' }, my: { calc: true }, show: [...SVC, ...CAPS, 'cCalc', ...WFALL, 'rCalc', 'stick'], tags: ['rule', 'neg'], spot: 'wf',
+        board: { h: 'calc_discount span', l: 'discount.rule   <span class="hi">BLACK_FRIDAY</span>\ncart.item_count 3\nstatus          ERROR (total&lt;0)' } },
+      { g: '원리', nm: 'Provider', title: 'span을 내보낼 SDK를 조립한다',
+        body: ['span을 만들었으면 어딘가로 보내야 합니다. 먼저 Resource에 <b>service.name</b>을 담아 TracerProvider를 만듭니다. 이 이름이 Jaeger UI의 Service 드롭다운에 뜹니다.', 'TracerProvider를 등록하지 않으면 OpenTelemetry API는 아무 일도 하지 않는 no-op으로 동작합니다. 자동 계측도 이 Provider가 있어야 span을 남깁니다.'],
+        code: ['otel_setup.py', 1, 12, [3, 5, 11, 12]],
+        v: { spans: 4, mode: '자동 + 수동', dest: '—' }, my: { calc: true }, show: [...SVC, ...CAPS, 'cCalc', ...WFALL, 'rCalc', 'provider', 'sdkLine'], tags: ['svcname', 'noop'], spot: 'sdk',
+        board: { h: 'Resource', l: 'Resource.create({\n  "service.name":\n  "<span class="hi">checkout-service</span>" })' } },
+      { g: '원리', nm: 'exporter · batch', title: '모아서 OTLP로 보낸다',
+        body: ['OTLPSpanExporter는 Jaeger의 OTLP 수신 포트 <b>4317</b>(gRPC)을 목적지로 잡습니다. Jaeger는 v1.35부터 OTLP를 직접 받고, v2는 처음부터 OTLP로 받습니다.', 'BatchSpanProcessor가 span을 메모리에 모았다가 별도 스레드에서 한꺼번에 보냅니다. 요청을 처리하는 스레드는 기다리지 않으니 응답 지연에 거의 영향이 없습니다.'],
+        code: ['otel_setup.py', 14, 19, [15, 19]],
+        v: { spans: 4, mode: '자동 + 수동', dest: 'jaeger:4317' }, my: { calc: true }, show: [...SVC, ...CAPS, 'cCalc', ...WFALL, 'rCalc', ...SDK], tags: ['batch'], spot: 'sdk', flows: ['sdk'],
+        board: { h: 'span이 나가는 길', l: 'span → Provider\n  → <span class="hi">BatchSpanProcessor</span>\n  → OTLPSpanExporter\n  → jaeger:4317' } },
+      { g: '결과', nm: '전역 등록', title: '전역 등록하면 모든 tracer가 이 길을 쓴다',
+        body: ['trace.set_tracer_provider(provider)로 전역에 등록하면, 그 뒤 get_tracer로 얻는 모든 tracer와 자동 계측이 이 파이프라인을 씁니다.', '운영으로 옮길 때는 <b>endpoint 주소만</b> 바꾸면 됩니다. 코드는 그대로입니다. 개발 중에는 ConsoleSpanExporter로 바꿔 터미널에서 span을 눈으로 확인합니다.'],
+        code: ['otel_setup.py', 21, 25, [22, 24, 25]],
+        v: { spans: 4, mode: '자동 + 수동', dest: 'jaeger:4317' }, my: { calc: true }, show: [...SVC, ...CAPS, 'cCalc', ...WFALL, 'rCalc', ...SDK], tags: ['endpoint', 'console'], spot: null, flows: ['sdk'],
+        board: { h: '환경 변수로도', l: 'OTEL_SERVICE_NAME=checkout-service\nOTEL_EXPORTER_OTLP_ENDPOINT=\n  http://jaeger:<span class="hi">4317</span>' } },
+      { g: '원리', nm: '문맥 전파', title: '서비스 경계를 넘어 trace를 잇는다',
+        body: ['한 서비스 안에서는 문맥이 부모와 자식을 이어 주지만, 다른 서비스로 HTTP 호출을 하면 문맥이 저절로 따라가지 않습니다. 보내는 쪽이 <b>inject</b>로 traceparent 헤더를 채워 요청에 싣고, 받는 쪽이 <b>extract</b>로 꺼내 부모로 삼아야 합니다.', 'requests를 자동 계측하면 inject는 알아서 됩니다. 직접 만든 클라이언트라면 headers를 꼭 실어야 합니다. 한 hop이라도 빠지면 pricing span은 새 trace로 떨어져 나갑니다.'],
+        code: ['propagation.py', 9, 27, [12, 15, 21, 24, 27]],
+        v: { spans: 5, mode: '자동 + 수동', dest: 'jaeger:4317' }, my: { calc: true }, show: [...SVC, ...CAPS, 'cCalc', ...WFALL, 'rCalc', 'rQuote', 'prLine', 'pricing'], tags: ['inject', 'extract'], spot: 'pricing', flows: [],
+        board: { h: 'traceparent', l: 'inject(headers)\n→ {"traceparent":\n   "00-&lt;trace_id&gt;-&lt;span_id&gt;-01"}\nextract(request.headers) → ctx' },
+        run: async (api) => {
+          api.node('rQuote', false);
+          await api.wait(600); if (!api.alive()) return;
+          await api.shoot({ path: PRP, tone: 'cache', speed: 220 }); if (!api.alive()) return;
+          api.burst([PR.x + 27, PR.y + 26, 58], 'ok');
+          api.node('rQuote', true);
+          api.flow('prop');
+        } },
+      { g: '주의', nm: '과다 계측', title: '루프마다 span을 열면 폭증한다',
+        body: ['계측은 많이 할수록 좋은 게 아닙니다. 반복문 안에서 span을 열면 items 개수만큼 span이 생깁니다. 1,000건이면 span도 <b>1,000개</b>이고, 오버헤드와 저장 비용이 그만큼 늘어납니다.', '루프 전체를 span 하나로 묶고, 개수는 items.count 태그로 요약합니다. 정보는 남고 span은 하나입니다.'],
+        code: ['pitfalls.py', 5, 16, [7, 8, 13, 14]],
+        v: { spans: '1,000+', mode: '자동 + 수동', dest: 'jaeger:4317' }, my: { calc: true }, show: [...SVC, ...CAPS, 'cCalc', 'wf', 'loopBad'], tags: ['loop'], spot: 'wf',
+        board: { h: '루프 계측', l: '<span class="bad">✗ for it: with span("item")</span>\n<span class="ok">✓ with span("process_items"):</span>\n    set_attribute("items.count", …)' },
+        run: async (api) => {
+          await api.wait(2400); if (!api.alive()) return;
+          api.node('loopBad', false); api.node('loopGood', true); api.hide('loop'); api.show('count');
+          api.set({ spans: 1 }, 400);
+        } },
+      { g: '정리', nm: '이름과 원칙', title: '이름은 고정하고, span은 경계에만',
+        body: ['고유값이 문제가 되는 곳은 span <b>이름</b>입니다. f"order-{order.id}"처럼 이름에 값을 섞으면 주문 수만큼 operation이 생깁니다. 이름은 고정하고, order.id 같은 고유값은 attribute로 붙입니다. trace에서는 이것이 오히려 검색 키가 됩니다. (span에서 메트릭을 뽑을 때 차원으로 쓰는 값은 order.tier처럼 종류가 적어야 합니다.)', '원칙은 하나입니다. 서비스 경계, 외부 호출, 핵심 결정 지점만 span으로 만들고, 나머지 세부는 태그와 이벤트로 요약합니다.'],
+        call: ['정리', '자동 계측으로 뼈대를 잡고, 수동 span으로 핵심을 채우고, 문맥 전파로 서비스를 잇습니다.'],
+        code: ['pitfalls.py', 18, 28, [20, 24, 25, 27, 28]],
+        v: { spans: 5, mode: '자동 + 수동', dest: 'jaeger:4317' }, my: { calc: true }, hudOff: ['spans'], show: [...SVC, ...CAPS, 'cCalc', 'wf', 'loopGood', ...SDK], tags: ['order', 'rule3'], spot: null, flows: ['sdk'],
+        board: { h: '4가지 함정', rows: [['함정', '처방'], ['계측 공백', '핵심 로직 수동 span'], ['과다 계측', '루프는 span 하나'], ['전파 누락', 'inject · extract'], ['이름에 값', '값은 attribute로']], head: true } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

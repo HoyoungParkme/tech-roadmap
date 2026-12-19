@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>분산 추적 디버깅 워크플로우 · OpenTelemetry</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* OpenTelemetry V-1-1. 분산 추적 디버깅 워크플로우 — 알림 → 검색 → 워터폴 → 드릴다운 → 수정 → 재검증 */
+(() => {
+  const { P, el, box, cyl, panel, link, label, faceText, reshape, paint, arrow, TONES } = ISO;
+
+  // 기존 챕터의 코드 (opentelemetry/part5/V-1-1.html). 틀린 줄만 그 자리에서 고쳤다
+  const CODE = {
+    'alert_context.py': ['# 증상: /api/orders p95 지연이 200ms에서 1.2s로 급등','# 알림 페이로드에 대표 trace_id 를 함께 실어 보낸다','from opentelemetry import trace','','def on_slow_request(request, duration_ms):','    # 임계치를 넘긴 요청에서 현재 스팬의 trace_id 추출','    if duration_ms < 800:','        return  # 정상 범위 — 무시','','    span = trace.get_current_span()','    ctx = span.get_span_context()','    trace_id = format(ctx.trace_id, "032x")','','    # 알림에 바로 열 수 있는 트레이스 링크를 포함','    link = f"https://tempo.internal/trace/{trace_id}"','    send_alert(','        title="slow /api/orders p95=1.2s",','        severity="warning",','        trace_url=link,          # 여기서 조사 시작','        service="api-gateway",','    )','    # 핵심: 로그 grep 대신 이 링크 하나로 트레이스 진입'],
+    'trace_search.traceql': ['-- TraceQL(Tempo) — 느린 주문 트레이스만 골라낸다','-- 1) 지연 꼬리: 루트 스팬(GET /api/orders) duration 이 1초 초과','{ resource.service.name = "api-gateway"','  && name = "GET /api/orders/{id}"','  && duration > 1s }','','-- 2) 에러 태그가 붙은 스팬을 포함하는 트레이스','{ span.http.route = "/api/orders/{id}"','  && status = error }','','-- 3) 특정 다운스트림(결제)에서 실패한 케이스','{ resource.service.name = "payment-service"','  && span.http.response.status_code >= 500 }','','-- 검색 팁: 평균이 아니라 느린 꼬리를 봐야 하므로','--   min-duration 을 크게 잡아 후보를 압축한다.','-- 결과: trace 4c1f...a9  duration=1.24s  error=1'],
+    'find_bottleneck.py': ['# 트레이스 스팬 목록에서 병목과 gap 을 자동으로 짚는다','def analyze(spans):','    root = max(spans, key=lambda s: s["dur"])  # 보통 루트','    # 1) 가장 오래 걸린 리프 스팬 = 병목 후보','    leaves = [s for s in spans if not s.get("children")]','    bottleneck = max(leaves, key=lambda s: s["dur"])','','    # 2) 부모 - 자식합 = 계측 안 된 gap(직렬 대기 의심)','    for s in (x for x in spans if x.get("children")):  # 리프는 빼고','        child_sum = sum(c["dur"] for c in s.get("children", []))','        gap = s["dur"] - child_sum','        if gap > 100:','            print(f"gap {gap}ms in {s[\'name\']} — 계측 공백?")','','    # 3) 형제 스팬이 시간축에서 겹치지 않으면 직렬 호출','    print("bottleneck:", bottleneck["name"], bottleneck["dur"], "ms")','    return bottleneck','','# 출력: bottleneck: SELECT product x15 900 ms','# → 900ms 한 덩어리가 전체 1240ms 를 지배한다'],
+    'span_attributes.py': ['# 병목 스팬을 열었을 때 보이는 속성/이벤트 (Tempo UI 재현)','bottleneck_span = {','    "name": "SELECT product x15",','    "attributes": {','        "db.system.name": "postgresql",','        "db.query.text": "SELECT * FROM product WHERE id = $1",','        "db.response.returned_rows": 1,  # 매 호출 1행 → N+1 신호','        "db.repeat_count": 15,   # 사용자 정의 속성: 같은 쿼리 15회','        "server.address": "postgres-primary",','    },','    "events": [                  # 각 쿼리 실행 시각(직렬)','        {"t": "150ms", "name": "query.start #1"},','        {"t": "210ms", "name": "query.start #2"},','        {"t": "990ms", "name": "query.start #15"},','    ],','}','','# 같은 trace_id 로 로그 상관 조회 → 애플리케이션 정황 확인','# LogQL: {service="order-service"} | trace_id="4c1f...a9"','# → "loading products in loop, cache_miss=15" 로그 발견'],
+    'fix_n_plus_1.sql': ['-- Before: 항목마다 개별 조회 → 15회 직렬 왕복(900ms)','SELECT * FROM product WHERE id = $1;  -- x15 (루프)','','-- After: id 목록을 한 번에 묶는다 → 1회 왕복(60ms)','SELECT * FROM product','WHERE id = ANY($1::int[]);      -- $1 = {12,15,...,88}','','-- 외부 API 라면 SQL 대신 코드에서 병렬화:','--   rows = await asyncio.gather(*[fetch(i) for i in ids])','','-- 실패한 payment 호출은 트레이스에 원인을 남긴다:','--   span.record_exception(err)','--   span.set_status(Status(StatusCode.ERROR))','','-- 검증: 같은 TraceQL 로 재조회 → duration 1.24s → 0.40s'],
+    'tail_sampling.py': ['# 함정 1: head 샘플링은 느린/에러 트레이스를 버린다','# → Collector tail_sampling 으로 조건부 100% 보존','tail_sampling_policies = [','    {"name": "keep-errors",','     "type": "status_code",','     "status_code": {"status_codes": ["ERROR"]}},','    {"name": "keep-slow",','     "type": "latency",','     "latency": {"threshold_ms": 800}},   # 느린 꼬리 보존','    {"name": "sample-rest",','     "type": "probabilistic",','     "probabilistic": {"sampling_percentage": 5}},',']','','# 함정 2: 계측 공백 → auto-instrument + 수동 span 으로 메움','# 함정 3: 서버 시계 어긋남 → NTP 동기화가 전제','# 함정 4: 속성 부족 → db.query.text·행 수·server.address 는 필수 계측'],
+  };
+
+  // 트레이스 GET /api/orders/{id} (총 1240ms). s·d 는 ms. 고친 뒤 위치는 FIX
+  const SP = [
+    { n: 'GET /api/orders/{id}', s: 0, d: 1240, tone: 'mute' },
+    { n: 'orders.get_order', s: 30, d: 1180, tone: 'app' },
+    { n: 'SELECT orders', s: 60, d: 50, tone: 'db' },
+    { n: 'SELECT product x15', s: 150, d: 900, tone: 'db' },
+    { n: 'GET /payment/verify', s: 1060, d: 145, tone: 'bad' },
+  ];
+  const FIX = [{ s: 0, d: 400 }, { s: 30, d: 340 }, { s: 60, d: 50 }, { s: 150, d: 60 }, { s: 220, d: 145 }];
+  const K = 0.26, OX = 60, OY = -90, BH = 14, BD = 28; // 시간 1ms = 0.26 단위, 워터폴 원점 (OX, OY)
+  const TX = (t) => OX + t * K, RY = (r) => OY + r * 46;
+  const HIST = [200, 210, 190, 220, 205, 600, 1100, 1200]; // p95 기록(ms)
+  const AX = -330, AY = 120; // 계기판 막대 시작
+  const CYL = [-262, -64]; // Tempo
+  const GX = -196, GY = -150; // 후보 트레이스 격자 시작
+  const ERR = [3, 22], SLOW = [8, 19, 26], PICK = 14, HEADKEEP = [5, 17], REST = [11];
+  const PANEL = { x: 250, y: -170 };
+
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const TOP = { fit: ['chart', 'tempo', 'grid'], pad: 90 }; // 알림·검색 단계: 왼쪽 위를 당겨 본다
+  const WFV = { fit: ['plate', 'bars'], pad: 70 }, WFA = { fit: ['plate', 'bars', 'attr'], pad: 50 }; // 워터폴 단계
+  const BASE = ['chart', 'tempo', 'grid', 'wire'];
+  const WF = [...BASE, 'plate', 'bars'];
+  const V0 = { p95: 200, cand: null, dur: null, bot: null, spike: 0, keep: 30, fix: 0 };
+  const SLOWV = { p95: 1200, cand: null, dur: null, bot: null, spike: 1, keep: 30, fix: 0 };
+  const OPEN = { p95: 1200, cand: 1, dur: 1240, bot: 900, spike: 1, keep: 1, fix: 0 };
+  const FIXED = { p95: 1200, cand: 1, dur: 400, bot: 60, spike: 1, keep: 1, fix: 1 };
+
+  ISO.Lesson({
+    meta: {
+      topic: 'OpenTelemetry', topicId: 'opentelemetry', part: 'Part V. 실전 운영', id: 'V-1-1', kick: 'Part V. 실전 운영 · 챕터 1 / 4',
+      title: '분산 추적 디버깅 워크플로우', sub: 'p95가 1.2초로 뛰었다. 로그 대신 트레이스로 원인까지 가는 길.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-1-1.html', next: './V-1-2.html',
+    },
+    resetRun: true,
+    hud: [
+      { k: 'p95', label: '/api/orders p95', fmt: 'ms', tone: (v) => (v >= 800 ? 'bad' : '') },
+      { k: 'cand', label: '조사할 트레이스', fmt: (v) => (typeof v === 'string' ? v : Math.round(v) + '<small>건</small>'), tone: (v) => (v === 1 ? 'good' : '') },
+      { k: 'dur', label: '트레이스 길이', fmt: 'ms', tone: (v) => (v >= 1000 ? 'bad' : v < 500 ? 'good' : '') },
+      { k: 'bot', label: '가장 넓은 막대', fmt: 'ms', tone: (v) => (v >= 500 ? 'bad' : v < 100 ? 'good' : '') },
+    ],
+    init: V0,
+    viewBox: [-440, -285, 1110, 590],
+    boardPos: 'bl',
+    legend: [['#e6e6e1', 'api-gateway'], ['#c2d5f7', 'order-service'], ['#d9ccf4', 'postgres'], ['#f8bdbd', 'payment (에러)'], ['#fde0a8', '느린 트레이스']],
+    code: CODE,
+    learn: [['알림의 trace_id로 트레이스에 바로 들어가기', 1], ['TraceQL로 느린·에러 트레이스 좁히기', 2], ['워터폴에서 넓은 막대·gap·직렬 읽기', 4], ['N+1 원인 확정과 수정, 재검증', 8]],
+
+    build(ctx) {
+      const { L, node, tag, spot } = ctx;
+
+      // 연결선: 계기판 → Tempo → 후보 격자 → 워터폴
+      const wire = node('wire', el('g', { class: 'n' }, L.link));
+      link(wire, [[AX + 70, AY - 20], [CYL[0], CYL[1] + 40]], 'soft');
+      link(wire, [[CYL[0] + 44, CYL[1]], [GX - 6, GY + 50]], 'soft');
+      link(wire, [[GX + 50, GY + 96], [OX - 12, OY - 6]], 'soft');
+
+      spot('chart', [AX + 70, AY + 8], 92); spot('tempo', [CYL[0], CYL[1]], 66); spot('grid', [GX + 50, GY + 42], 80);
+      spot('bot', [TX(600), RY(3) + 18], 130); spot('panel', [PANEL.x + 130, PANEL.y + 20], 120); spot('plate', [TX(620), RY(2) + 20], 200);
+
+      // 1) p95 계기판: 바닥판 + 막대 8개
+      const chart = node('chart', el('g', { class: 'n' }, L.node));
+      box(chart, { x: AX - 12, y: AY - 14, w: 170, d: 40, h: 4, tone: 'mute' });
+      const cols = HIST.map((_, i) => box(chart, { x: AX + i * 20, y: AY, w: 12, d: 12, h: 17, z: 4, tone: 'app' }));
+
+      // 2) Tempo (트레이스 저장소)
+      node('tempo', cyl(L.node, { x: CYL[0], y: CYL[1], r: 40, h: 70, tone: 'db', bands: [0.33, 0.66] }));
+
+      // 3) 후보 트레이스 격자 (6 × 5 = 30개)
+      const gridG = node('grid', el('g', { class: 'n' }, L.node));
+      box(gridG, { x: GX - 8, y: GY - 8, w: 112, d: 94, h: 3, tone: 'mute' });
+      const cells = [];
+      for (let j = 0; j < 5; j++) for (let i = 0; i < 6; i++) {
+        const k = j * 6 + i;
+        const kind = k === PICK ? 'pick' : ERR.includes(k) ? 'err' : SLOW.includes(k) ? 'slow' : 'ok';
+        cells.push({ k, kind, g: box(gridG, { x: GX + i * 17, y: GY + j * 17, w: 11, d: 11, h: 10, z: 3, tone: kind === 'ok' ? 'mute' : kind === 'slow' ? 'user' : 'bad' }) });
+      }
+      // 숨는 순서: 고른 한 건이 끝까지 남고, 그다음 에러·느림 후보 둘
+      const order = [PICK, ERR[0], ERR[1], ...SLOW, ...cells.map((c) => c.k).filter((k) => k !== PICK && !ERR.includes(k) && !SLOW.includes(k))];
+      cells.forEach((c) => (c.rank = order.indexOf(c.k)));
+
+      // 4) 워터폴: 바닥판, 시간 눈금, 줄 이름, 막대
+      const plate = node('plate', el('g', { class: 'n' }, L.floor));
+      box(plate, { x: OX - 12, y: OY - 6, w: 1240 * K + 40, d: 5 * 46 + 6, h: 2, tone: 'mute', noShadow: true });
+      [0, 400, 800, 1200].forEach((t) => label(plate, { at: [TX(t), OY - 14, 2], text: t + 'ms', cls: 'mono', size: 11 }));
+      const bars = node('bars', el('g', { class: 'n' }, L.node));
+      const nameG = el('g', {}, bars), durG = el('g', {}, bars);
+      const B = SP.map((sp, i) => {
+        label(nameG, { at: [OX - 16, RY(i) + 6 + BD, 2], text: sp.n, cls: 'mono halo', anchor: 'end', size: 12, dy: -2 });
+        const g = box(bars, { x: TX(sp.s), y: RY(i) + 6, w: sp.d * K, d: BD, h: BH, z: 2, tone: sp.tone });
+        const t = label(durG, { at: [0, 0, 0], text: sp.d + 'ms', cls: 'mono halo', anchor: 'start', size: 12 });
+        return { g, t };
+      });
+      bars.appendChild(nameG); bars.appendChild(durG); // 글자를 막대 위에
+
+      // 병목 막대 위의 쿼리 15번 (query.start 150, 210, …, 990ms)
+      const events = node('events', el('g', { class: 'n' }, L.node));
+      for (let i = 0; i < 15; i++) box(events, { x: TX(150 + 60 * i) + 2, y: RY(3) + 13, w: 11, d: 12, h: 8, z: 2 + BH, tone: 'user', noShadow: true });
+
+      // 5) 속성 판(위)과 로그 판(아래)
+      const attr = node('attr', el('g', { class: 'n' }, L.node));
+      const AZ = 96, AH = 112; // 속성 판 바닥·높이
+      panel(attr, { x: PANEL.x, y: PANEL.y, z: AZ, w: 260, h: AH, plane: 'xz', tone: ['#ffffff', '#ffffff', '#ffffff'] });
+      ['db.system.name: postgresql', 'db.query.text: SELECT … id=$1', 'db.response.returned_rows: 1', 'db.repeat_count: 15', 'server.address: postgres-primary']
+        .forEach((s, i) => faceText(attr, { at: [PANEL.x + 10, PANEL.y, AZ + AH - 22 - i * 20], face: 'left', text: s, size: 11.5, fit: 240, cls: i === 2 || i === 3 ? 'bad' : '' }));
+      const logs = node('logs', el('g', { class: 'n' }, L.node));
+      panel(logs, { x: PANEL.x, y: PANEL.y, z: 22, w: 260, h: 56, plane: 'xz', tone: ['#f4f4f1', '#f4f4f1', '#f4f4f1'] });
+      faceText(logs, { at: [PANEL.x + 10, PANEL.y, 56], face: 'left', text: 'trace_id=4c1f...a9', size: 11, fit: 240 });
+      faceText(logs, { at: [PANEL.x + 10, PANEL.y, 34], face: 'left', text: 'products in loop, cache_miss=15', size: 11, fit: 240, cls: 'bad' });
+      const pointer = node('pointer', el('g', { class: 'n' }, L.fx));
+      arrow(pointer, [[TX(700), RY(3) + 6, BH + 2], [PANEL.x + 20, PANEL.y, AZ]], { arc: 50, cls: 'brand' });
+
+      // 꼬리표
+      tag('alert', { at: [AX + 150, AY + 6, 104], text: 'p95 200ms → 1.2s', dx: 40, dy: -40, tone: 'bad mono' });
+      tag('grep', { at: [AX + 30, AY + 12, 20], text: '로그 grep부터 ✗', dx: 0, dy: 60, tone: 'mute' });
+      tag('link', { at: [CYL[0] + 30, CYL[1], 50], text: 'tempo.internal/trace/{trace_id}', dx: 150, dy: -10, tone: 'brand mono' });
+      tag('tid', { at: [AX + 100, AY + 6, 60], text: 'trace_id · 32자리 16진수', dx: 60, dy: 70, tone: 'mono' });
+      tag('q1', { at: [GX + 100, GY, 13], text: '1) duration > 1s', dx: 110, dy: -30, tone: 'mono' });
+      tag('q2', { at: [GX + 100, GY + 40, 13], text: '2) status = error', dx: 120, dy: 0, tone: 'bad mono' });
+      tag('q3', { at: [GX + 100, GY + 80, 13], text: '3) payment 5xx', dx: 120, dy: 0, tone: 'bad mono' });
+      tag('pick', { at: [GX + 2 * 17 + 6, GY + 2 * 17 + 6, 13], text: '4c1f…a9 · 1.24s · error', dx: 120, dy: -60, tone: 'bad mono' });
+      tag('widest', { at: [TX(500), RY(3) + 6, BH + 2], text: '가장 넓은 막대', dx: -150, dy: 60, hand: true, tone: 'bad' });
+      tag('share', { at: [TX(1050), RY(3) + 34, 8], text: '900 / 1240ms ≈ 73%', dx: 90, dy: 26, tone: 'bad mono' });
+      tag('gap', { at: [TX(1180), RY(1) + 34, 8], text: '부모 − 자식 합 = gap', dx: 120, dy: 0, tone: 'mono' });
+      tag('serial', { at: [TX(150), RY(3) + 6, 8], text: '형제끼리 겹침 없음 = 직렬', dx: -150, dy: -40 });
+      tag('n1', { at: [PANEL.x + 60, PANEL.y, AZ + AH], text: '1행 × 15번 = N+1', dx: -80, dy: -40, hand: true, tone: 'bad' });
+      tag('ev', { at: [TX(990) + 8, RY(3) + 19, BH + 10], text: '150 → 210 → … → 990ms', dx: 100, dy: 50, tone: 'mono' });
+      tag('log', { at: [PANEL.x + 255, PANEL.y, 50], text: '같은 trace_id 로그', dx: -10, dy: 56, tone: 'mute' });
+      tag('any', { at: [TX(180), RY(3) + 34, 10], text: 'ANY($1::int[]) · 1회 60ms', dx: 130, dy: 60, tone: 'brand mono' });
+      tag('after', { at: [TX(400), RY(0) + 6, 16], text: '1240ms → 400ms', dx: -80, dy: -60, tone: 'brand mono' });
+      tag('exc', { at: [TX(365), RY(4) + 34, 10], text: 'record_exception · ERROR', dx: 110, dy: 30, tone: 'bad mono' });
+      tag('head', { at: [GX + 50, GY, 13], text: 'head 1% · 에러도 버린다', dx: 120, dy: -40, tone: 'bad' });
+      tag('tail', { at: [GX + 100, GY + 60, 13], text: 'tail · ERROR·800ms+ 보존', dx: 140, dy: 10, tone: 'brand' });
+      tag('auto', { at: [TX(1210), RY(0) + 34, 8], text: 'gap → auto-instrument', dx: 110, dy: 30, tone: 'mono' });
+      tag('ntp', { at: [TX(30), RY(1) + 6, 16], text: '시계 어긋남 → NTP', dx: -40, dy: -70 });
+      tag('attrs', { at: [PANEL.x + 130, PANEL.y, AZ + AH], text: '속성은 기본 계측 대상', dx: 40, dy: -30, tone: 'brand' });
+
+      // 장면 갱신
+      let lastSpike = -1, lastFix = -1, lastKeep = -1, lastMode = null;
+      return {
+        enter(step) { if (step.my && step.my.start) step.my.mode = step.my.start; }, // run 이 바꾼 모드를 단계에 들어올 때 되돌린다
+        draw(v, dt, step) {
+          if (v.spike !== lastSpike) {
+            lastSpike = v.spike;
+            cols.forEach((c, i) => {
+              const ms = 200 + (HIST[i] - 200) * v.spike;
+              reshape(c, { h: ms / 12 });
+              const t = TONES[ms >= 500 ? 'bad' : 'app']; // draw 안에서는 면 색을 직접 바꾼다(resetRun 기록에 걸리지 않게)
+              c._faces.top.setAttribute('fill', t[0]); c._faces.left.setAttribute('fill', t[1]); c._faces.right.setAttribute('fill', t[2]);
+            });
+          }
+          if (v.fix !== lastFix) {
+            lastFix = v.fix;
+            B.forEach((b, i) => {
+              const s = lerp(SP[i].s, FIX[i].s, v.fix), d = lerp(SP[i].d, FIX[i].d, v.fix);
+              reshape(b.g, { x: TX(s), w: Math.max(2, d * K) });
+              const [x, y] = P(TX(s) + d * K + 6, RY(i) + 6 + BD / 2, 2 + BH);
+              b.t.setAttribute('x', x.toFixed(1)); b.t.setAttribute('y', (y + 4).toFixed(1));
+              b.t.textContent = Math.round(d) + 'ms';
+            });
+          }
+          const mode = (step && step.my && step.my.mode) || 'keep';
+          if (v.keep !== lastKeep || mode !== lastMode) {
+            lastKeep = v.keep; lastMode = mode;
+            const n = Math.round(v.keep);
+            cells.forEach((c) => {
+              let on;
+              if (mode === 'head') on = HEADKEEP.includes(c.k);
+              else if (mode === 'tail') on = c.kind !== 'ok' || REST.includes(c.k);
+              else on = c.rank < n;
+              c.g.classList.toggle('dim', !on);
+            });
+          }
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '증상', title: 'p95가 200ms에서 1.2초로 뛰었다',
+        body: ['디버깅은 늘 증상에서 출발합니다. /api/orders의 p95가 200ms에서 <b>1.2s</b>로 뛰었다는 알림이 옵니다.', '흔한 실수는 로그부터 grep 하는 것입니다. 분산 시스템에서는 어느 서비스가 느린지도 모른 채 로그 바다에 빠집니다. 메트릭은 무엇이 나빠졌는지를, 트레이스는 어디서 왜 나빠졌는지를 답합니다.'],
+        code: ['alert_context.py', 1, 8, [5, 6, 7, 8]],
+        v: SLOWV, show: BASE, tags: ['alert', 'grep'], spot: 'chart', flows: [], view: TOP, boardPos: 'br',
+        board: { h: '알림 조건', l: 'duration_ms &lt; 800 → 무시\nduration_ms ≥ 800 → <span class="bad">조사 대상</span>' } },
+      { g: '해법', nm: 'trace_id 링크', title: '알림에 트레이스 입구를 싣는다',
+        body: ['느린 요청이 들어오면 활성 span의 컨텍스트에서 trace_id를 꺼내 <b>32자리 16진수</b> 문자열로 만듭니다.', '이 값을 Tempo 주소에 끼워 알림에 같이 보냅니다. 알림을 받은 사람은 로그를 뒤지지 않고 링크 하나로 트레이스부터 엽니다.'],
+        call: ['핵심', '알림에 trace_id 링크가 붙어 있으면 조사는 클릭 한 번에서 시작합니다.'],
+        code: ['alert_context.py', 10, 22, [10, 11, 12, 15, 19]],
+        v: SLOWV, show: BASE, tags: ['alert', 'tid', 'link'], spot: 'tempo', flows: [], view: TOP, boardPos: 'br',
+        board: { h: '알림 페이로드', l: 'title     slow /api/orders\nseverity  warning\ntrace_url <span class="hi">tempo.internal/trace/…</span>' },
+        run: async (api) => {
+          await api.wait(700);
+          for (let k = 0; k < 2; k++) {
+            await api.shoot({ path: [[AX + 70, AY - 20, 30], [CYL[0], CYL[1] + 40, 30]], tone: 'user', speed: 260 }); if (!api.alive()) return;
+            api.burst([CYL[0], CYL[1], 70], 'ok');
+            await api.wait(500); if (!api.alive()) return;
+          }
+        } },
+      { g: '해법', nm: 'TraceQL 검색', title: '느린 꼬리와 에러로 좁힌다',
+        body: ['대표 trace_id가 없으면 Tempo나 Jaeger에서 조건으로 검색합니다. 핵심 필터는 지연과 상태 두 가지입니다.', '루트 스팬의 <b>duration &gt; 1s</b>로 느린 꼬리만 남기고, <b>status = error</b>인 스팬을 품은 트레이스를 고릅니다. TraceQL의 duration은 스팬 하나의 길이라서, 루트 스팬 이름으로 조건을 걸어야 트레이스 전체 길이가 됩니다. 트레이스 길이를 바로 보려면 traceDuration을 씁니다.'],
+        code: ['trace_search.traceql', 1, 9, [2, 3, 4, 5, 8, 9]],
+        v: { ...SLOWV, cand: '수천 건', keep: 6 }, show: BASE, tags: ['q1', 'q2'], spot: 'grid', flows: [], view: TOP, boardPos: 'br',
+        board: { h: 'TraceQL', l: '{ resource.service.name = "api-gateway"\n  &amp;&amp; duration &gt; 1s }\n{ status = error }' } },
+      { g: '해법', nm: '후보 한 건', title: '다운스트림을 지목해 한 건으로 압축',
+        body: ['원인 가설이 있으면 하위 서비스를 직접 지목합니다. payment-service에서 <b>5xx</b>를 낸 스팬만 고르는 식입니다. 지금 semconv에서 상태 코드 속성 이름은 http.response.status_code입니다.', '조건을 겹치고 min-duration을 크게 잡으면 후보가 한 건으로 줄어듭니다. <b>4c1f…a9</b>, 길이 1.24s, 에러 1개입니다.'],
+        code: ['trace_search.traceql', 11, 17, [12, 13, 17]],
+        v: { ...OPEN, dur: null, bot: null }, show: BASE, tags: ['q3', 'pick'], spot: 'grid', flows: [], view: TOP, boardPos: 'br',
+        board: { h: '검색 결과', l: '수천 건 → 후보 3건 → <span class="hi">1건</span>\ntrace 4c1f...a9\nduration=1.24s  error=1' },
+        run: async (api) => {
+          await api.wait(900);
+          api.burst([GX + 2 * 17 + 6, GY + 2 * 17 + 6, 13]);
+        } },
+      { g: '원리', nm: '가장 넓은 막대', title: '워터폴에서 가장 넓은 막대가 병목이다',
+        body: ['트레이스를 열면 워터폴이 뜹니다. 가로축이 시간이고 줄마다 스팬 하나입니다. 규칙은 단순합니다. <b>가장 넓은 막대</b>가 병목입니다.', '자식이 없는 리프 스팬 가운데 SELECT product x15가 900ms로 가장 깁니다. 전체 1240ms의 약 73%입니다.'],
+        call: ['핵심', '평균이 아니라 막대 하나를 봅니다. 한 덩어리가 전체를 지배하면 거기서부터 엽니다.'],
+        code: ['find_bottleneck.py', 2, 20, [3, 5, 6, 19, 20]],
+        v: OPEN, show: WF, tags: ['widest', 'share'], spot: 'bot', flows: [], view: WFV, boardPos: 'tr',
+        board: { h: '스팬 5개', l: 'GET /api/orders     1240ms\n orders.get_order   1180ms\n  SELECT orders       50ms\n  <span class="bad">SELECT product x15  900ms</span>\n  GET /payment       145ms' },
+        run: async (api) => {
+          await api.wait(300);
+          await api.shoot({ path: [[GX + 50, GY + 96, 6], [OX - 12, OY - 6, 6]], tone: 'bad', speed: 320 });
+        } },
+      { g: '원리', nm: 'gap과 직렬', title: '빈 틈과 줄지어 선 막대도 신호다',
+        body: ['부모 길이에서 자식 길이의 합을 빼면 <b>gap</b>이 나옵니다. 100ms를 넘으면 직렬 대기, GC, 계측되지 않은 구간을 의심합니다. 여기서는 orders.get_order 1180ms에서 자식 합 1095ms를 빼 85ms라 경고 선 아래입니다.', '형제 스팬이 시간축에서 겹치지 않고 줄지어 이어지면 <b>직렬 호출</b>입니다. 병렬로 바꿀 여지가 여기서 보입니다.'],
+        code: ['find_bottleneck.py', 8, 17, [9, 10, 11, 12, 15]],
+        v: OPEN, show: WF, tags: ['gap', 'serial'], spot: 'plate', flows: [], view: WFV, boardPos: 'tr',
+        board: { h: '읽는 법', l: '넓은 막대  → 병목\n빈 gap     → 계측 공백 · 대기\n줄지은 형제 → <span class="hi">직렬</span>' } },
+      { g: '원리', nm: '속성 열기', title: '병목 막대를 열면 N+1이 보인다',
+        body: ['병목 막대를 눌러 속성을 봅니다. db.system.name으로 상대가 PostgreSQL임을 확인하고, db.query.text에 같은 문장이 있습니다.', '매번 <b>1행</b>만 돌아왔고 같은 쿼리가 <b>15번</b> 반복됐습니다. 전형적인 N+1입니다. 반복 횟수(db.repeat_count)는 표준 속성이 아니라 이 팀이 붙인 속성입니다.'],
+        code: ['span_attributes.py', 2, 10, [5, 6, 7, 8, 9]],
+        v: OPEN, show: [...WF, 'attr', 'pointer'], tags: ['n1'], spot: 'bot', flows: [], view: WFA,
+        board: { h: '속성 이름 (semconv 최신)', l: 'db.statement  → db.query.text\ndb.system     → db.system.name\nnet.peer.name → server.address' } },
+      { g: '원리', nm: '이벤트와 로그', title: '이벤트 시각이 직렬을 증명한다',
+        body: ['span 이벤트에 쿼리 시작 시각이 찍혀 있습니다. 150ms, 210ms, … 990ms로 줄지어 이어지고 겹치지 않습니다. 병렬이 아니라 <b>직렬 왕복 15번</b>입니다.', '같은 trace_id로 로그를 조회하면 루프 안에서 캐시가 15번 빗나갔다는 정황까지 붙습니다. 속성이 부실하면 이 단계에서 원인이 안 보이므로, 이때 빠진 속성이 곧 계측 개선 목록이 됩니다.'],
+        code: ['span_attributes.py', 11, 20, [12, 13, 14, 19, 20]],
+        v: OPEN, show: [...WF, 'attr', 'logs', 'events'], tags: ['ev', 'log'], spot: 'bot', flows: [], view: WFA,
+        board: { h: 'LogQL', l: '{service="order-service"}\n  | trace_id="4c1f...a9"\n→ <span class="bad">cache_miss=15</span>' } },
+      { g: '해법', nm: '일괄 조회', title: '15번 왕복을 한 번으로 묶는다',
+        body: ['원인은 주문 항목마다 product를 따로 조회하는 직렬 N+1이었습니다. id 15개를 <b>ANY 배열</b>로 한 쿼리에 묶으면 왕복이 한 번이 되고 900ms가 60ms로 줄어듭니다.', 'SQL로 묶을 수 없는 외부 API라면 asyncio.gather로 동시에 보냅니다. 걸리는 시간이 합에서 가장 느린 하나로 바뀝니다. 뒤 구간이 당겨져 전체가 400ms가 됩니다.'],
+        call: ['핵심', '직렬 합을 줄이는 길은 둘입니다. 한 번에 묶거나, 동시에 보내거나.'],
+        code: ['fix_n_plus_1.sql', 1, 9, [2, 5, 6, 9]],
+        v: FIXED, hudOff: ['p95'], show: WF, tags: ['any', 'after'], spot: 'plate', flows: [], view: WFV, boardPos: 'tr',
+        board: { h: '고친 뒤', cmp: [['SELECT product', 900, 60, 'ms'], ['트레이스 전체', 1240, 400, 'ms']] } },
+      { g: '결과', nm: '기록과 재검증', title: '실패는 남기고, 같은 쿼리로 다시 본다',
+        body: ['함께 실패했던 payment 호출은 <b>record_exception</b>과 set_status(ERROR)로 원인을 스팬에 남깁니다. 다음에는 검색만으로 잡힙니다.', '고쳤다고 끝이 아닙니다. 처음 쓴 TraceQL을 그대로 다시 돌려 duration이 1.24s에서 0.40s로 줄었는지 확인합니다.'],
+        code: ['fix_n_plus_1.sql', 11, 15, [12, 13, 15]],
+        v: FIXED, hudOff: ['p95'], show: WF, tags: ['exc', 'after'], spot: null, flows: [], view: WFV, boardPos: 'tr',
+        board: { h: '재조회', l: 'duration &gt; 1s\n→ 4c1f…a9 이후 <span class="ok">0.40s</span>\n→ 병목 막대 사라짐' } },
+      { g: '주의', nm: '샘플링 유실', title: 'head 샘플링은 정작 문제 트레이스를 버린다',
+        body: ['head 샘플링(예: 1%)은 결과를 보기 전에 남길지를 정합니다. 그래서 느리거나 실패한 트레이스도 확률에 걸려 사라지고 "재현이 안 되는" 상황이 생깁니다.', 'Collector의 tail_sampling으로 ERROR와 <b>800ms 초과</b> 트레이스는 100% 남기고, 나머지 평범한 트레이스만 5%로 줄입니다.'],
+        code: ['tail_sampling.py', 1, 13, [4, 5, 6, 7, 8, 9, 10, 11, 12]],
+        v: OPEN, show: BASE, tags: ['head', 'tail'], spot: 'grid', flows: [], view: TOP, boardPos: 'br', my: { mode: 'head', start: 'head' },
+        board: { h: 'tail 정책', l: 'keep-errors  status_code ERROR\nkeep-slow    latency 800ms\nsample-rest  probabilistic 5%' },
+        run: async (api) => {
+          await api.wait(1800); if (!api.alive()) return;
+          api.step.my.mode = 'tail';
+          await api.wait(10);
+          api.burst([GX + 3 * 17 + 6, GY + 6, 13], 'ok');
+          api.burst([GX + 4 * 17 + 6, GY + 3 * 17 + 6, 13], 'ok');
+        } },
+      { g: '정리', nm: '남은 함정', title: '계측 공백, 시계 오차, 속성 부족',
+        body: ['계측이 빠진 라이브러리 구간은 부모와 자식 사이 gap으로만 보입니다. auto-instrumentation과 수동 span으로 메웁니다. 서버 시계가 어긋나면 자식이 부모보다 먼저 끝난 듯 보이니 <b>NTP 동기화</b>가 전제입니다.', '속성이 부실하면 병목을 봐도 원인을 못 짚습니다. 쿼리 문장, 행 수, 상대 주소는 기본 계측 대상입니다.'],
+        call: ['정리', '알림의 trace_id → 검색 → 가장 넓은 막대 → 속성·로그 → 수정 → 같은 쿼리로 재검증.'],
+        code: ['tail_sampling.py', 15, 17, [15, 16, 17]],
+        v: OPEN, show: [...WF, 'attr'], tags: ['auto', 'ntp', 'attrs'], spot: null, flows: [], view: WFA,
+        board: { h: '디버깅 순서', l: '1. 알림 trace_id\n2. TraceQL 검색\n3. 가장 넓은 막대\n4. 속성 · 이벤트 · 로그\n5. 수정 → 재검증' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

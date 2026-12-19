@@ -132,3 +132,6 @@
 - `ISO.quiet(() => { paint(...); dashed(...); })` — 안에서 칠한 것은 resetRun 이 기록·되돌리지 않는다. draw() 에서 매 프레임 칠할 때 쓴다(대신 그 단계를 떠날 때 원래 색으로 돌아오지 않으므로 다음 단계 draw/enter 가 다시 칠해야 한다).
 - 무대 글자(label)·바닥 판은 L.floor 에 두면 늘 보인다. 노드와 함께 켜고 끄려면 그 노드 그룹 안에 만든다. 노드 안의 자식 g 를 따로 node 로 등록하면 show 에 없을 때 숨는다.
 - api.show/hide 는 꼬리표 id 용이지만 노드 id 를 넘겨도 그 노드를 켜고 끈다. 본문(body·learn·board)은 HTML 이라 &lt; 로 쓰고, 꼬리표·label 글자는 textContent 라 그대로 < 를 쓴다.
+- dark 톤 상자 위 faceText 는 기본 글자색이 어두워 안 보인다. faceText 에 cls 'light' 를 준다. 원 숫자(①②) 금지는 코드 패널 주석에도 적용된다.
+- reshape 로 바꾼 모양은 resetRun 이 되돌리지 않는다. 모양은 draw(v) 에서 v 값으로 정하면 단계를 넘겨도 안전하다.
+- 'off' 로 숨기기는 class 'n' 이 붙은 g 에만 먹는다. 직접 만든 <g> 를 켜고 끄려면 class 'n' 을 붙이거나 style.display 를 쓴다.
