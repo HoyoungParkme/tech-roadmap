@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HA / Sharding · Jaeger</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Jaeger V-1-1. HA / Sharding — collector 한 대에서 리전 격리까지, 수집 경로 하나를 키워 간다 */
+(() => {
+  const { el, box, server, cyl, link, faceText, label, reshape, paint, mixTone } = ISO;
+
+  // 기존 챕터의 코드 (jaeger/part5/V-1-1.html). v1 전용 줄(이미지·환경 변수·14250·v1 지표)은 Jaeger v2.23 기준으로 같은 자리에서 고쳤다
+  const CODE = {
+    'jaeger-single.yaml': ['# 안티패턴: collector 1 replica — 단일 장애점','apiVersion: apps/v1','kind: Deployment','metadata:','  name: jaeger-collector','spec:','  replicas: 1                 # SPOF — 재시작 = 전면 실명','  template:','    spec:','      containers:','        - name: collector','          image: jaegertracing/jaeger:2.23.0   # v2 단일 바이너리','          resources:','            limits:','              cpu: "1"          # 곧 포화 → 큐 overflow','              memory: 512Mi     # 스파이크에 OOM 위험','          args:                 # v2: 설정은 YAML 파일 하나','            - --config=/etc/jaeger/collector.yaml','              # 그 안의 exporter가 elasticsearch에 바로 쓴다','','# 실패 징후 (v2 = OTel Collector 내부 지표) ──','#  otelcol_exporter_queue_size           → queue_capacity에 근접','#  otelcol_exporter_enqueue_failed_spans → 증가 (큐가 차서 버림)','#  배포/OOM 시: 그 순간 모든 trace 유실'],
+    'jaeger-collector-ha.yaml': ['# collector를 무상태로 여러 replica + LB Service','apiVersion: apps/v1','kind: Deployment','metadata:','  name: jaeger-collector','spec:','  replicas: 3                 # 최소 3 — HA 확보','  strategy:','    type: RollingUpdate       # 무중단 배포','  template:','    spec:','      containers:','        - name: collector','          image: jaegertracing/jaeger:2.23.0','---','apiVersion: v1','kind: Service                 # SDK가 바라보는 단일 진입점','metadata:','  name: jaeger-collector','spec:','  selector:','    app: jaeger-collector','  ports:','    - name: otlp-grpc','      port: 4317              # OTLP gRPC — 뒤의 3 replica로 분산','---','apiVersion: autoscaling/v2','kind: HorizontalPodAutoscaler','metadata:','  name: jaeger-collector','spec:','  minReplicas: 3','  maxReplicas: 12             # 스파이크 시 자동 확장','  metrics:','    - type: Resource','      resource:','        name: cpu','        target:','          type: Utilization','          averageUtilization: 70'],
+    'jaeger-kafka-buffer.yaml': ['# collector는 Kafka로만 쓰고, ingester가 소비 (속도 분리)','# 1) collector 설정: storage 대신 kafka exporter','exporters:','  kafka:','    brokers: [kafka-0:9092, kafka-1:9092, kafka-2:9092]','    traces:','      topic: jaeger-spans       # 파티션 다수 = 완충 용량','      encoding: otlp_proto','  # 파이프라인: receivers [otlp] → exporters [kafka]','','# 2) ingester 설정: Kafka consumer → 실제 storage 기록','#    같은 jaegertracing/jaeger 이미지 · replicas: 4 (파티션 수에 맞춰 병렬 소비)','receivers:','  kafka:','    brokers: [kafka-0:9092, kafka-1:9092]','    traces:','      topics: [jaeger-spans]    # collector와 같은 토픽','      encoding: otlp_proto','    initial_offset: earliest','extensions:','  jaeger_storage:','    backends:','      es_main:','        elasticsearch:','          server_urls: [http://es-0:9200]','exporters:','  jaeger_storage_exporter:','    trace_storage: es_main      # 실제 ES 쓰기는 ingester 몫','# 파이프라인: receivers [kafka] → exporters [jaeger_storage_exporter]','','# 왜 Kafka인가 ─────────────────────────','#  ✓ 스파이크: collector는 적재만, 큐가 흡수','#  ✓ backpressure 차단: storage 지연이 SDK로 역류 X','#  ✓ storage 장애 중에도 span은 Kafka에 보존','#  ✓ consumer lag 지표로 소비 지연 감시'],
+    'storage-sharding.yaml': ['# A) Cassandra — trace_id 파티션 키를 토큰 링에 해시 분산','cassandra:','  schema:','    keyspace: jaeger_v1_dc1','    datacenter: dc1             # prod 스키마 = NetworkTopologyStrategy','    replication_factor: 3       # 노드 3곳 복제 = 장애 허용','  # 스키마 요지: PRIMARY KEY (trace_id, span_id, span_hash), 파티션 키 trace_id','  # → 특정 노드 핫스팟 방지, 노드 추가 시 토큰 범위 재분배','  query:','    consistency: LOCAL_QUORUM   # 과반 응답 = 일관성+가용성 균형','    # 읽기와 쓰기에 같은 값이 쓰인다 (따로 나누지 못한다)','','# B) Elasticsearch — 인덱스를 shard로 쪼개 노드에 분산','elasticsearch:','  server_urls: [http://es-0:9200, http://es-1:9200, http://es-2:9200]','  indices:','    index_prefix: prod','    spans: { shards: 6, replicas: 1 }   # primary 6개 분산 + 사본 1벌','  # 일자별 인덱스(prod-jaeger-span-2026-08-11)로 쓰기 분산 + 보관 관리','','# 핫스팟 함정 ───────────────────────────','#  ✗ 파티션 키 편향(예: 특정 서비스명) → 한 노드로 쏠림','#  ✓ trace_id처럼 고엔트로피 키로 균등 해시','#  ✗ shard 과다 → 오버헤드 / 과소 → 노드 불균형','#  ✓ 노드 수의 1~3배 shard로 시작, 지표 보며 조정'],
+    'multi-region-ha.yaml': ['# 리전마다 독립 collector/Kafka/storage — 장애 격리','# 1) 최소 가용 replica 보장 (배포·노드 drain 중에도)','apiVersion: policy/v1','kind: PodDisruptionBudget','metadata:','  name: jaeger-collector-pdb','spec:','  minAvailable: 2             # 항상 2대는 살아있게','  selector:','    matchLabels:','      app: jaeger-collector','---','# 2) replica를 서로 다른 노드/존에 분산 (동시 장애 방지)','affinity:','  podAntiAffinity:','    requiredDuringSchedulingIgnoredDuringExecution:','      - labelSelector:','          matchLabels:','            app: jaeger-collector','        topologyKey: topology.kubernetes.io/zone','---','# 3) query는 ES 교차 클러스터 검색으로 두 리전을 함께 읽는다','elasticsearch:                 # query 쪽 jaeger_storage 백엔드','  server_urls:','    - http://es-global.internal:9200','  remote_read_clusters:        # 교차 클러스터 검색 대상','    - us-east','    - eu-west','','# 완성형 체크리스트 ─────────────────────','#  ✓ collector N replica + HPA   (병목/SPOF 제거)','#  ✓ Kafka 완충                  (스파이크 흡수)','#  ✓ storage 샤딩 + replica       (핫스팟/장애)','#  ✓ 리전 격리 + PDB/anti-affinity(blast radius)'],
+  };
+
+  // 세계 좌표: 앱 → (LB) → collector 3줄 → Kafka → ingester 4대 → storage 3노드. 두 번째 리전은 뒤쪽(화면 오른쪽 위)
+  const APPY = [-40, 22, 84], APPX = -330, AW = 44;
+  const CY = [-110, 0, 110], CX = -100, CW = 64;          // collector 줄
+  const IY = [-135, -45, 45, 135], IX = 228, IW = 56;     // ingester
+  const NY = [-110, 0, 110], NX = 390;                   // storage 노드
+  const KX = 20, KW = 160;                               // Kafka
+  const IN2N = [0, 1, 1, 2];
+  const R = {
+    one: (i) => [[APPX + AW, APPY[i] + 22], [-250, APPY[i] + 22], [-250, 0], [CX, 0]],
+    toLb: (i) => [[APPX + AW, APPY[i] + 22], [-250, APPY[i] + 22], [-250, 0], [-214, 0]],
+    fan: (k) => [[-160, 0], [-130, 0], [-130, CY[k]], [CX, CY[k]]],
+    dir: (k) => [[CX + CW, CY[k]], [NX - 32, NY[k]]],
+    toK: (k) => [[CX + CW, CY[k]], [-10, CY[k]], [-10, 0], [KX, 0]],
+    kIn: (i) => [[KX + KW, 0], [205, 0], [205, IY[i]], [IX, IY[i]]],
+    inS: (i) => [[IX + IW, IY[i]], [320, IY[i]], [320, NY[IN2N[i]]], [NX - 32, NY[IN2N[i]]]],
+    ring: (a, b) => { const p = []; for (let t = a; t <= b + 1e-6; t += (b - a) / 24) p.push([NX + 150 * Math.cos(t), 150 * Math.sin(t)]); return p; },
+    q: (k) => [[520, -197], [NX + 26, NY[0] - 10]],
+    q2: [[545, -222], [430, -358]],
+  };
+  const COL = ['c0', 'c1', 'c2'];
+  const BASE = ['apps', 'c1', 'store', 'gauge'];
+  const HA = ['apps', 'lb', 'c0', 'c1', 'c2', 'store', 'lbLink'];
+  const PIPE = [...HA, 'kafka', 'ing'];
+  const F_ONE = ['one0', 'one1', 'one2', 'dir1'];
+  const F_HA = ['lb0', 'lb1', 'lb2', 'fan0', 'fan1', 'fan2'];
+  const F_DIR = [...F_HA, 'dir0', 'dir1', 'dir2'];
+  const F_K = [...F_HA, 'toK0', 'toK1', 'toK2'];
+  const F_PIPE = [...F_K, 'kIn0', 'kIn1', 'kIn2', 'kIn3', 'inS0', 'inS1', 'inS2', 'inS3'];
+
+  ISO.Lesson({
+    meta: {
+      topic: 'Jaeger', topicId: 'jaeger', part: 'Part V. 실전 운영', id: 'V-1-1', kick: 'Part V. 실전 운영 · 챕터 1 / 4',
+      title: 'HA / Sharding', sub: 'collector 한 대짜리 수집 경로를, 한 곳이 죽어도 멈추지 않는 구조로 키운다.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-1-1.html', next: './V-1-2.html',
+    },
+    resetRun: true,
+    hud: [
+      { k: 'col', label: 'collector replica', fmt: 'int', tone: (v) => (v === 1 ? 'bad' : typeof v === 'number' && v >= 3 ? 'good' : '') },
+      { k: 'ing', label: 'ingester replica', fmt: 'int' },
+      { k: 'shard', label: 'ES primary shard', fmt: 'int' },
+      { k: 'pdb', label: 'PDB minAvailable', fmt: 'int' },
+    ],
+    init: { col: 1, ing: null, shard: null, pdb: null, q: 0.3, heat: 0.1, lag: 0, sfail: 0 },
+    viewBox: [-420, -250, 1150, 550],
+    boardPos: 'bl',
+    legend: [['#fde0a8', 'span'], ['#c5e9b7', '저장 완료'], ['#a3e1d5', 'collector'], ['#3d4350', 'Kafka'], ['#f8bdbd', '막힘 · 유실']],
+    code: CODE,
+    learn: [['collector 한 대가 SPOF가 되는 이유', 1], ['무상태 collector의 수평 확장과 HPA', 4], ['Kafka로 collector와 storage 속도 떼기', 7], ['샤딩·PDB·리전 격리로 장애 반경 줄이기', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const grp = (id, par) => node(id, el('g', { class: 'n' }, par || L.link));
+
+      // 바닥: 존 띠 (collector 한 대씩)
+      const zones = grp('zones', L.floor);
+      [0, 1, 2].forEach((k) => box(zones, { x: CX - 16, y: CY[k] - 48, w: CW + 32, d: 96, h: 2, tone: k === 1 ? 'user' : 'mute', noShadow: true }));
+
+      // 연결선
+      const appL = grp('appLink'); [0, 1, 2].forEach((i) => link(appL, R.one(i), 'soft'));
+      const lbL = grp('lbLink'); [0, 1, 2].forEach((k) => link(lbL, R.fan(k)));
+      const dirL = grp('dirLink'); [0, 1, 2].forEach((k) => link(dirL, R.dir(k), 'soft'));
+      const kL = grp('kLink'); [0, 1, 2].forEach((k) => link(kL, R.toK(k)));
+      const iL = grp('iLink'); [0, 1, 2, 3].forEach((i) => { link(iL, R.kIn(i)); link(iL, R.inS(i), 'soft'); });
+      const ringL = grp('ring'); link(ringL, R.ring(0, Math.PI * 2), 'dash');
+      const qL = grp('qLink'); link(qL, R.q(0), 'dash'); link(qL, R.q2, 'dash');
+
+      // 바닥 강조 고리
+      spot('c1', [CX + CW / 2, 0], 56); spot('cols', [CX + CW / 2, 0], 150); spot('lb', [-183, 0], 48);
+      spot('kafka', [KX + 80, 0], 110); spot('ing', [IX + IW / 2, 0], 140); spot('store', [NX, 0], 165);
+      spot('reg2', [280, -380], 120);
+
+      // 앱 3대 (OTel SDK 가 OTLP 로 보낸다)
+      const apps = node('apps', el('g', { class: 'n' }, L.node));
+      APPY.forEach((y, i) => {
+        const g = server(apps, { x: APPX, y, w: AW, d: AW, h: 42, tone: 'app' });
+        faceText(g, { at: [APPX + 4, y + AW, 8], face: 'left', text: 'svc-' + (i + 1), size: 12, fit: 38 });
+      });
+      // LB (k8s Service)
+      const lb = node('lb', box(L.node, { x: -214, y: -24, w: 58, d: 48, h: 24, tone: 'ok' }));
+      faceText(lb, { at: [-211, 24, 7], face: 'left', text: 'Service', size: 12, fit: 54 });
+
+      // collector 3대 + HPA 로 붙는 2대
+      const cols = COL.map((id, k) => {
+        const g = node(id, server(L.node, { x: CX, y: CY[k] - CW / 2, w: CW, d: CW, h: 62, tone: 'cache' }));
+        faceText(g, { at: [CX + 3, CY[k] + CW / 2, 10], face: 'left', text: 'collector', size: 12, fit: 58 });
+        return g;
+      });
+      [-225, 225].forEach((y, k) => {
+        const g = node('hpa' + k, server(L.node, { x: CX, y: y - CW / 2, w: CW, d: CW, h: 62, tone: 'cache' }));
+        faceText(g, { at: [CX + 3, y + CW / 2, 10], face: 'left', text: '+ replica', size: 12, fit: 58 });
+      });
+      // collector 안 큐 게이지 (한 대일 때만)
+      const gauge = node('gauge', el('g', { class: 'n' }, L.node));
+      box(gauge, { x: CX + CW + 8, y: -38, w: 12, d: 12, h: 64, dash: true });
+      const qFill = box(gauge, { x: CX + CW + 8, y: -38, w: 12, d: 12, h: 20, tone: 'user', noShadow: true });
+
+      // Kafka: 파티션 3줄 + 쌓이는 span
+      const kafka = node('kafka', el('g', { class: 'n' }, L.node));
+      box(kafka, { x: KX, y: -45, w: KW, d: 90, h: 24, tone: 'dark' });
+      [-15, 15].forEach((y) => link(kafka, [[KX + 4, y, 24.5], [KX + KW - 4, y, 24.5]], 'soft'));
+      faceText(kafka, { at: [KX + 8, 45, 8], face: 'left', text: 'topic jaeger-spans', size: 12, fit: 140, cls: 'light' });
+      const cubes = [];
+      for (let p = 0; p < 3; p++) for (let i = 0; i < 8; i++) {
+        const c = box(kafka, { x: KX + 140 - i * 17, y: -40 + p * 30, w: 12, d: 12, h: 9, z: 24, tone: 'user', noShadow: true });
+        c.classList.add('off'); cubes.push({ c, n: i * 3 + p });
+      }
+
+      // ingester 4대
+      const ing = node('ing', el('g', { class: 'n' }, L.node));
+      IY.forEach((y) => {
+        const g = server(ing, { x: IX, y: y - 26, w: IW, d: 52, h: 44, tone: 'cache' });
+        faceText(g, { at: [IX + 3, y + 26, 8], face: 'left', text: 'ingester', size: 12, fit: 52 });
+      });
+
+      // storage 3노드 + ES 샤드
+      const store = node('store', el('g', { class: 'n' }, L.node));
+      const nodes = NY.map((y, k) => {
+        const g = cyl(store, { x: NX, y, r: 32, h: 64, tone: 'db', bands: [0.5] });
+        return g;
+      });
+      const shards = node('shards', el('g', { class: 'n' }, L.node));
+      const SH = [['P0', 'P3', 'R1', 'R4'], ['P1', 'P4', 'R2', 'R5'], ['P2', 'P5', 'R0', 'R3']];
+      NY.forEach((y, k) => SH[k].forEach((s, j) => {
+        box(shards, { x: NX - 16 + (j % 2) * 17, y: y - 16 + Math.floor(j / 2) * 17, w: 14, d: 14, h: 10, z: 64, tone: s[0] === 'P' ? 'app' : 'mute', noShadow: true });
+      }));
+
+      // 두 번째 리전(eu-west)과 query
+      const reg2 = node('reg2', el('g', { class: 'n' }, L.node));
+      link(reg2, [[200, -380], [230, -380]]); link(reg2, [[320, -380], [384, -380]]);
+      server(reg2, { x: 150, y: -405, w: 50, d: 50, h: 50, tone: 'cache' });
+      const k2 = box(reg2, { x: 230, y: -405, w: 90, d: 50, h: 18, tone: 'dark' });
+      faceText(k2, { at: [236, -355, 5], face: 'left', text: 'Kafka', size: 13, fit: 60, cls: 'light' });
+      cyl(reg2, { x: 410, y: -380, r: 26, h: 50, tone: 'db', bands: [0.5] });
+      const qry = node('query', server(L.node, { x: 520, y: -222, w: 50, d: 50, h: 50, tone: 'app' }));
+      faceText(qry, { at: [524, -172, 10], face: 'left', text: 'query', size: 12, fit: 44 });
+
+      // 꼬리표
+      tag('apps', { at: [APPX + AW, APPY[0] + AW, 0], text: 'OTel SDK · OTLP', dx: -70, dy: 60 });
+      tag('one', { at: [CX + 32, 0, 60], text: 'replicas: 1', dx: -20, dy: -46, tone: 'bad mono' });
+      tag('direct', { at: [200, 0, 0], text: 'ES로 바로 쓴다 · 완충 없음', dx: 10, dy: 46 });
+      tag('limit', { at: [CX + CW + 14, -32, 64], text: 'cpu 1 · 512Mi', dx: 40, dy: -40, tone: 'mono' });
+      tag('qfull', { at: [CX + CW + 14, -32, 64], text: '큐 가득 → span 버림', dx: 70, dy: -50, tone: 'bad' });
+      tag('blind', { at: [CX + 32, 0, 30], text: '재시작 = 전면 실명', dx: -110, dy: 70, hand: true, tone: 'bad' });
+      tag('three', { at: [CX + 32, CY[0], 60], text: 'replicas: 3 · 무상태', dx: -40, dy: -50, tone: 'brand' });
+      tag('roll', { at: [CX + 32, CY[2], 0], text: 'RollingUpdate · 한 대씩', dx: -60, dy: 60 });
+      tag('svc', { at: [-180, 0, 22], text: 'Service :4317', dx: -30, dy: -50, tone: 'mono' });
+      tag('grpc', { at: [-145, 60, 0], text: 'gRPC 연결 고정 → round_robin · L7 LB', dx: -60, dy: 70, tone: 'bad' });
+      tag('hpa', { at: [CX + 32, -225, 60], text: 'HPA 3 ~ 12', dx: 80, dy: -16, tone: 'brand mono' });
+      tag('cpu', { at: [CX + CW, CY[2], 40], text: 'CPU 평균 70% 넘음 → 증설', dx: 150, dy: 50, tone: 'bad' });
+      tag('topic', { at: [KX + 80, -45, 24], text: 'brokers 3 · topic jaeger-spans', dx: 30, dy: -60, tone: 'mono' });
+      tag('fill', { at: [KX + KW, -45, 24], text: '소비자 없음 → 쌓인다', dx: 150, dy: -60, hand: true, tone: 'bad' });
+      tag('ing', { at: [IX + 18, IY[0], 44], text: 'ingester × 4 · 같은 토픽', dx: 30, dy: -40, tone: 'brand' });
+      tag('down', { at: [NX, NY[0], 64], text: 'ES 장애 · 쓰기 중단', dx: 60, dy: -40, tone: 'bad' });
+      tag('keep', { at: [KX + KW, -45, 24], text: 'span은 Kafka에 남는다', dx: 150, dy: -60, hand: true, tone: 'brand' });
+      tag('lag', { at: [KX + 80, -45, 24], text: 'consumer lag = 밀림 지표', dx: 30, dy: -60, tone: 'mono' });
+      tag('rf', { at: [NX, NY[0], 64], text: 'RF 3 · 노드 3곳에 복제', dx: 70, dy: -40, tone: 'brand' });
+      tag('pk', { at: [NX + 106, -106, 0], text: 'trace_id 해시 → 토큰 링', dx: 80, dy: 10, tone: 'mono' });
+      tag('quorum', { at: [NX + 32, NY[2], 20], text: 'LOCAL_QUORUM · 3벌 중 2벌', dx: 110, dy: 10 });
+      tag('shards', { at: [NX, NY[0], 74], text: 'primary 6 · replica 1', dx: 70, dy: -40, tone: 'brand mono' });
+      tag('daily', { at: [NX + 32, NY[2], 20], text: 'prod-jaeger-span-2026-08-11', dx: 120, dy: 10, tone: 'mono' });
+      tag('hot', { at: [NX + 32, 0, 32], text: '서비스명 키 → 한 노드 쏠림', dx: 120, dy: 10, tone: 'bad' });
+      tag('pdb', { at: [CX + 32, CY[0], 60], text: 'PDB minAvailable 2', dx: -40, dy: -50, tone: 'brand mono' });
+      tag('drain', { at: [CX + CW, 0, 40], text: 'az-b 노드 drain', dx: 170, dy: -60, tone: 'bad' });
+      tag('refuse', { at: [CX + CW, CY[0], 62], text: '2대 밑으로는 못 내린다', dx: 200, dy: -40, hand: true, tone: 'brand' });
+      tag('zone', { at: [CX + CW + 16, CY[2] + 48, 2], text: 'topologyKey: zone · 존마다 한 대', dx: 40, dy: 40, tone: 'mono' });
+      tag('reg2', { at: [175, -380, 50], text: 'eu-west · 독립 스택', dx: -80, dy: -24 });
+      tag('usEast', { at: [CX + CW / 2, CY[0], 62], text: 'us-east · 독립 스택', dx: -60, dy: -50 });
+      tag('query', { at: [545, -222, 50], text: 'query · remote_read_clusters', dx: -110, dy: -30, tone: 'brand mono' });
+
+      // 흐름
+      const span = { rate: 0.8, speed: 230, tone: 'user' };
+      [0, 1, 2].forEach((i) => {
+        FLOW['one' + i] = { ...span, path: R.one(i), rate: 1.6 };
+        FLOW['lb' + i] = { ...span, path: R.toLb(i), rate: 1.4 };
+        FLOW['fan' + i] = { ...span, path: R.fan(i), rate: 1.4 };
+        FLOW['dir' + i] = { ...span, path: R.dir(i), rate: 1.1, speed: 300, back: true, backTone: 'ok' };
+        FLOW['toK' + i] = { ...span, path: R.toK(i), rate: 1.4, speed: 260 };
+      });
+      FLOW.dir1b = { ...span, path: R.dir(1), rate: 2.2, speed: 300, back: true, backTone: 'ok' };
+      [0, 1, 2, 3].forEach((i) => {
+        FLOW['kIn' + i] = { ...span, path: R.kIn(i), rate: 0.9, speed: 220 };
+        FLOW['inS' + i] = { ...span, path: R.inS(i), rate: 0.9, speed: 220, back: true, backTone: 'ok' };
+      });
+      FLOW.q1 = { path: R.q(0), rate: 0.6, speed: 260, tone: 'mute', back: true, backTone: 'ok' };
+      FLOW.q2 = { path: R.q2, rate: 0.6, speed: 260, tone: 'mute', back: true, backTone: 'ok' };
+
+      return {
+        draw(v) {
+          reshape(qFill, { h: Math.max(1, 64 * v.q) });
+          paint(qFill, v.q > 0.8 ? 'bad' : 'user');
+          const heat = mixTone('cache', 'bad', v.heat);
+          cols.forEach((g) => { if (!g._faces.top.classList.contains('dash')) paint(g, heat); });
+          const sh = mixTone('db', 'bad', v.sfail);
+          nodes.forEach((g) => paint(g, sh));
+          const n = Math.round(v.lag);
+          cubes.forEach(({ c, n: k }) => c.classList.toggle('off', k >= n));
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '한 대뿐', title: 'collector 한 대가 모든 span을 받는다',
+        body: ['서비스 세 개가 OTel SDK로 span을 보냅니다. 받는 쪽 collector는 <b>replicas: 1</b>, 한 대뿐입니다. 이 한 대가 전체 트래픽을 혼자 받고, Elasticsearch에 곧장 씁니다.', 'Jaeger v2는 OpenTelemetry Collector 위에 지은 단일 바이너리 <code>jaegertracing/jaeger</code>입니다. collector 역할도 이 바이너리에 설정 파일 하나를 주어 띄웁니다.'],
+        code: ['jaeger-single.yaml', 1, 19, [7, 12, 17, 18, 19]],
+        v: { col: 1, q: 0.35, heat: 0.15, lag: 0, sfail: 0 }, show: [...BASE, 'appLink', 'dirLink'], dim: ['dirLink'], tags: ['apps', 'one', 'direct'], spot: 'c1', flows: F_ONE,
+        board: { h: '지금 구조', l: 'svc × 3 → collector <span class="bad">× 1</span>\ncollector → Elasticsearch\n중간 완충 없음' } },
+      { g: '문제', nm: '포화와 실명', title: '큐가 차면 버리고, 재시작하면 아무것도 못 받는다',
+        body: ['자원 상한은 CPU 1코어, 메모리 512Mi입니다. 트래픽이 늘면 exporter 큐가 차오르고, 다 차면 span을 <b>조용히 버립니다</b>. 스파이크에는 OOM 위험도 있습니다.', '배포나 OOM으로 이 한 대가 재시작하는 동안에는 span을 받을 곳이 없습니다. v2에서는 OTel Collector 내부 지표 <code>otelcol_exporter_queue_size</code>와 <code>otelcol_exporter_enqueue_failed_spans</code>로 이 징후를 봅니다.'],
+        call: ['핵심', 'collector 한 대는 병목이면서 단일 장애점(SPOF)입니다.'],
+        code: ['jaeger-single.yaml', 13, 24, [15, 16, 22, 23, 24]],
+        v: { col: 1, q: 0.95, heat: 0.8, lag: 0, sfail: 0 }, show: [...BASE, 'appLink', 'dirLink'], dim: ['dirLink'], tags: ['limit', 'qfull'], spot: 'c1', flows: [...F_ONE, 'dir1b'],
+        board: { h: '실패 징후', l: 'otelcol_exporter_queue_size\n  → <span class="bad">queue_capacity 근접</span>\notelcol_exporter_enqueue_failed_spans\n  → <span class="bad">증가</span>' },
+        run: async (api) => {
+          await api.wait(2400); if (!api.alive()) return;
+          api.hide('limit'); api.node('c1', false); api.node('gauge', false); api.flow('dir1', false); api.flow('dir1b', false); api.show('blind');
+          for (let k = 0; k < 4; k++) { api.burst([CX + 32, 0, 20], 'warn'); await api.wait(700); if (!api.alive()) return; }
+          api.node('c1', true); api.node('gauge', true); api.hide('blind'); api.flow('dir1');
+        } },
+      { g: '해법', nm: '세 대로', title: '무상태라서 그냥 복제한다',
+        body: ['collector는 받은 span을 스토리지로 흘려보낼 뿐 상태를 들고 있지 않습니다. 그래서 <b>replicas: 3</b>으로 숫자만 올리면 처리량이 늘고, 한 대가 죽어도 둘이 받아냅니다.', 'RollingUpdate로 배포하면 한 대씩 교체하므로 배포 중에도 나머지가 span을 계속 받습니다. 단, tail sampling을 켜면 같은 trace를 한 replica로 모아야 해서 이 전제가 깨집니다.'],
+        code: ['jaeger-collector-ha.yaml', 1, 14, [7, 8, 9, 14]],
+        v: { col: 3, q: 0.3, heat: 0.15, lag: 0, sfail: 0 }, show: [...HA, 'dirLink'], dim: ['dirLink'], tags: ['three', 'roll'], spot: 'cols', flows: F_DIR,
+        board: { h: 'RollingUpdate', l: 'collector-1 교체 → 2, 3이 받는다\ncollector-2 교체 → 1, 3이 받는다\n수집 공백 <span class="ok">없음</span>' },
+        run: async (api) => {
+          await api.wait(900);
+          for (let k = 0; k < 3; k++) {
+            if (!api.alive()) return;
+            api.flow('fan' + k, false); api.flow('dir' + k, false); api.dashed(COL[k], true);
+            await api.wait(1400); if (!api.alive()) return;
+            api.dashed(COL[k], false, 'cache'); api.flow('fan' + k); api.flow('dir' + k);
+            await api.wait(500);
+          }
+        } },
+      { g: '해법', nm: '단일 진입점', title: 'SDK는 Service 이름 하나만 본다',
+        body: ['앞에 k8s Service를 세웁니다. SDK는 replica 주소를 몰라도 되고 <b>jaeger-collector:4317</b> 하나만 바라봅니다. 셀렉터가 collector 파드를 잡아 뒤의 세 대로 나눕니다.', 'gRPC는 연결 하나를 오래 쥐기 때문에 L4 Service만으로는 한 파드에 쏠릴 수 있습니다. headless Service와 클라이언트 쪽 round_robin, 또는 L7 LB를 함께 씁니다.'],
+        call: ['주의', 'v1 문서의 14250 포트는 jaeger-agent가 쓰던 gRPC 입구입니다. OTel SDK는 OTLP 4317(gRPC)·4318(HTTP)로 보냅니다.'],
+        code: ['jaeger-collector-ha.yaml', 15, 25, [17, 21, 22, 24, 25]],
+        v: { col: 3, q: 0.3, heat: 0.15, lag: 0, sfail: 0 }, show: [...HA, 'dirLink'], dim: ['dirLink'], tags: ['svc', 'grpc', 'apps'], spot: 'lb', flows: F_DIR,
+        board: { h: 'Service', l: 'name   jaeger-collector\nport   <span class="hi">4317</span> (OTLP gRPC)\n뒤쪽   collector × 3' } },
+      { g: '해법', nm: 'HPA', title: 'CPU 70%를 넘으면 replica가 붙는다',
+        body: ['HorizontalPodAutoscaler로 최소 3대, 최대 12대를 잡습니다. 평균 CPU 사용률이 <b>70%</b>를 넘으면 replica를 더합니다.', '임계값이 곧 확장 민감도입니다. 스파이크가 와도 사람이 손대기 전에 collector가 늘어납니다.'],
+        code: ['jaeger-collector-ha.yaml', 26, 40, [32, 33, 37, 40]],
+        v: { col: '3 ~ 12', q: 0.3, heat: 0.15, lag: 0, sfail: 0 }, show: [...HA, 'dirLink'], dim: ['dirLink'], tags: ['hpa', 'cpu'], spot: 'cols', flows: F_DIR,
+        board: { h: 'HPA', l: 'minReplicas      3\nmaxReplicas      <span class="hi">12</span>\naverageUtilization 70' },
+        run: async (api) => {
+          await api.wait(800);
+          api.set({ heat: 0.75 }, 1500);
+          await api.wait(2000); if (!api.alive()) return;
+          api.node('hpa0', true); await api.wait(500); if (!api.alive()) return;
+          api.node('hpa1', true); api.set({ heat: 0.3 }, 1500);
+        } },
+      { g: '원리', nm: 'Kafka 완충', title: 'collector는 Kafka에 적재만 한다',
+        body: ['collector가 스토리지에 직접 쓰면, 스토리지가 느려지는 순간 backpressure가 SDK 쪽까지 거꾸로 밀려와 span이 버려집니다.', '그래서 사이에 Kafka를 둡니다. collector 설정의 exporter를 <b>kafka</b>로 바꾸면 collector는 브로커 세 대의 <code>jaeger-spans</code> 토픽에 넣기만 합니다. 파티션이 많을수록 완충 용량이 커집니다.'],
+        code: ['jaeger-kafka-buffer.yaml', 1, 9, [3, 4, 5, 7, 8]],
+        v: { col: 3, ing: null, q: 0.3, heat: 0.15, lag: 14, sfail: 0 }, show: [...HA, 'kafka', 'kLink'], tags: ['topic', 'fill'], spot: 'kafka', flows: F_K,
+        board: { h: 'collector 쪽 바뀐 것', l: 'exporters:\n  <span class="hi">kafka</span>  (전에는 ES)\ntopic   jaeger-spans\nencoding  otlp_proto' } },
+      { g: '해법', nm: 'ingester', title: 'ingester가 자기 속도로 꺼내 쓴다',
+        body: ['소비 쪽에 ingester를 따로 세웁니다. 같은 <code>jaegertracing/jaeger</code> 이미지에 kafka receiver와 <b>jaeger_storage_exporter</b>를 묶은 설정을 줍니다. replica 4대가 파티션을 나눠 병렬로 소비합니다.', 'ingester는 collector가 쓴 것과 같은 <code>jaeger-spans</code> 토픽을 읽어야 합니다. 이름이 어긋나면 아무것도 저장되지 않습니다.'],
+        code: ['jaeger-kafka-buffer.yaml', 11, 29, [12, 14, 17, 25, 28]],
+        v: { col: 3, ing: 4, q: 0.3, heat: 0.15, lag: 4, sfail: 0 }, show: [...PIPE, 'kLink', 'iLink'], tags: ['ing', 'topic'], spot: 'ing', flows: F_PIPE,
+        board: { h: '파이프라인', l: 'collector  otlp → <span class="hi">kafka</span>\ningester   <span class="hi">kafka</span> → jaeger_storage_exporter\n토픽 이름은 양쪽이 같아야 한다' } },
+      { g: '결과', nm: 'ES 장애에도', title: '스토리지가 멈춰도 span은 줄에서 기다린다',
+        body: ['스토리지가 느려지거나 멈춰도 collector는 영향을 받지 않습니다. 쓰지 못한 span은 Kafka 파티션에 쌓였다가, 스토리지가 돌아오면 ingester가 따라잡습니다.', '이 밀림은 <b>consumer lag</b>으로 보입니다. lag가 줄지 않고 계속 늘면 ingester를 늘릴 때입니다.'],
+        call: ['핵심', 'Kafka는 collector와 storage의 속도를 떼어 놓는 완충 장치입니다.'],
+        code: ['jaeger-kafka-buffer.yaml', 31, 35, [32, 33, 34, 35]],
+        v: { col: 3, ing: 4, q: 0.3, heat: 0.15, lag: 4, sfail: 0 }, show: [...PIPE, 'kLink', 'iLink'], tags: ['lag'], spot: 'kafka', flows: F_PIPE,
+        board: { h: '왜 Kafka인가', l: '스파이크 → 큐가 흡수\nstorage 지연 → SDK로 역류 <span class="ok">없음</span>\nstorage 장애 → span <span class="ok">보존</span>\nconsumer lag로 감시' },
+        run: async (api) => {
+          await api.wait(1000); if (!api.alive()) return;
+          api.set({ sfail: 1 }, 600); [0, 1, 2, 3].forEach((i) => api.flow('inS' + i, false)); api.show('down');
+          api.set({ lag: 24 }, 3000);
+          await api.wait(3400); if (!api.alive()) return;
+          api.show('keep');
+          await api.wait(1200); if (!api.alive()) return;
+          api.hide('down'); api.set({ sfail: 0 }, 600); [0, 1, 2, 3].forEach((i) => api.flow('inS' + i, { rate: 2 }));
+          api.set({ lag: 4 }, 2600);
+        } },
+      { g: '해법', nm: 'Cassandra 링', title: 'trace_id 해시로 노드에 고르게 흩는다',
+        body: ['스토리지 한 노드에 쓰기가 몰리면 그 노드가 핫스팟이 됩니다. Cassandra는 파티션 키 <b>trace_id</b>를 해시해 토큰 링 위에 흩뿌립니다. 값이 고르게 퍼져 특정 노드로 쏠리지 않습니다.', 'replication_factor 3이면 같은 데이터가 세 노드에 놓입니다. 일관성은 LOCAL_QUORUM으로, 세 벌 중 두 벌이 응답하면 성공입니다. Jaeger에서는 이 값 하나가 읽기와 쓰기에 함께 쓰입니다.'],
+        code: ['storage-sharding.yaml', 1, 11, [6, 7, 10, 11]],
+        v: { col: 3, ing: 4, q: 0.3, heat: 0.15, lag: 4, sfail: 0 }, show: [...PIPE, 'kLink', 'iLink', 'ring'], tags: ['rf', 'pk', 'quorum'], spot: 'store', flows: F_PIPE,
+        board: { h: 'Cassandra', l: 'PRIMARY KEY (<span class="hi">trace_id</span>, span_id, span_hash)\nreplication_factor  3\nconsistency  LOCAL_QUORUM' },
+        run: async (api) => {
+          await api.wait(800);
+          for (let r = 0; r < 2; r++) {
+            const a = r * 2;
+            await api.shoot({ path: [[NX + 150 * Math.cos(a), 150 * Math.sin(a)], [NX, NY[r ? 2 : 0]]], tone: 'user', speed: 260 }); if (!api.alive()) return;
+            api.burst([NX, NY[r ? 2 : 0], 64], 'ok');
+            api.shoot({ path: [[NX, NY[r ? 2 : 0]], [NX, NY[1]]], tone: 'cache', speed: 220 });
+            await api.shoot({ path: [[NX, NY[r ? 2 : 0]], [NX, NY[r ? 0 : 2]]], tone: 'cache', speed: 220 }); if (!api.alive()) return;
+            await api.wait(500);
+          }
+        } },
+      { g: '해법', nm: 'ES 샤드', title: 'Elasticsearch는 인덱스를 조각 낸다',
+        body: ['Elasticsearch는 인덱스를 primary shard <b>6개</b>로 쪼개 노드 세 대에 흩고, replica 1로 조각마다 사본을 하나 더 둡니다. 노드 한 대가 죽어도 사본이 남습니다.', '인덱스는 날짜마다 새로 생깁니다. 쓰기는 최신 인덱스에 모이고, 오래된 인덱스는 통째로 지우기 쉽습니다. 서비스명처럼 편향된 키를 쓰면 한 노드로 쏠리니 trace_id 같은 고엔트로피 키를 씁니다. shard 수는 노드 수의 1~3배에서 시작합니다.'],
+        code: ['storage-sharding.yaml', 13, 25, [17, 18, 19, 22, 25]],
+        v: { col: 3, ing: 4, shard: 6, q: 0.3, heat: 0.15, lag: 4, sfail: 0 }, show: [...PIPE, 'kLink', 'iLink', 'shards'], tags: ['shards', 'daily', 'hot'], spot: 'store', flows: F_PIPE,
+        board: { h: 'ES 노드 3대', l: 'es-0   P0 P3 · R1 R4\nes-1   P1 P4 · R2 R5\nes-2   P2 P5 · R0 R3\n<span class="hi">P</span> primary · R 사본(다른 노드)' } },
+      { g: '해법', nm: 'PDB · 존', title: '노드를 비워도 두 대는 남는다',
+        body: ['PodDisruptionBudget에 <b>minAvailable: 2</b>를 걸면 배포나 노드 drain이 collector를 두 대 밑으로 내리지 못합니다.', 'podAntiAffinity의 topologyKey를 zone으로 잡으면 replica가 서로 다른 가용 영역에 하나씩 놓입니다. 존 하나가 통째로 죽어도 나머지 둘이 받습니다.'],
+        code: ['multi-region-ha.yaml', 1, 20, [8, 15, 16, 20]],
+        v: { col: 3, ing: 4, shard: 6, pdb: 2, q: 0.3, heat: 0.15, lag: 4, sfail: 0 }, show: [...PIPE, 'kLink', 'iLink', 'shards', 'zones'], tags: ['pdb', 'zone'], spot: 'cols', flows: F_PIPE,
+        board: { h: '막아 주는 것', l: 'PDB          drain으로 전멸 <span class="ok">방지</span>\nanti-affinity  한 존에 몰림 <span class="ok">방지</span>' },
+        run: async (api) => {
+          await api.wait(1200); if (!api.alive()) return;
+          api.show('drain'); api.flow('fan1', false); api.flow('toK1', false); api.dashed('c1', true);
+          await api.wait(1800); if (!api.alive()) return;
+          api.burst([CX + 32, CY[2], 60], 'warn'); api.burst([CX + 32, CY[0], 60], 'warn'); api.show('refuse');
+        } },
+      { g: '정리', nm: '리전 격리', title: '리전마다 독립 스택, query만 함께 읽는다',
+        body: ['리전마다 collector, Kafka, storage를 따로 세우고 각자 로컬에 씁니다. 한 리전이 통째로 죽어도 장애가 다른 리전으로 번지지 않습니다(blast radius 격리).', 'query는 저장소 하나만 읽습니다. ES 교차 클러스터 검색, 곧 <b>remote_read_clusters</b>에 us-east와 eu-west를 넣어 한 화면에 합칩니다.'],
+        call: ['정리', '병목은 replica와 HPA, 스파이크는 Kafka, 핫스팟은 샤딩, 리전 장애는 격리가 막습니다.'],
+        code: ['multi-region-ha.yaml', 22, 34, [26, 27, 28, 31, 32, 33, 34]],
+        v: { col: 3, ing: 4, shard: 6, pdb: 2, q: 0.3, heat: 0.15, lag: 4, sfail: 0 }, show: [...PIPE, 'kLink', 'iLink', 'shards', 'reg2', 'query', 'qLink'], tags: ['reg2', 'usEast', 'query'], spot: 'reg2', flows: [...F_PIPE, 'q1', 'q2'],
+        board: { h: '실패 모드 ↔ 장치', l: '병목 · SPOF    replica + HPA\n스파이크       Kafka 완충\n핫스팟 · 노드   샤딩 + replica\n리전 장애      격리 + PDB' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
