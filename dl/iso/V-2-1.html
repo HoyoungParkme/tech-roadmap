@@ -20,14 +20,6 @@
 (() => {
   const { P, el, box, server, link, label, faceText, reshape, paint, sortDepth } = ISO;
 
-  // 기존 챕터의 코드 (dl/part5/V-2-1.html 에서 옮김, 틀린 줄만 같은 자리에서 고침)
-  const CODE = {
-    'v1_device.py': ["\"\"\"","gpu_amp.py — v1: device 관리와 H2D 전송 최적화","핵심: GPU는 연산이 아니라 \"데이터 기다리기\"로 놀기 쉽다","\"\"\"","import torch","from torch.utils.data import DataLoader","","# 1) device 관리 — 코드 전체에서 단 한 번 결정한다","device = torch.device(\"cuda\" if torch.cuda.is_available() else \"cpu\")","if device.type == \"cuda\": print(torch.cuda.get_device_name(0))  # 예: RTX 4090","","# 2) DataLoader — H2D 전송 병목의 첫 처방","train_loader = DataLoader(","    train_dataset,","    batch_size=32,","    shuffle=True,","    num_workers=4,       # CPU 워커가 미리 배치를 준비","    pin_memory=True,     # 고정(pinned) 메모리 → DMA 전송 가능","    persistent_workers=True,  # 에폭마다 워커 재생성 방지",")","","model = build_model().to(device)  # 파라미터를 GPU로","","for images, labels in train_loader:","    # 3) non_blocking=True — pinned 메모리일 때만 의미 있음","    #    전송(H2D)과 GPU 연산을 겹쳐서 대기 시간을 숨긴다","    images = images.to(device, non_blocking=True)","    labels = labels.to(device, non_blocking=True)","    outputs = model(images)","    ...","","# 흔한 실수들:","#  - 루프 안에서 매번 .cpu() / .item() 호출 → 강제 동기화로 느려짐","#  - num_workers=0 (기본값) → GPU가 CPU의 전처리를 기다림","#  - pin_memory 없이 non_blocking=True → 전송이 겹치지 않아 효과 거의 없음"],
-    'v2_memcalc.py': ["\"\"\"","gpu_amp.py — v2: 학습 메모리를 \"돌리기 전에\" 계산한다","OOM은 산수다: params + grads + optimizer + activations","\"\"\"","import torch","","","def estimate_train_memory_gb(","    n_params: float,","    bytes_per_param: int = 4,   # FP32=4, FP16/BF16=2","    optimizer: str = \"adam\",","    activation_gb: float = 0.0,",") -> dict:","    \"\"\"학습에 필요한 GPU 메모리를 GB 단위로 추정한다.","","    Args:","        n_params: 파라미터 수 (예: 1.3e9)","        bytes_per_param: 정밀도별 바이트 수","        optimizer: adam 은 m·v 로 파라미터의 2배 상태 보유","        activation_gb: 배치·시퀀스 길이에 비례 (프로파일로 실측)","    Returns:","        각 구성 요소와 총합 (GB)","    \"\"\"","    gb = lambda b: b / 1e9              # GB = 10⁹ byte (GiB 는 1024**3)","    params = gb(n_params * bytes_per_param)","    grads = params                      # 기울기 = 파라미터와 동일 크기","    opt_mult = 2 if optimizer == \"adam\" else 1  # SGD+momentum 은 1배","    opt_state = params * opt_mult       # Adam: m + v (각각 파라미터 크기)","    total = params + grads + opt_state + activation_gb","    return {\"params\": params, \"grads\": grads,","            \"optimizer\": opt_state, \"activations\": activation_gb,","            \"total\": total}","","","# 1.3B 모델, FP32, batch 32 (활성값 실측 6GB)","print(estimate_train_memory_gb(1.3e9, 4, \"adam\", 6.0))","# {params: 5.2, grads: 5.2, optimizer: 10.4,","#  activations: 6.0, total: 26.8}  ← 24GB 초과. OOM 확정","","# 7B 모델은? params 28 + grads 28 + adam 56 = 112GB (+활성값)","print(estimate_train_memory_gb(7e9, 4, \"adam\", 0.0)[\"total\"])  # 112.0","","# 실측 도구 — 추정과 실제를 항상 대조하라","print(torch.cuda.memory_allocated() / 1e9)       # 현재 점유 (GB)","print(torch.cuda.max_memory_allocated() / 1e9)   # 피크 (GB)","# torch.cuda.memory_summary() 로 단편화까지 확인 가능"],
-    'v3_amp.py': ["\"\"\"","gpu_amp.py — v3: 혼합 정밀 학습 루프","흐름: autocast(FP16 연산) → 손실 스케일 ↑ → 역전파","      → 스케일 ↓ 복원 → FP32 마스터 웨이트 업데이트","\"\"\"","import torch","","device = torch.device(\"cuda\")","model = build_model().to(device)","optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)","","# GradScaler — FP16 언더플로 방지용 동적 손실 스케일러","#   작은 기울기(1e-8)가 FP16 에서 0 이 되는 것을 막기 위해","#   손실에 큰 수를 곱했다가 업데이트 직전에 되돌린다","scaler = torch.amp.GradScaler(\"cuda\")","","for images, labels in train_loader:","    images = images.to(device, non_blocking=True)","    labels = labels.to(device, non_blocking=True)","    optimizer.zero_grad(set_to_none=True)  # 0 채우기보다 빠름","","    # 1) autocast — 연산별 정밀도 자동 선택","    #    행렬곱·컨볼루션 → FP16 (텐서코어), 손실·정규화 → FP32","    with torch.autocast(device_type=\"cuda\", dtype=torch.float16):","        outputs = model(images)","        loss = criterion(outputs, labels)","","    # 2) 스케일된 손실로 역전파 — 기울기가 65536배 커진 채 계산됨","    scaler.scale(loss).backward()","","    # 3) step: 스케일 복원 → inf/nan 검사 → 통과 시에만 업데이트","    #    (inf 가 나오면 이번 스텝을 건너뛰고 스케일을 절반으로)","    scaler.step(optimizer)","    scaler.update()  # 안정적이면 스케일을 서서히 키운다","","# BF16 이 되는 GPU(Ampere 이후: A100·RTX 30/40 등)라면 — 범위가 FP32 와 동일","# with torch.autocast(\"cuda\", dtype=torch.bfloat16):","#     ...  # GradScaler 불필요. 요즘 대형 모델 학습의 기본값","","# 함정: clip_grad_norm_ 은 scaler.unscale_(optimizer) 뒤에 — 그 전 .grad 는 65536배","#       loss.item() 은 원본 값이지만, 매 스텝 부르면 동기화 비용이 든다"],
-    'v4_accum.py': ["\"\"\"","gpu_amp.py — v4: 배치 크기의 과학","micro-batch 16 을 4번 누적 → 유효 배치 64 와 동등한 업데이트","\"\"\"","import torch","","ACCUM_STEPS = 4          # 유효 배치 = 16 × 4 = 64","BASE_LR = 3e-4           # 배치 16 기준으로 튜닝된 lr","","# linear scaling rule(SGD 기준 경험칙): 유효 배치가 k배면 lr 도 k배","lr = BASE_LR * ACCUM_STEPS          # 3e-4 → 1.2e-3","optimizer = torch.optim.AdamW(model.parameters(), lr=lr)","","# 큰 lr 로 바로 시작하면 초반에 발산하기 쉽다 → 워밍업 필수","warmup = torch.optim.lr_scheduler.LinearLR(","    optimizer, start_factor=0.1, total_iters=500)","","scaler = torch.amp.GradScaler(\"cuda\")","optimizer.zero_grad(set_to_none=True)","","for step, (images, labels) in enumerate(train_loader):","    images = images.to(device, non_blocking=True)","    labels = labels.to(device, non_blocking=True)","","    with torch.autocast(device_type=\"cuda\", dtype=torch.float16):","        outputs = model(images)","        # 평균이 유효 배치 기준이 되도록 누적 횟수로 나눈다","        loss = criterion(outputs, labels) / ACCUM_STEPS","","    scaler.scale(loss).backward()   # 기울기가 .grad 에 \"누적\"된다","","    # 4번에 1번만 실제 업데이트 — 나머지 3번은 누적만","    if (step + 1) % ACCUM_STEPS == 0:","        scaler.step(optimizer)","        scaler.update()","        optimizer.zero_grad(set_to_none=True)","        warmup.step()","","# 주의사항:","#  - BatchNorm 통계는 micro-batch(16) 기준으로 계산된다","#    → BN 이 많은 모델은 GroupNorm/LayerNorm 이 누적과 더 잘 맞음","#  - 속도 이득은 없다 (역전파 횟수는 그대로) — 목적은 \"메모리 한계","#    안에서 큰 배치의 학습 특성을 얻는 것\""],
-    'v5_ops.py': ["\"\"\"","gpu_amp.py — v5: 병목 진단과 멀티GPU 확장","처방 순서: 배치↓ → AMP → accumulation → checkpointing → DDP","\"\"\"","import os","import torch","import torch.distributed as dist","from torch.nn.parallel import DistributedDataParallel as DDP","from torch.utils.checkpoint import checkpoint_sequential","from torch.utils.data.distributed import DistributedSampler","","# ── 처방 ④: activation checkpointing ──────────────","# 중간 활성값을 저장하지 않고 역전파 때 재계산 (메모리↓, 순전파 한 번 더)","def forward_with_ckpt(model, x):","    return checkpoint_sequential(model.blocks, segments=4,","                                 input=x, use_reentrant=False)","","# ── 병목 진단: GPU 가 노는가, 데이터를 기다리는가 ──","from torch.profiler import profile, ProfilerActivity","with profile(activities=[ProfilerActivity.CPU,","                         ProfilerActivity.CUDA]) as prof:","    for i, batch in enumerate(train_loader):","        train_one_step(batch)","        if i == 20: break","print(prof.key_averages().table(sort_by=\"self_cpu_time_total\", row_limit=15))","# DataLoader __next__ 가 CPU 상위권 → 데이터 병목 (num_workers↑)","# sort_by=\"device_time_total\" 에서 gemm/conv 가 상위권 → 연산 병목","","# ── DDP 스켈레톤: torchrun --nproc_per_node=4 gpu_amp.py ──","def main():","    dist.init_process_group(backend=\"nccl\")","    rank = int(os.environ[\"LOCAL_RANK\"])","    torch.cuda.set_device(rank)","","    model = build_model().cuda(rank)","    model = DDP(model, device_ids=[rank])   # 기울기 all-reduce 자동","","    # 각 GPU 가 서로 다른 데이터 조각을 받도록 샘플러 필수","    sampler = DistributedSampler(train_dataset)","    loader = torch.utils.data.DataLoader(","        train_dataset, batch_size=16, sampler=sampler,","        num_workers=4, pin_memory=True)","","    for epoch in range(epochs):","        sampler.set_epoch(epoch)   # 에폭마다 셔플 시드 갱신","        for batch in loader:","            train_one_step(batch)  # v3~v4 의 AMP+누적 루프 그대로","","    dist.destroy_process_group()","","# 유효 배치 = 16 × 4 GPU (× 누적) — lr 도 그만큼 스케일","# 한 장에 안 들어가는 7B+ 는 FSDP2(fully_shard)/ZeRO → mlops 로드맵에서"],
-  };
 
   // 세계 좌표
   const CP = [-70, 50];                      // CPU (64 × 64)
@@ -61,7 +53,6 @@
     viewBox: [-345, -175, 1070, 512],
     boardPos: 'bl',
     legend: [['#c2d5f7', '파라미터 · GPU'], ['#d9ccf4', '기울기'], ['#a3e1d5', 'Adam 상태 · 일하는 코어'], ['#fde0a8', '활성값'], ['#f8bdbd', '넘침 · 0으로 사라짐']],
-    code: CODE,
     learn: [['전송 병목: 워커·pin_memory·non_blocking', 1], ['학습 메모리 산수와 OOM', 3], ['autocast·GradScaler·BF16', 7], ['배치·lr·누적, 처방 순서와 DDP', 11]],
 
     build(ctx) {
@@ -219,13 +210,11 @@
     steps: [
       { g: '문제', nm: 'GPU가 논다', title: '행렬곱은 GPU의 일, 발목은 전송',
         body: ['딥러닝 연산의 대부분은 행렬곱입니다. 행렬곱의 각 원소는 서로 독립이라 동시에 계산할 수 있습니다. CPU는 똑똑한 코어 8~16개로 복잡한 일을 순서대로 처리하고, GPU는 단순한 코어 수천 개로 <b>같은 일을 한꺼번에</b> 처리합니다.', '그런데 GPU를 샀는데 학습이 빨라지지 않는 일이 흔합니다. 데이터는 CPU RAM에서 PCIe를 건너 GPU로 가야 하는데(H2D), 이 다리가 좁아 GPU가 데이터를 기다리며 놉니다. device는 코드 전체에서 한 번만 정하고, CUDA가 없으면 CPU로 떨어지게 둡니다.'],
-        code: ['v1_device.py', 1, 10, [3, 9, 10]],
         v: { mem: null, cap: '24 GB', prec: 'FP32', batch: '32', busy: 0.12 }, hudOff: ['mem'],
         show: BASE, tags: ['cpu', 'gpu', 'idle', 'pcie'], spot: 'gpu', flows: ['h2d'], my: { cpuSeq: true },
         board: { h: 'CPU와 GPU', l: 'CPU  코어 8~16개 · 순서대로\nGPU  코어 수천 개 · 한꺼번에\n행렬곱 원소는 서로 독립 → GPU의 일\n발목: RAM → PCIe → GPU 전송' } },
       { g: '해법', nm: '전송 병목', title: '워커·pinned 메모리·non_blocking',
         body: ['처방은 DataLoader 옵션 세 개입니다. num_workers=4로 CPU 워커가 다음 배치를 미리 준비하고, <b>pin_memory=True</b>로 고정 메모리에 올려 DMA 전송 길을 엽니다. persistent_workers=True는 에폭마다 워커를 다시 만들지 않게 합니다.', '루프에서는 .to(device, non_blocking=True)로 보내 전송과 GPU 연산을 겹칩니다. 모델은 루프 밖에서 한 번만 .to(device)로 올립니다. 루프 안에서 매번 .item()을 부르면 GPU를 기다리는 강제 동기화가 생겨 조용히 느려집니다.'],
-        code: ['v1_device.py', 12, 35, [17, 18, 19, 22, 27, 28]],
         v: { mem: null, cap: '24 GB', prec: 'FP32', batch: '32', busy: 0.85 }, hudOff: ['mem'],
         show: [...BASE, 'workers'], tags: ['wk', 'pin', 'nb'], spot: 'link', flows: ['prep', 'h2d'], my: { pin: true },
         board: { h: '조용히 느려지는 실수', rows: [['실수', '결과'], ['루프 안 .item()', '강제 동기화'], ['num_workers=0', 'GPU가 전처리 대기'], ['pinned 없이 non_blocking', '효과 거의 없음']], head: true },
@@ -237,7 +226,6 @@
       { g: '문제', nm: 'OOM은 산수', title: 'CUDA out of memory는 산수다',
         body: ['"CUDA out of memory"는 신비한 버그가 아니라 산수입니다. 학습 중 GPU 메모리는 파라미터, 기울기, 옵티마이저 상태, 활성값의 네 덩어리입니다. FP32 파라미터는 개수 × 4바이트이고, 기울기는 파라미터와 같은 크기입니다.', 'Adam은 모멘텀 m과 분산 v를 들고 있어 파라미터의 2배를 더 씁니다. 여기에 순전파 중간 결과인 활성값이 배치에 비례해 얹힙니다. 1.3B 모델에 실측 활성값 6GB를 더하면 <b>26.8GB</b>로, 24GB GPU를 넘습니다.'],
         call: ['핵심', 'Adam으로 FP32 학습하면 활성값을 빼고도 파라미터 1개당 16바이트가 듭니다.'],
-        code: ['v2_memcalc.py', 8, 38, [25, 26, 27, 28, 29, 36, 38]],
         v: { mem: 26.8, cap: '24 GB', prec: 'FP32', batch: '32', busy: 0.85, ...MEM },
         show: [...BASE, 'vram'], tags: ['oom'], spot: 'vram', flows: ['h2d'],
         board: { h: '1.3B · FP32 · Adam', rows: [['덩어리', 'GB'], ['파라미터 1.3e9 × 4', '5.2'], ['기울기', '5.2'], ['Adam m + v', '10.4'], ['활성값 (실측 예)', '6.0'], ['합계', '<span class="bad">26.8 > 24</span>']], head: true },
@@ -253,13 +241,11 @@
         } },
       { g: '원리', nm: '7B = 112GB', title: '7B는 앉아만 있어도 112GB',
         body: ['같은 함수에 7B를 넣으면 파라미터 28GB, 기울기 28GB, Adam 상태 56GB로 <b>112GB</b>입니다. 활성값을 넣기도 전에 A100 80GB를 넘습니다. 추론은 파라미터와 약간의 활성값만 있으면 돼서, 잘 돌던 모델이 학습만 시키면 죽는 이유가 이것입니다.', '추정은 실측과 늘 대조합니다. torch.cuda.memory_allocated()는 현재 점유를, max_memory_allocated()는 피크를 알려 줍니다. memory_summary()로 단편화까지 볼 수 있습니다. 여기서 GB는 10⁹바이트입니다.'],
-        code: ['v2_memcalc.py', 40, 46, [40, 41, 44, 45]],
         v: { mem: 112, cap: '80 GB (A100)', prec: 'FP32', batch: '—', busy: 0.85, p: 28, g: 28, o: 56, a: 0, k: 1.44, capG: 80 },
         show: [...BASE, 'vram'], tags: ['x16', 'meas'], spot: 'vram', flows: [],
         board: { h: '파라미터 1개당 (FP32 · Adam)', rows: [['항목', 'byte'], ['파라미터', '4'], ['기울기', '4'], ['Adam m + v', '8'], ['합계 × 7B', '<span class="bad">112 GB > 80</span>']], head: true } },
       { g: '해법', nm: 'AMP', title: '행렬곱은 FP16으로, autocast',
         body: ['숫자를 꼭 32비트로 둘 필요는 없습니다. autocast 블록 안에서는 행렬곱과 컨볼루션이 FP16으로 돌아 <b>텐서코어</b>가 켜지고, 손실·softmax·정규화처럼 범위가 민감한 연산은 FP32로 남습니다. 연산마다 정밀도를 PyTorch가 고릅니다.', '파라미터와 Adam 상태는 FP32 그대로라 그 메모리는 줄지 않습니다. 절약은 주로 활성값에서 나오고, 진짜 이득은 속도입니다. 활성값이 절반쯤 줄면 26.8GB가 23.8GB로 24GB 안에 겨우 들어옵니다(예시).'],
-        code: ['v3_amp.py', 1, 26, [3, 4, 22, 23, 24]],
         v: { mem: 23.8, cap: '24 GB', prec: 'FP16 autocast', batch: '32', busy: 0.95, ...MEM, a: 3 },
         show: [...BASE, 'vram'], tags: ['tc', 'master'], spot: 'gpu', flows: ['h2d'], my: { fp16: true },
         board: { h: 'autocast가 고르는 정밀도', rows: [['대상', '정밀도'], ['행렬곱 · conv', 'FP16 (텐서코어)'], ['손실 · softmax · norm', 'FP32'], ['파라미터 · Adam 상태', 'FP32 그대로']], head: true },
@@ -270,7 +256,6 @@
         } },
       { g: '주의', nm: '언더플로', title: '작은 기울기가 FP16에서 0이 된다',
         body: ['FP16은 범위가 좁습니다. 표현할 수 있는 가장 작은 양수가 약 6e-8이라, 1e-8 같은 작은 기울기는 <b>0으로 사라집니다</b>(언더플로). 기울기가 0이면 그 파라미터는 학습되지 않습니다.', '그래서 GradScaler는 손실에 큰 수를 곱해 역전파합니다. 기본 시작값이 65536(2¹⁶)이라 1e-8짜리 기울기도 약 6.6e-4가 되어 FP16 범위 안에 들어옵니다. scaler.scale(loss).backward()가 이 일을 합니다.'],
-        code: ['v3_amp.py', 12, 29, [13, 14, 15, 28, 29]],
         v: { mem: 23.8, cap: '24 GB', prec: 'FP16 + GradScaler', batch: '32', busy: 0.95, ...MEM, a: 3, e: -3.18 },
         show: [...BASE, 'rail'], tags: ['uf', 'x65'], spot: 'rail', flows: [], my: { fp16: true },
         board: { h: 'FP16의 범위', l: '가장 작은 양수 ≈ 6e-8 → 그 아래는 0\n정규 범위 6e-5 ~ 65504\n1e-8 × 65536 ≈ <span class="ok">6.6e-4</span> → 살아남음' },
@@ -283,7 +268,6 @@
         } },
       { g: '해법', nm: 'scaler.step', title: '복원하고, 검사하고, 업데이트',
         body: ['scaler.step(optimizer)는 기울기를 스케일로 나눠 원래 크기로 되돌리고 inf·nan이 있는지 검사합니다. 통과할 때만 FP32 마스터 웨이트를 갱신합니다. inf가 있으면 <b>이번 스텝을 건너뛰고</b> scaler.update()가 스케일을 절반으로 줄입니다.', '반대로 2,000 스텝 동안 inf가 없으면 스케일을 2배로 키웁니다. 스케일은 넘치지 않는 선에서 최대한 크게 유지됩니다. 루프 머리의 zero_grad(set_to_none=True)는 기울기를 0으로 채우는 대신 None으로 비웁니다.'],
-        code: ['v3_amp.py', 17, 34, [20, 29, 33, 34]],
         v: { mem: 23.8, cap: '24 GB', prec: 'FP16 · scale 32768', batch: '32', busy: 0.95, ...MEM, a: 3, e: -3.18 },
         show: [...BASE, 'rail'], tags: ['inf', 'grow'], spot: 'rail', flows: [], my: { fp16: true },
         board: { h: 'GradScaler 기본값', rows: [['항목', '값'], ['init_scale', '65536 (2¹⁶)'], ['inf · nan 발견', '스텝 건너뜀 · × 0.5'], ['growth_interval', '2000 스텝 무사 → × 2']], head: true },
@@ -299,13 +283,11 @@
       { g: '주의', nm: 'BF16 · 로깅', title: 'BF16이면 scaler가 필요 없다',
         body: ['Ampere 이후 GPU(A100, RTX 30·40 계열 등)는 BF16을 지원합니다. BF16은 지수 비트가 FP32와 같은 8비트라 <b>범위가 FP32와 같습니다</b>. 언더플로 걱정이 없어 GradScaler 없이 autocast의 dtype만 바꾸면 되고, 요즘 대형 모델 학습의 기본값입니다.', '흔한 오해는 loss.item()이 65536배로 찍힌다는 것입니다. scaler.scale()은 새 텐서를 돌려줄 뿐 loss는 원래 값 그대로입니다. 부풀어 있는 쪽은 역전파로 생긴 .grad입니다.'],
         call: ['주의', 'GradScaler를 쓸 때 기울기 클리핑과 노름 로깅은 scaler.unscale_(optimizer) 다음에 합니다. 그 전의 .grad는 스케일만큼 커져 있습니다.'],
-        code: ['v3_amp.py', 36, 41, [36, 37, 38, 40, 41]],
         v: { mem: 23.8, cap: '24 GB', prec: 'BF16 autocast', batch: '32', busy: 0.95, ...MEM, a: 3, e: -8 },
         show: [...BASE, 'rail'], tags: ['bf', 'clip'], spot: 'rail', flows: [], my: { fp16: true, bf: true },
         board: { h: 'FP16과 BF16', rows: [['', '지수', '가수', 'GradScaler'], ['FP16', '5비트', '10비트', '필요'], ['BF16', '8비트', '7비트', '<span class="ok">불필요</span>']], head: true } },
       { g: '원리', nm: '배치와 lr', title: '배치를 키우면 lr도 키운다',
         body: ['배치를 키우면 GPU 병렬성이 채워져 처리량이 오릅니다. 대신 활성값 메모리가 배치에 비례해 커지고, 같은 데이터에서 업데이트 횟수가 줄어듭니다. 그래서 배치를 k배로 키우면 lr도 k배로 올리는 <b>linear scaling rule</b>을 씁니다.', '이 규칙은 SGD 실험에서 나온 경험칙이고, Adam 계열은 √k배가 더 잘 맞는다는 보고도 있습니다. 키운 lr로 바로 시작하면 초반에 발산하기 쉬우니 LinearLR로 0.1배에서 500 스텝 동안 올리는 워밍업을 붙입니다. 아주 큰 배치는 일반화가 조금 나빠진다는 보고도 있습니다.'],
-        code: ['v4_accum.py', 1, 16, [7, 8, 10, 11, 15, 16]],
         v: { mem: 26.8, cap: '24 GB', prec: 'FP16 autocast', batch: '64', busy: 0.98, ...MEM, a: 6 },
         show: [...BASE, 'vram'], tags: ['lr', 'warm'], spot: 'vram', flows: ['h2d'], my: { fp16: true },
         board: { h: 'linear scaling rule', l: '배치 k배 → lr k배 (SGD 경험칙)\n3e-4 × 4 = 1.2e-3\n워밍업 0.1 → 1, 500 스텝\n배치 64 → 활성값 2배 → <span class="bad">OOM</span> (예시)' },
@@ -316,7 +298,6 @@
         } },
       { g: '해법', nm: '누적', title: '16장을 4번 모아 배치 64',
         body: ['메모리에 16장밖에 안 들어가는데 유효 배치 64가 필요하면 <b>gradient accumulation</b>을 씁니다. micro-batch 16으로 4번 역전파하면 기울기가 .grad에 더해지고, 4번째에만 step·update·zero_grad·워밍업을 실행합니다.', '손실을 ACCUM_STEPS로 나눠야 4번 더한 값이 배치 64의 평균이 됩니다. BatchNorm 통계는 여전히 16장 기준이라, BN이 많은 모델은 GroupNorm·LayerNorm이 누적과 더 잘 맞습니다. 역전파 횟수는 그대로라 속도 이득은 없고, 목적은 메모리입니다.'],
-        code: ['v4_accum.py', 18, 43, [19, 28, 30, 33, 34, 36, 37]],
         v: { mem: 22.3, cap: '24 GB', prec: 'FP16 autocast', batch: '16 × 4 = 64', busy: 0.9, ...MEM, a: 1.5, acc: 0 },
         show: [...BASE, 'vram', 'tank'], tags: ['accT', 'bn'], spot: 'tank', flows: ['h2d'], my: { fp16: true },
         board: { h: '누적 루프', l: 'loss = criterion(...) / 4\nbackward() 4번 → .grad 에 누적\n4번째에만 step · update\n          zero_grad · warmup' },
@@ -332,13 +313,11 @@
         } },
       { g: '해법', nm: '처방 순서', title: 'OOM은 싼 처방부터, 느리면 범인부터',
         body: ['OOM에는 싼 처방부터 씁니다. 배치를 줄이고(lr도 다시 맞추고), AMP를 켜고, 누적으로 유효 배치를 지키고, 그래도 안 되면 <b>activation checkpointing</b>입니다. 활성값을 저장하지 않고 역전파 때 다시 계산하니, 메모리를 순전파 한 번 더 하는 시간으로 사는 셈입니다.', '느리다면 범인부터 찾습니다. 경험칙으로 nvidia-smi의 GPU-Util이 90% 이상이면 연산 병목, 50% 아래면 데이터 병목입니다. 프로파일러로 20스텝을 재서 CPU 시간 상위에 DataLoader가 있으면 워커를 늘리고, GPU 시간 상위가 gemm·conv면 AMP나 모델 경량화를 봅니다.'],
-        code: ['v5_ops.py', 1, 27, [3, 13, 15, 16, 25, 26, 27]],
         v: { mem: 21.3, cap: '24 GB', prec: 'FP16 autocast', batch: '16 × 4 = 64', busy: 0.4, ...MEM, a: 0.5 },
         show: [...BASE, 'vram'], tags: ['ckpt', 'util'], spot: 'vram', flows: ['h2d'], my: { fp16: true, ckpt: true },
         board: { h: '처방 순서', rows: [['순서', '처방', '대가'], ['1', '배치 ↓', 'lr 재조정'], ['2', 'AMP', '거의 없음'], ['3', 'accumulation', '속도 이득 없음'], ['4', 'checkpointing', '순전파 한 번 더'], ['5', 'DDP', 'GPU 추가']], head: true } },
       { g: '정리', nm: 'DDP', title: 'GPU가 여러 장이면 DDP',
         body: ['그래도 느리면 GPU를 늘립니다. DataParallel은 한 프로세스가 GPU 0에서 나누고 모으는 구식이고, <b>DDP</b>는 GPU마다 프로세스 하나가 기울기만 all-reduce로 맞추는 현재 표준입니다. PyTorch 문서도 단일 머신에서조차 DDP를 권장합니다.', 'torchrun --nproc_per_node=4로 띄우면 각 프로세스가 nccl 그룹에 붙고 LOCAL_RANK로 자기 GPU를 잡습니다. DistributedSampler가 GPU마다 다른 조각을 주고, 에폭마다 set_epoch로 셔플을 바꿉니다. 유효 배치가 GPU 수만큼 커지니 lr도 맞추고, 한 장에 안 들어가는 모델은 FSDP2(fully_shard)나 ZeRO로 넘어갑니다.'],
-        code: ['v5_ops.py', 29, 52, [31, 32, 36, 39, 45, 51, 52]],
         v: { mem: 22.3, cap: '24 GB × 4', prec: 'FP16 autocast', batch: '16 × 4 GPU', busy: 0.9, ...MEM, a: 1.5 },
         show: [...BASE, 'workers', 'ddp'], tags: ['ar', 'ds', 'fsdp'], spot: 'ddp', flows: ['prep', 'h2d', 'ring'], my: { fp16: true, pin: true },
         board: { h: 'DP와 DDP', rows: [['', 'DataParallel', 'DDP'], ['프로세스', '1개', 'GPU마다 1개'], ['교환', 'GPU 0이 분배·수집', '기울기 all-reduce'], ['지금', '구식', '<span class="ok">표준</span>']], head: true } },

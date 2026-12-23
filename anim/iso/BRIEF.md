@@ -3,8 +3,8 @@
 기존 챕터 한 장을 "장면 하나를 이어 가는 아이소 레슨"으로 다시 만든다. 결과물은 `<주제>/iso/<ID>.html` 한 파일 (예: `redis/iso/I-1-1.html`).
 
 ## 먼저 읽을 것
-1. `redis/iso/I-1-1.html`: **본보기.** 파일 짜임(CODE → 좌표·경로 상수 → 수치 묶음 → `ISO.Lesson({...})`), 글투, 단계 구성을 그대로 따른다.
-2. `anim/iso/lesson.js`: 맨 위 주석이 설정 형식(meta, hud, init, viewBox, boardPos, legend, code, learn, build, steps)과 `ctx`, `api`를 설명한다.
+1. `redis/iso/I-1-1.html`: **본보기.** 파일 짜임(좌표·경로 상수 → 수치 묶음 → `ISO.Lesson({...})`), 글투, 단계 구성을 그대로 따른다.
+2. `anim/iso/lesson.js`: 맨 위 주석이 설정 형식(meta, hud, init, viewBox, boardPos, legend, learn, build, steps)과 `ctx`, `api`를 설명한다.
 3. `anim/iso/iso.js`: 부품. `P(x,y,z)` 투영, `box`, `server`, `cyl`, `pawn`, `link`, `tag`, `spot`, `TONES`, `mixTone`.
 4. `anim/iso/lesson.css`: 쓸 수 있는 클래스. 꼬리표 tone은 `bad`, `brand`, `mute`, `mono`, `hand`이고 섞어 쓸 수 있다. 설명 카드 글 안에서는 `<span class="hi|bad|ok">`를 쓴다.
 5. 원본 챕터 `<주제>/partN/<ID>.html`과, 있으면 `<ID>.anim.js`. 단계 요약은 `node scripts/dump_steps.js <주제>/partN/<ID>.html`로 본다. 파트 이름은 `<주제>/curriculum.md`나 `<주제>/index.html`의 `window.TOPIC`에 있다.
@@ -16,8 +16,8 @@
   - 원본이 A형 레슨(`anim/lesson.jsx`)이면 검증을 한 번 거친 글이다. 원본이 예전 형식이면 **검증을 거치지 않았다**: 명령·API·버전·기본값·수치를 공식 문서나 이 PC 런타임으로 확인한다.
   - 원본에서 사실 오류를 찾으면 내 파일에서 고치고, 보고에 적는다.
   - 근거가 없는 수치는 계기판에 넣지 말고 그림으로만 보여 준다.
-- **`</script>` 주의:** CODE 문자열에 `</script>`가 들어가면 인라인 스크립트가 거기서 끝난다. `<\/script>`로 쓴다.
-- **코드:** `CODE`에는 원본 코드 배열을 복사한다. 코드나 주석에 사실 오류가 있으면 **줄 수와 줄 번호를 그대로 유지한 채** 그 줄만 고치고 보고에 적는다(틀린 코드를 남겨 두지 않는다). 단계의 `code: [파일, 시작줄, 끝줄, [강조줄]]`은 그 배열의 1부터 세는 줄 번호다.
+- **`</script>` 주의:** 문자열에 `</script>`가 들어가면 인라인 스크립트가 거기서 끝난다. `<\/script>`로 쓴다.
+- **코드 보기 없음(2026-12-23):** 코드 칸은 틀에서 뺐다. `CODE` 상수나 단계의 `code` 를 넣지 않는다. 글에서 "이 코드", "N번째 줄", "원본은"처럼 화면에 없는 코드를 가리키지 않고, 꼭 필요한 한두 줄은 board 에 적는다.
 - **글:**
   - 합니다체로, 짧은 문장으로 쓴다.
   - 단계마다 `<b>`는 1~2곳만 쓴다.
@@ -91,7 +91,7 @@
 - 주제 페이지 `<주제>/index.html` 의 `window.TOPIC` 항목 `file` 을 `./iso/<ID>.html` 로 바꾼다 (`scripts/to_topic.py` 를 다시 돌려도 유지된다).
 - `meta.topicId` 를 주면 마지막 단계에 닿을 때 주제 페이지 진도(trn-read-<주제>)에 완료로 기록된다.
 
-- 꺾쇠: meta.title·sub, 단계 title·nm 은 글자로 들어간다(`defineProps<T>` 그대로 써도 됨). learn·board `l`·code 해설처럼 HTML로 들어가는 칸에서는 `&lt;` 로 쓴다.
+- 꺾쇠: meta.title·sub, 단계 title·nm 은 글자로 들어간다(`defineProps<T>` 그대로 써도 됨). learn·board `l`처럼 HTML로 들어가는 칸에서는 `&lt;` 로 쓴다.
 - mover() 바깥 g 는 기본으로 class 'n' 이라 node 로 등록하면 켜고 끄기가 된다. 직접 만든 묶음 g 를 끄고 켜려면 class 'n' 을 꼭 준다.
 - paint·dashed 는 묶음 g 도 받는다: 안에 든 상자·원통·판을 모두 칠한다(바깥 묶음 하나만 node 로 등록해도 된다).
 - check.cjs 의 "무대 밖" 은 어느 쪽으로 몇 px 넘었는지 함께 찍는다(예: 무대 밖(오른 12px)).
@@ -119,7 +119,7 @@
 - `api.say(id, 글, 'bad mono')` 처럼 tone 에 여러 단어를 줘도 된다(다음 단계에서 모두 원래대로).
 - `step.show` 에 없는 노드는 그 단계에서 자동으로 숨는다. 계속 보일 노드는 모든 단계의 show 에 넣는다(공용 배열 BASE 를 펼쳐 쓰면 편하다).
 - run 안에서 `api.hide(id)`·`api.show(id)` 는 꼬리표 전용이다. 노드를 켜고 끄려면 `api.node(id, true|false)`.
-- **step 예약 키**(장마다 쓰는 자기 필드 이름으로 쓰지 않는다): g nm title body board boardPos code call v hudOff show dim tags spot say flows view run enter instant force. 자기 데이터는 `my: {...}` 처럼 따로 묶는다.
+- **step 예약 키**(장마다 쓰는 자기 필드 이름으로 쓰지 않는다): g nm title body board boardPos call v hudOff show dim tags spot say flows view run enter instant force. 자기 데이터는 `my: {...}` 처럼 따로 묶는다.
 - 면 글자 크기 기준: 무대 배율이 대략 0.9px/단위라 `size ≥ 11` 로 쓰고, fit 폭은 글자 수 × 6.6 이상 잡아야 8px 아래로 줄지 않는다.
 - `learn`·`title`·`body`·board 는 HTML 로 들어간다. `Box<T>` 처럼 꺾쇠는 `Box&lt;T&gt;` 로 쓴다(안 그러면 <T> 가 사라진다).
 - (12-18 고침) `label({size})` 는 이제 실제로 먹는다(전에는 .stage-t CSS 가 덮어 12.5px 고정). 우회로 넣은 el.style.fontSize 는 그대로 둬도 된다.
@@ -132,6 +132,6 @@
 - `ISO.quiet(() => { paint(...); dashed(...); })` — 안에서 칠한 것은 resetRun 이 기록·되돌리지 않는다. draw() 에서 매 프레임 칠할 때 쓴다(대신 그 단계를 떠날 때 원래 색으로 돌아오지 않으므로 다음 단계 draw/enter 가 다시 칠해야 한다).
 - 무대 글자(label)·바닥 판은 L.floor 에 두면 늘 보인다. 노드와 함께 켜고 끄려면 그 노드 그룹 안에 만든다. 노드 안의 자식 g 를 따로 node 로 등록하면 show 에 없을 때 숨는다.
 - api.show/hide 는 꼬리표 id 용이지만 노드 id 를 넘겨도 그 노드를 켜고 끈다. 본문(body·learn·board)은 HTML 이라 &lt; 로 쓰고, 꼬리표·label 글자는 textContent 라 그대로 < 를 쓴다.
-- dark 톤 상자 위 faceText 는 기본 글자색이 어두워 안 보인다. faceText 에 cls 'light' 를 준다. 원 숫자(①②) 금지는 코드 패널 주석에도 적용된다.
+- dark 톤 상자 위 faceText 는 기본 글자색이 어두워 안 보인다. faceText 에 cls 'light' 를 준다.
 - reshape 로 바꾼 모양은 resetRun 이 되돌리지 않는다. 모양은 draw(v) 에서 v 값으로 정하면 단계를 넘겨도 안전하다.
 - 'off' 로 숨기기는 class 'n' 이 붙은 g 에만 먹는다. 직접 만든 <g> 를 켜고 끄려면 class 'n' 을 붙이거나 style.display 를 쓴다.
