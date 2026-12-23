@@ -63,6 +63,10 @@
     const M = C.meta;
     document.title = `${M.title} — ${M.topic} · 개발자 학습 노트`;
     document.body.classList.add('pf');
+    // 주소 뒤에 ?embed 를 붙이면 첫 화면에 끼워 넣는 작은 모양이 된다: 무대와 짧은 설명만 남기고, 진도는 기록하지 않는다
+    const EMBED = /[?&]embed\b/.test(location.search);
+    if (EMBED) document.body.classList.add('iso-embed');
+    const PAGE = (location.pathname.match(/([^/]+)\/iso\/([^/]+)\.html$/) || []); // [전체, 주제 폴더, 장 번호]
     document.body.innerHTML = `
 <header class="iso-top"><div class="in">
   <a class="x" href="${M.back || '#'}" aria-label="주제로 돌아가기">✕</a>
@@ -177,7 +181,7 @@
         </div>
         <div class="nr-keys"><kbd>←</kbd> <kbd>→</kbd> 단계 · <kbd>R</kbd> 다시 보기 · <kbd>Space</kbd> 흐름 멈춤</div>`;
       narr.querySelector('#prev').onclick = () => go(cur - 1);
-      narr.querySelector('#next').onclick = () => (next ? go(cur + 1) : M.next ? location.assign(M.next) : go(0));
+      narr.querySelector('#next').onclick = () => (next ? go(cur + 1) : M.next ? (EMBED ? window.top : window).location.assign(new URL(M.next, location.href).href.replace(/[?#].*$/, '')) : go(0));
     }
 
     const rail = document.getElementById('rail');
@@ -205,6 +209,31 @@
       if (w / h > r) h = w / r; else w = h * r;
       return [(x0 + x1) / 2 - w / 2, (y0 + y1) / 2 - h / 2, w, h];
     }
+    // 끼워 넣은 작은 화면: 지금 켜진 물건·꼬리표만 재서 무대 칸을 꽉 채우는 틀을 잡는다 (묶음 안에 숨은 것은 빼고)
+    function viewSeen() {
+      const m = svg.getScreenCTM().inverse(), at = svg.getBoundingClientRect();
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const f of svg.querySelectorAll('.face, .pill, .hand .tag-t')) {
+        if (f.closest('.off')) continue;
+        const q = f.getBoundingClientRect(); if (q.width < 1 && q.height < 1) continue;
+        const a = new DOMPoint(q.left, q.top).matrixTransform(m), b = new DOMPoint(q.right, q.bottom).matrixTransform(m);
+        x0 = Math.min(x0, a.x); y0 = Math.min(y0, a.y); x1 = Math.max(x1, b.x); y1 = Math.max(y1, b.y);
+      }
+      if (!isFinite(x0) || !at.height) return C.viewBox;
+      const r = at.width / at.height; let w = (x1 - x0) * 1.08, h = (y1 - y0) * 1.2;
+      if (w / h > r) h = w / r; else w = h * r;
+      return [(x0 + x1) / 2 - w / 2, (y0 + y1) / 2 - h / 2, w, h];
+    }
+    // 끼워 넣은 작은 화면: 서로 겹치는 꼬리표는 중요한 쪽(빨강·초록 → 나머지 → 흐린 것)만 남긴다
+    function declutter() {
+      const rank = (g) => (g.matches('.bad, .brand') ? 0 : g.matches('.mute') ? 2 : 1), kept = [];
+      const tags = [...svg.querySelectorAll('.tag')]; tags.forEach((g) => g.classList.remove('crowd'));
+      for (const g of tags.filter((g) => !g.closest('.off')).sort((a, b) => rank(a) - rank(b))) {
+        const q = (g.querySelector('.pill') || g.querySelector('.tag-t')).getBoundingClientRect();
+        if (kept.some((k) => Math.min(k.right, q.right) - Math.max(k.left, q.left) > 3 && Math.min(k.bottom, q.bottom) - Math.max(k.top, q.top) > 3)) g.classList.add('crowd');
+        else kept.push(q);
+      }
+    }
     // 카메라: viewBox 를 부드럽게 옮긴다 (확대·이동)
     let cam = C.viewBox.slice(), camAnim = 0;
     function camTo(vb, ms) {
@@ -216,7 +245,8 @@
         svg.setAttribute('viewBox', cam.map((v) => v.toFixed(1)).join(' '));
         // 확대해도 꼬리표 글자는 화면에서 같은 크기로 (글자 크기를 확대 비율만큼 줄이고 알약을 다시 맞춘다)
         // 0.6 ~ 1 사이로만 줄인다: 확대 단계의 꼬리표가 과하게 커지지 않게 하되, 넓은 지도를 기본 틀로 둔 장에서 너무 작아지지 않게
-        svg.style.setProperty('--zs', Math.max(0.6, Math.min(1, cam[2] / C.viewBox[2])).toFixed(4));
+        // 끼워 넣은 화면은 폭이 제각각이라, 꼬리표 글자가 화면에서 늘 12px(좁으면 11px)이 되게 한다
+        svg.style.setProperty('--zs', (EMBED ? (innerWidth > 520 ? 12 : 11) / 14.5 * cam[2] / (svg.clientWidth || cam[2]) : Math.max(0.6, Math.min(1, cam[2] / C.viewBox[2]))).toFixed(4));
         for (const id in T) T[id]._fit(); // 꺼진 꼬리표도 맞춰 둔다(나중에 켜질 때 알약이 어긋나지 않게)
         if (k < 1) requestAnimationFrame(f);
       };
@@ -241,7 +271,8 @@
         T[id].classList.toggle('off', !on);
       }
       for (const id in S) S[id].classList.toggle('off', s.spot !== id);
-      camTo(viewOf(s.view), instant ? 0 : 900); // step.view: 이 단계의 화면 틀(카메라). 없으면 기본 viewBox
+      camTo(EMBED ? viewSeen() : viewOf(s.view), instant ? 0 : 900); // 끼워 넣은 작은 화면에서는 보이는 물건에 맞춰 당긴다
+      // step.view: 이 단계의 화면 틀(카메라). 없으면 기본 viewBox
       F.clearAll();
       (s.flows || []).forEach((f) => { if (!FLOW[f]) console.error('없는 흐름', f); else F.set(f, FLOW[f]); });
       if (instant) V.jump(s.v || {}); else V.go(s.v || {}, 1300, now());
@@ -281,10 +312,20 @@
       document.getElementById('prog').style.width = ((i + 1) / C.steps.length) * 100 + '%';
       [...learn.children].forEach((li, k) => li.classList.toggle('ok', i >= C.learn[k][1]));
       history.replaceState(null, '', '#s=' + i);
+      if (EMBED) { const my = token; setTimeout(() => { if (my !== token) return; camTo(viewSeen(), 500); setTimeout(() => { if (my === token) declutter(); }, 560); }, opts.instant ? 350 : 950); if (s.run) s.run(api(my)); return; } // 물건이 다 내려앉은 뒤 틀을 한 번 더 맞춘다
+      if (PAGE[1]) remember(i);
       if (i === C.steps.length - 1 && M.topicId) {
         try { const k = 'trn-read-' + M.topicId, r = JSON.parse(localStorage.getItem(k) || '{}'); r[M.id] = true; localStorage.setItem(k, JSON.stringify(r)); } catch (e) { /* 저장 불가 */ }
       }
       if (s.run) { const my = token; s.run(api(my)); }
+    }
+    // 첫 화면의 '이어서 보기': 최근에 연 주제 6개까지, 주제마다 마지막으로 본 장과 단계 (localStorage trn-recent)
+    function remember(i) {
+      try {
+        const old = JSON.parse(localStorage.getItem('trn-recent') || '[]').filter((x) => x.topic !== PAGE[1]);
+        const me = { topic: PAGE[1], id: PAGE[2], title: M.title, step: i, steps: C.steps.length, next: M.next ? M.next.replace(/^.*\/|\.html.*$/g, '') : '', at: Date.now() };
+        localStorage.setItem('trn-recent', JSON.stringify([me, ...old].slice(0, 6)));
+      } catch (e) { /* 저장 불가 */ }
     }
     function api(my) {
       return {
