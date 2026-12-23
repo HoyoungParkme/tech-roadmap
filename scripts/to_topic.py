@@ -70,7 +70,7 @@ for t in targets:
     for s in old["sections"]:
         for it in s["items"]:
             iso = ROOT / t / "iso" / (it["id"] + ".html")
-            if iso.exists():  # 아이소 레슨이 있으면 그 장을 가리킨다 (이전 형식은 장 안의 링크로)
+            if iso.exists():  # 아이소 레슨이 있으면 그 장을 가리킨다
                 it["file"] = "./iso/" + it["id"] + ".html"
             f = ROOT / t / it["file"]
             src = f.read_text(encoding="utf-8") if f.exists() else ""
