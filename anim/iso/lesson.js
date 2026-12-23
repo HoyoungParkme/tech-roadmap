@@ -55,6 +55,9 @@
     play: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5l12 7-12 7z"/></svg>',
     check: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg>',
   };
+  const line = (d) => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+  Object.assign(ICON, { list: line('<path d="M4 6h16M4 12h16M4 18h10"/>'), back: line('<path d="M15 5l-7 7 7 7"/>'), fold: line('<path d="M12 6l-6 6 6 6M19 6l-6 6 6 6"/>') });
+  const HERE = document.currentScript.src; // anim/iso/lesson.js 주소 (장 목록 파일을 부를 때 기준)
   const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');
   // 제목·단계 이름: 꺾쇠를 그대로 써도, 미리 &lt; 로 써도 같은 글자로 보이게 한 번 풀고 다시 막는다
   const escT = (t) => esc(String(t).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
@@ -67,18 +70,25 @@
     const EMBED = /[?&]embed\b/.test(location.search);
     if (EMBED) document.body.classList.add('iso-embed');
     const PAGE = (location.pathname.match(/([^/]+)\/iso\/([^/]+)\.html$/) || []); // [전체, 주제 폴더, 장 번호]
-    document.body.innerHTML = `
-<header class="iso-top"><div class="in">
-  <a class="x" href="${M.back || '#'}" aria-label="주제로 돌아가기">✕</a>
-  <div class="crumb"><span>${M.topic} · ${M.part} · </span><b>${M.id}</b></div>
-  <div class="topbar-prog"><b id="prog" style="width:0"></b></div>
-</div></header>
+    // 브라우저에 옛 lesson.css 가 남아 있으면 새 배치와 어긋나므로 새로 받는다 (배치를 바꿀 때 두 숫자를 함께 올린다)
+    if (getComputedStyle(document.documentElement).getPropertyValue('--iso-css').trim() !== '2') { const k = document.createElement('link'); k.rel = 'stylesheet'; k.href = new URL('lesson.css?v=2', HERE).href; document.head.appendChild(k); }
+    const back = M.back || '../index.html';
+    document.body.innerHTML = `<div class="iso-shell">${EMBED ? '' : `
+<nav class="iso-mini" aria-label="레슨 이동">
+  <a href="${back}" aria-label="${esc(M.topic)} 주제로 돌아가기" title="${esc(M.topic)} 주제로">${ICON.back}<span class="w">${esc(M.topic)}</span><small>뒤로</small></a>
+  <button id="sideOpen" aria-label="장 목록 열기" title="장 목록" aria-controls="side" aria-expanded="false">${ICON.list}<small>목차</small></button>
+</nav>
+<div class="iso-scrim" id="scrim"></div>
+<nav class="iso-side" id="side" aria-label="장 목록">
+  <div class="sh"><a href="${back}" aria-label="${esc(M.topic)} 주제로 돌아가기">${ICON.back}<b>${esc(M.topic)}</b></a><button id="sideFold" aria-label="장 목록 접기" title="접기">${ICON.fold}</button></div>
+  <div class="sl" id="sideList"></div>
+</nav>`}
 <main class="iso-main">
   <section class="iso-left">
     <div class="pf-card stagecard">
       <div class="head">
         <div><div class="kick">${M.kick || M.part}</div><h1>${escT(M.title)}</h1><p class="sub">${escT(M.sub || '')}</p></div>
-        <div class="chips">${(M.chips || []).map((c, i) => `<span class="pf-chip ${i ? 'brand' : ''}">${c}</span>`).join('')}<span class="pf-chip brand">${C.steps.length}단계</span></div>
+        <div class="chips">${(M.chips || []).map((c, i) => `<span class="pf-chip ${i ? 'brand' : ''}">${c}</span>`).join('')}</div>
       </div>
       <div class="hud" id="hud" style="--hud-n:${(C.hud || []).length}">${(C.hud || []).map((h) => `<div class="hc" data-k="${h.k}"><div class="k">${h.label}</div><div class="v"></div></div>`).join('')}</div>
       <div class="stage" id="stage">
@@ -91,13 +101,11 @@
       </div>
       <div class="legend">${(C.legend || []).map(([c, t]) => `<span><i style="background:${c}"></i>${t}</span>`).join('')}</div>
     </div>
-    <div class="pf-card rail"><div class="rh"><span>이 챕터에서</span><span id="railCount"></span></div><ol id="rail"></ol></div>
   </section>
   <aside>
     <div class="pf-card narr" id="narr" aria-live="polite"></div>
-    <div class="pf-card learn"><h3>배울 내용</h3><ul id="learn"></ul></div>
   </aside>
-</main>`;
+</main></div>`;
 
     /* 무대 */
     const svg = document.getElementById('svg');
@@ -167,28 +175,71 @@
 
     /* 설명 패널 */
     const narr = document.getElementById('narr');
+    // 설명 글: 문장마다 줄을 나누고, 긴 문장은 쉼표 자리에서 먼저 줄이 바뀌게 마디로 묶는다. 태그가 갈라지는 자리는 나누지 않고, 괄호·따옴표 뒤의 조사는 떨어지지 않게 붙인다(U+2060)
+    const whole = (a) => a.reduce((o, x) => { const p = o[o.length - 1]; if (p != null && ((p.match(/<\w/g) || []).length !== (p.match(/<\//g) || []).length || (p.match(/\(/g) || []).length > (p.match(/\)/g) || []).length)) o[o.length - 1] = p + ' ' + x; else o.push(x); return o; }, []);
+    const len = (t) => t.replace(/<[^>]+>/g, '').length;
+    const clauses = (t) => { const a = whole(t.split(/(?<=,(?:<\/b>|<\/code>)?) +/)); return len(t) < 24 || a.length < 2 || a.length > 3 || a.some((x) => len(x) < 6) ? t : a.map((x) => `<span class="cl">${x}</span>`).join(' '); };
+    const lines = (p) => whole(p.replace(/([)\]"'”’%])((?:<\/\w+>)*)(?=[가-힣])/g, '$1$2\u2060').split(/(?<=[가-힣][)\]"'”’]*(?:<\/b>|<\/code>)?[)\]"'”’]*[.?!](?:<\/b>|<\/code>)?) +/)).map((t) => `<span class="ln">${clauses(t)}</span>`).join(' ');
     function renderNarr(i) {
       const s = C.steps[i];
       const next = C.steps[i + 1];
       narr.innerHTML = `
         <div class="nr-top"><span class="nr-count">${i + 1} / ${C.steps.length}</span><span class="nr-tag ${s.g}">${s.g}</span></div>
-        <h2>${escT(s.title)}</h2>
-        <div class="nr-body">${s.body.map((p) => `<p>${p}</p>`).join('')}</div>
-        ${s.call ? `<div class="nr-call ${s.call[0]}"><b>${s.call[0]}</b>${s.call[1]}</div>` : ''}
+        <div class="nr-scroll"><h2>${escT(s.title)}</h2>
+        <div class="nr-body">${s.body.map((p) => `<p>${EMBED ? p : lines(p)}</p>`).join('')}</div>
+        ${s.call ? `<div class="nr-call ${s.call[0]}"><b>${s.call[0]}</b>${EMBED ? s.call[1] : lines(s.call[1])}</div>` : ''}</div>
         <div class="nr-nav">
           <button class="pf-btn" id="prev" ${i === 0 ? 'disabled' : ''}>← 이전</button>
           <button class="pf-btn primary" id="next">${next ? `<span>다음: ${escT(next.nm)}</span><span>→</span>` : `<span>${M.next ? '다음 챕터' : '처음으로'}</span><span>→</span>`}</button>
         </div>
         <div class="nr-keys"><kbd>←</kbd> <kbd>→</kbd> 단계 · <kbd>R</kbd> 다시 보기 · <kbd>Space</kbd> 흐름 멈춤</div>`;
+      if (!EMBED && learn.children.length) narr.querySelector('.nr-scroll').appendChild(learnBox);
       narr.querySelector('#prev').onclick = () => go(cur - 1);
       narr.querySelector('#next').onclick = () => (next ? go(cur + 1) : M.next ? (EMBED ? window.top : window).location.assign(new URL(M.next, location.href).href.replace(/[?#].*$/, '')) : go(0));
     }
 
-    const rail = document.getElementById('rail');
-    rail.innerHTML = C.steps.map((s, i) => `<li><button aria-label="${i + 1}단계 ${escT(s.nm)}">${i + 1}</button><span class="nm">${escT(s.nm)}</span></li>`).join('');
+    // 단계 줄: 사이드바의 지금 장 아래에 붙는다
+    const rail = Object.assign(document.createElement('ol'), { id: 'rail' });
+    rail.innerHTML = C.steps.map((s, i) => `<li><button aria-label="${i + 1}단계 ${escT(s.nm)}"><i>${i + 1}</i><span class="nm">${escT(s.nm)}</span></button></li>`).join('');
     [...rail.querySelectorAll('button')].forEach((b, i) => (b.onclick = () => go(i)));
-    const learn = document.getElementById('learn');
+    const learnBox = Object.assign(document.createElement('div'), { className: 'learn', innerHTML: '<h3>배울 내용</h3><ul id="learn"></ul>' });
+    const learn = learnBox.querySelector('ul');
     learn.innerHTML = (C.learn || []).map(([t]) => `<li><span class="c">${ICON.check}</span>${t}</li>`).join('');
+
+    /* 사이드바: 주제의 장 목록(anim/catalog.js) + 지금 장의 단계. 넓은 화면(1680px~)은 펴 두고, 그보다 좁으면 단추로 연다 */
+    const side = document.getElementById('side'), list = document.getElementById('sideList');
+    function keepInView() { const li = rail.querySelector('li.on'); if (!list || !li || !list.contains(li)) return; const a = li.getBoundingClientRect(), b = list.getBoundingClientRect(); if (a.top < b.top + 40 || a.bottom > b.bottom - 20) list.scrollTop += a.top - b.top - b.height / 2; }
+    function buildSide() {
+      const chs = (window.CHAPTERS || {})[PAGE[1]], parts = (window.PARTS || {})[PAGE[1]];
+      let read = {}; try { read = JSON.parse(localStorage.getItem('trn-read-' + (M.topicId || PAGE[1])) || '{}'); } catch (e) { /* 저장 불가 */ }
+      if (!chs || !chs.some((c) => c[0] === PAGE[2])) { list.innerHTML = `<ul><li class="cur"><a href="#" aria-current="page"><i></i><span>${escT(M.title)}</span></a></li></ul>`; list.querySelector('li').appendChild(rail); return; }
+      let k = 0;
+      list.innerHTML = (parts || [['', chs.length]]).map(([label, n]) => {
+        const cs = chs.slice(k, k += n), here = cs.some((c) => c[0] === PAGE[2]);
+        return `<details ${here ? 'open' : ''}><summary><span>${escT(label || M.topic)}</span><small>${cs.filter((c) => read[c[0]]).length}/${cs.length}</small></summary><ul>${cs.map((c, j) => {
+          const me = c[0] === PAGE[2];
+          return `<li class="${me ? 'cur' : ''} ${read[c[0]] ? 'done' : ''}"><a href="../${esc(c[2] || `iso/${c[0]}.html`)}" ${me ? 'aria-current="page"' : ''}><i>${read[c[0]] && !me ? '✓' : j + 1}</i><span>${escT(c[1])}</span></a></li>`;
+        }).join('')}</ul></details>`;
+      }).join('');
+      list.querySelector('li.cur').appendChild(rail);
+      list.querySelector('li.cur > a').onclick = (e) => e.preventDefault();
+      keepInView();
+    }
+    if (!EMBED) {
+      const wide = matchMedia('(min-width: 1680px)'), B = document.body, btn = document.getElementById('sideOpen');
+      const pinned = () => { try { return localStorage.getItem('trn-side') !== '0'; } catch (e) { return true; } };
+      const pop = (on) => { B.classList.toggle('side-pop', on); btn.setAttribute('aria-expanded', on); if (on) keepInView(); };
+      const pin = (on) => { try { localStorage.setItem('trn-side', on ? '1' : '0'); } catch (e) { /* 저장 불가 */ } B.classList.toggle('side-on', on); if (on) keepInView(); };
+      const lay = () => { pop(false); B.classList.toggle('side-on', wide.matches && pinned()); };
+      wide.addEventListener('change', lay); lay();
+      btn.onclick = () => (wide.matches ? pin(true) : pop(true));
+      document.getElementById('sideFold').onclick = () => (wide.matches ? pin(false) : pop(false));
+      document.getElementById('scrim').onclick = () => pop(false);
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape') pop(false); });
+      rail.addEventListener('click', () => { if (innerWidth <= 1100) pop(false); });
+      buildSide(); // 목록 파일이 오기 전에는 지금 장만
+      const k = document.createElement('script'); k.src = new URL('../catalog.js', HERE).href; k.onload = buildSide; document.head.appendChild(k);
+    }
 
     /* 단계 적용 */
     let cur = 0, token = 0, paused = false, hudOff = [];
@@ -307,9 +358,8 @@
       board.className = board.className.replace(/\bpos-\w+/, 'pos-' + (s.boardPos || C.boardPos || 'bl')); // step.boardPos: 이 단계만 카드 자리를 바꾼다
       renderBoard(s.board);
       renderNarr(i);
-      [...rail.children].forEach((li, k) => { li.classList.toggle('on', k === i); li.classList.toggle('done', k < i); });
-      document.getElementById('railCount').textContent = `${C.steps.length}단계 중 ${i + 1}단계`;
-      document.getElementById('prog').style.width = ((i + 1) / C.steps.length) * 100 + '%';
+      [...rail.children].forEach((li, k) => { li.classList.toggle('on', k === i); li.classList.toggle('done', k < i); if (k === i) li.firstChild.setAttribute('aria-current', 'step'); else li.firstChild.removeAttribute('aria-current'); });
+      keepInView();
       [...learn.children].forEach((li, k) => li.classList.toggle('ok', i >= C.learn[k][1]));
       history.replaceState(null, '', '#s=' + i);
       if (EMBED) { const my = token; setTimeout(() => { if (my !== token) return; camTo(viewSeen(), 500); setTimeout(() => { if (my === token) declutter(); }, 560); }, opts.instant ? 350 : 950); if (s.run) s.run(api(my)); return; } // 물건이 다 내려앉은 뒤 틀을 한 번 더 맞춘다
@@ -388,7 +438,7 @@
     }
     pauseBtn.onclick = togglePause;
     document.addEventListener('keydown', (e) => {
-      if (e.target.closest && e.target.closest('summary, input, textarea')) return;
+      if (e.target.closest && e.target.closest('summary, input, textarea, .iso-side, .iso-mini') && !/^Arrow/.test(e.key)) return;
       if (e.key === 'ArrowRight') { e.preventDefault(); go(cur + 1); }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); go(cur - 1); }
       else if (e.key === ' ') { e.preventDefault(); togglePause(); }

@@ -68,15 +68,17 @@ groups = [[m.group(1), [[a, b, c, int(d), int(e)] for a, b, c, d, e in re.findal
     "// scripts/build_hub.py 가 만든다. 직접 고치지 않는다.\nwindow.TOPIC_GROUPS = " + json.dumps(groups, ensure_ascii=False)
     + ";\nwindow.TOPIC_ANIM = " + json.dumps(anim) + ";\n", encoding="utf-8", newline="\n")
 # 장 제목 목록(anim/catalog.js): 첫 화면의 검색과 '이어서 보기'가 쓴다. [장 번호, 제목] — 파일이 iso/<장 번호>.html 이 아니면 셋째 칸에 경로
-chap = {}
+chap, parts = {}, {}
 for t in re.findall(r"\['([\w-]+)','[^']+','[^']*',\d+,\d+\]", cats):
     m = re.search(r"window\.TOPIC = (\{.*\});?[ \t]*\r?$", (ROOT / t / "index.html").read_text(encoding="utf-8"), re.M)
-    items = [i for sec in json.loads(m.group(1))["sections"] for i in sec["items"]]
+    secs = json.loads(m.group(1))["sections"]
+    items = [i for sec in secs for i in sec["items"]]
+    parts[t] = [[sec["label"], len(sec["items"])] for sec in secs]  # 레슨 화면 사이드바가 쓴다
     chap[t] = [[i["id"], i["title"]] + ([] if i["file"] == f"./iso/{i['id']}.html" else [i["file"].removeprefix("./")]) for i in items]
 # 레슨이 마지막으로 바뀐 날 (바닥 글에 보인다)
 updated = subprocess.run(["git", "log", "-1", "--format=%cs", "--", ":(glob)*/iso/*.html"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
 (ROOT / "anim" / "catalog.js").write_text(
-    "// scripts/build_hub.py 가 만든다. 직접 고치지 않는다.\nwindow.CHAPTERS = " + json.dumps(chap, ensure_ascii=False, separators=(",", ":")) + ";\nwindow.UPDATED = " + json.dumps(updated) + ";\n", encoding="utf-8", newline="\n")
+    "// scripts/build_hub.py 가 만든다. 직접 고치지 않는다.\nwindow.CHAPTERS = " + json.dumps(chap, ensure_ascii=False, separators=(",", ":")) + ";\nwindow.PARTS = " + json.dumps(parts, ensure_ascii=False, separators=(",", ":")) + ";\nwindow.UPDATED = " + json.dumps(updated) + ";\n", encoding="utf-8", newline="\n")
 missing = [t for t in chap if not (ROOT / "anim" / "thumbs" / f"{t}.webp").exists()]
 print("ok", len(chap), "주제", sum(map(len, chap.values())), "장 / 그림 없는 주제:", missing)
 
