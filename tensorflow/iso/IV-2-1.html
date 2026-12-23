@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>분산 전략 — MirroredStrategy · TensorFlow</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* TensorFlow IV-2-1. 분산 전략 — MirroredStrategy: 한 머신의 GPU 4장에 모델을 복제하고 글로벌 배치를 나눠, all-reduce로 기울기를 맞춘다 */
+(() => {
+  const { el, box, server, cyl, link, label, faceText } = ISO;
+
+  // 기존 챕터의 코드 (tensorflow/part4/IV-2-1.html 에서. 고친 줄: 4 커스텀 루프 14·16, 5 전략 지도 15·16·17)
+  const CODE = {
+    'distributed_tf.py · 1 왜 분산': ["\"\"\"","distributed_tf.py — ① 왜 분산 학습인가","데이터 병렬: 같은 모델을 GPU마다 복제하고 배치를 쪼갠다.","\"\"\"","import tensorflow as tf","","# 사용 가능한 GPU 확인","gpus = tf.config.list_physical_devices(\"GPU\")","print(f\"GPU {len(gpus)}장 사용 가능\")   # 예: GPU 4장 사용 가능","","# ── 단일 GPU 학습 (지금까지의 방식) ──","# 배치 256을 GPU 한 장이 통째로 처리 → 한 epoch에 수 시간","model = tf.keras.Sequential([","    tf.keras.layers.Dense(256, activation=\"relu\"),","    tf.keras.layers.Dense(10, activation=\"softmax\"),","])","model.compile(optimizer=\"adam\",","              loss=\"sparse_categorical_crossentropy\",","              metrics=[\"accuracy\"])","model.fit(train_ds, epochs=10)   # GPU 1장 → 며칠","","# 목표: 모델은 그대로 두고, 데이터를 GPU 수만큼 나눠","#       병렬로 태워 학습 시간을 1/N 에 가깝게 줄인다.","#  - 데이터 병렬  : 모델 복제 + 배치 분할 (기본, 이 장의 주제)","#  - 모델 병렬    : 모델이 한 장에 안 들어갈 때만 고려"],
+    'distributed_tf.py · 2 세 줄': ["\"\"\"","distributed_tf.py — ② 3줄로 멀티 GPU","MirroredStrategy: 단일 머신의 여러 GPU를 동기 데이터 병렬로.","\"\"\"","import tensorflow as tf","","# ① 전략 생성 — 이 머신의 GPU를 모두 자동으로 잡는다","strategy = tf.distribute.MirroredStrategy()","print(f\"복제본(replica) 수: {strategy.num_replicas_in_sync}\")","# → 4  (GPU 4장이면 4개의 모델 복제본)","","# ② scope 안에서 \"변수를 가진 것\" 을 만든다 ──","#    모델·옵티마이저가 여기서 생성돼야 모든 GPU에 복제된다","with strategy.scope():","    model = tf.keras.Sequential([","        tf.keras.layers.Dense(256, activation=\"relu\"),","        tf.keras.layers.Dense(10, activation=\"softmax\"),","    ])","    model.compile(optimizer=\"adam\",","                  loss=\"sparse_categorical_crossentropy\",","                  metrics=[\"accuracy\"])","","# ③ fit 은 그대로! 분산은 전략이 알아서 처리한다","model.fit(train_ds, epochs=10)","","# 핵심 규칙: scope 안 = 모델·옵티마이저(변수를 가진 것)","#            scope 밖이어도 됨 = tf.data · fit 호출","#            → 기존 코드가 \"거의\" 그대로 돈다"],
+    'distributed_tf.py · 3 배치·lr': ["\"\"\"","distributed_tf.py — ③ 내부 동작과 하이퍼파라미터 조정","all-reduce: 각 GPU 기울기를 평균내 동기 갱신한다.","\"\"\"","import tensorflow as tf","","strategy = tf.distribute.MirroredStrategy()","N = strategy.num_replicas_in_sync   # 예: 4","","# ── 글로벌 배치: fit 에 주는 배치는 \"전체\" 배치다 ──","#    전략이 이걸 N조각(각 64)으로 쪼개 각 GPU에 분배","PER_REPLICA_BATCH = 64","GLOBAL_BATCH = PER_REPLICA_BATCH * N   # 64 * 4 = 256","","train_ds = (make_dataset()","            .batch(GLOBAL_BATCH)        # 글로벌 배치로 묶는다","            .prefetch(tf.data.AUTOTUNE))","","# ── learning rate 선형 스케일링 (dl V-2-1 과 같은 원리) ──","#    배치가 N배 커졌으니 lr 도 대략 N배로 키운다","BASE_LR = 1e-3","scaled_lr = BASE_LR * N               # 1e-3 * 4 = 4e-3","","with strategy.scope():","    model = build_model()","    model.compile(","        optimizer=tf.keras.optimizers.Adam(scaled_lr),","        loss=\"sparse_categorical_crossentropy\",","        metrics=[\"accuracy\"])","","model.fit(train_ds, epochs=10)","","# 매 스텝 내부: 배치 256 → 각 GPU 64 forward/backward","#             → all-reduce 로 기울기 평균 → 4개 복제본 동기 갱신"],
+    'distributed_tf.py · 4 커스텀 루프': ["\"\"\"","distributed_tf.py — ④ GradientTape 커스텀 루프 + 분산","방식 2(Part Ⅲ)에도 strategy.run 으로 분산이 접목된다.","\"\"\"","import tensorflow as tf","","strategy = tf.distribute.MirroredStrategy()","N = strategy.num_replicas_in_sync","GLOBAL_BATCH = 64 * N","","with strategy.scope():","    model = build_model()","    optimizer = tf.keras.optimizers.Adam(1e-3 * N)","    # reduction=\"none\": 샘플별 손실을 그대로 받아 직접 평균","    loss_obj = tf.keras.losses.SparseCategoricalCrossentropy(","        reduction=\"none\")   # Keras 3: 문자열로 준다","","def train_step(inputs):","    x, y = inputs","    with tf.GradientTape() as tape:","        pred = model(x, training=True)","        per_sample = loss_obj(y, pred)","        # ★ per-replica 손실을 \"글로벌 배치\" 로 나눈다","        loss = tf.nn.compute_average_loss(","            per_sample, global_batch_size=GLOBAL_BATCH)","    grads = tape.gradient(loss, model.trainable_variables)","    optimizer.apply_gradients(","        zip(grads, model.trainable_variables))  # all-reduce 자동","    return loss","","@tf.function","def distributed_step(inputs):","    # 모든 복제본에서 train_step 을 동시에 실행","    per_replica = strategy.run(train_step, args=(inputs,))","    # 복제본별 손실을 합산해 하나의 스칼라로","    return strategy.reduce(","        tf.distribute.ReduceOp.SUM, per_replica, axis=None)","","# 데이터셋을 복제본별로 분배","dist_ds = strategy.distribute_datasets_from_function(","    lambda ctx: make_dataset(ctx).batch(ctx.get_per_replica_batch_size(GLOBAL_BATCH)))","","for epoch in range(10):","    for batch in dist_ds:","        loss = distributed_step(batch)"],
+    'distributed_tf.py · 5 전략 지도': ["\"\"\"","distributed_tf.py — ⑤ 어떤 Strategy 를 쓸까","모든 전략이 \"scope + fit/run\" 으로 통일 → 갈아끼우기 쉽다.","\"\"\"","import tensorflow as tf","","def make_strategy(kind: str):","    \"\"\"상황에 맞는 분산 전략을 돌려준다.\"\"\"","    if kind == \"single_multi_gpu\":","        # 한 머신 · 여러 GPU → 가장 흔한 출발점","        return tf.distribute.MirroredStrategy()","    if kind == \"multi_node\":","        # 여러 머신 → 한 대로 데이터가 부족할 때 확장","        return tf.distribute.MultiWorkerMirroredStrategy()","    if kind == \"tpu\":            # 구글 TPU 하드웨어 전용","        resolver = tf.distribute.cluster_resolver.TPUClusterResolver()","        tf.config.experimental_connect_to_cluster(resolver)","        tf.tpu.experimental.initialize_tpu_system(resolver)","        return tf.distribute.TPUStrategy(resolver)","    if kind == \"param_server\":","        # 초대형 · 비동기 학습","        return tf.distribute.ParameterServerStrategy(cluster_resolver)","    raise ValueError(kind)","","# 원칙: 한 대에 GPU 여러 장이면 MirroredStrategy 로 시작,","#       한 대로 부족할 때만 MultiWorker 로 확장한다.","strategy = make_strategy(\"single_multi_gpu\")","","with strategy.scope():","    model = build_model()","    model.compile(optimizer=\"adam\", loss=\"mse\")","model.fit(train_ds, epochs=10)   # 전략만 바꾸면 코드는 그대로","","# 다음 장 예고: 이 분산 위에 얹는 속도 무기","#   - 혼합 정밀(mixed precision): float16 으로 메모리·연산↓","#   - XLA 컴파일: 커널 융합으로 처리량↑"],
+  };
+  const F1 = 'distributed_tf.py · 1 왜 분산', F2 = 'distributed_tf.py · 2 세 줄', F3 = 'distributed_tf.py · 3 배치·lr', F4 = 'distributed_tf.py · 4 커스텀 루프', F5 = 'distributed_tf.py · 5 전략 지도';
+
+  // 세계 좌표: 왼쪽 위 데이터 → 글로벌 배치 상자 → 네 갈래로 나뉘어 GPU 4장(위에 모델 복제본) → 오른쪽 all-reduce 고리
+  const GRAD = ['#ffe8cc', '#fdd09a', '#f8b46a']; // 기울기 패킷 색
+  const SRC = { x: -230, y: 0, r: 24, h: 40 };
+  const GB = { x: -150, y: -25, w: 50, d: 50, h: 26 };
+  const SPLIT = 0;
+  const G = { x: 80, w: 64, d: 56, h: 48, ys: [-170, -70, 30, 130] };
+  const yc = (k) => G.ys[k] + G.d / 2;
+  const GR = G.x + G.w; // GPU 오른쪽 면
+  const BUS = 196, OUT = 236; // all-reduce 고리: 안쪽 버스와 바깥 귀로
+  const RED = { x: 290, y: -12, w: 40, d: 40, h: 24 };
+  const H2 = { x: 330, w: 50, d: 46, h: 40, ys: [-150, -62, 26, 114], bus: 310 };
+  const h2c = (k) => H2.ys[k] + H2.d / 2;
+  const R = {
+    src: [[SRC.x + SRC.r, 0], [GB.x, 0]],
+    split: (k) => [[GB.x + GB.w, 0], [SPLIT, 0], [SPLIT, yc(k)], [G.x, yc(k)]],
+    grad: (k) => [[GR, yc(k)], [BUS, yc(k)]],
+    ring: [[BUS, yc(0)], [BUS, yc(3)], [OUT, yc(3)], [OUT, yc(0)], [BUS, yc(0)]],
+    loss: (k) => [[GR, yc(k)], [BUS, yc(k)], [BUS, 8], [RED.x, 8]],
+    net: [[OUT, 8], [H2.bus, 8]],
+  };
+
+  const ONE = { gpus: '1 / 4', per: 256, time: '약 4일' };
+  const FOUR = { gpus: '4 / 4', per: 64, time: '약 1일' };
+  const BASE = ['src', 'gb', 'route', 'g0', 'gx', 'm0'];
+  const DP = [...BASE, 'mx', 'minis'];
+  const SC = [...DP, 'scope'];
+  const AR = [...SC, 'ringL'];
+  const SPL = ['src', 's0', 's1', 's2', 's3'];
+  const RING = ['g0f', 'g1f', 'g2f', 'g3f', 'ring'];
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'TensorFlow', topicId: 'tensorflow', part: 'Part Ⅳ. 데이터와 규모', id: 'IV-2-1', kick: 'Part Ⅳ. 데이터와 규모 · 챕터 3 / 4',
+      title: '분산 전략 — MirroredStrategy', sub: 'GPU 4장에 모델을 복제하고 배치를 나누면 무엇을 맞춰야 할까.',
+      chips: ['중급'], back: '../index.html', old: '../part4/IV-2-1.html', next: './IV-2-2.html',
+    },
+    hud: [
+      { k: 'gpus', label: '일하는 GPU', tone: (v) => (v === '1 / 4' ? 'bad' : v === '4 / 4' ? 'good' : '') },
+      { k: 'per', label: 'GPU 한 장이 받는 배치', fmt: 'int' },
+      { k: 'time', label: '전체 학습 시간 (예시)' },
+    ],
+    init: ONE,
+    viewBox: [-500, -200, 1070, 512],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '데이터 · 배치'], ['#c2d5f7', '모델 복제본'], ['#f8b46a', '기울기'], ['#c5e9b7', '맞춘 기울기 · 손실']],
+    code: CODE,
+    learn: [['데이터 병렬: 모델 복제와 배치 분할', 1], ['변수는 strategy.scope() 안에서', 3], ['글로벌 배치·all-reduce·lr 조정', 5], ['커스텀 루프와 전략 지도', 8]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // 바닥 판: strategy.scope() 구역 (GPU 넷과 복제본을 감싼다)
+      const sc = node('scope', el('g', { class: 'n' }, L.floor));
+      box(sc, { x: G.x - 18, y: G.ys[0] - 18, w: G.w + 36, d: G.ys[3] + G.d - G.ys[0] + 36, h: 2, tone: 'app', noShadow: true });
+      box(sc, { x: G.x - 18, y: G.ys[0] - 18, w: G.w + 36, d: G.ys[3] + G.d - G.ys[0] + 36, h: 2, dash: true });
+
+      // 바닥 길: 데이터 → 글로벌 배치 → 네 갈래
+      const route = node('route', el('g', { class: 'n' }, L.link));
+      link(route, R.src);
+      G.ys.forEach((_, k) => link(route, R.split(k)));
+      const ringL = node('ringL', el('g', { class: 'n' }, L.link));
+      G.ys.forEach((_, k) => link(ringL, R.grad(k)));
+      link(ringL, R.ring);
+      const redL = node('redL', el('g', { class: 'n' }, L.link));
+      link(redL, [[BUS, 8], [RED.x, 8]]);
+      const netL = node('netL', el('g', { class: 'n' }, L.link));
+      link(netL, R.net);
+      link(netL, [[H2.bus, h2c(0)], [H2.bus, h2c(3)]]);
+      H2.ys.forEach((_, k) => link(netL, [[H2.bus, h2c(k)], [H2.x, h2c(k)]]));
+
+      spot('gb', [GB.x + GB.w / 2, 0], 44); spot('gpus', [G.x + G.w / 2, 0], 150); spot('ring', [216, 8], 90);
+      spot('red', [RED.x + RED.w / 2, 8], 38); spot('g0', [G.x + G.w / 2, yc(0)], 46); spot('h2', [H2.x + H2.w / 2, 8], 120);
+
+      // 데이터 원천과 글로벌 배치 상자
+      const src = node('src', el('g', { class: 'n' }, L.node));
+      cyl(src, { ...SRC, tone: 'db', bands: [0.35, 0.7] });
+      const gb = node('gb', el('g', { class: 'n' }, L.node));
+      box(gb, { ...GB, tone: 'user' });
+      const gbT = faceText(gb, { at: [GB.x + 6, GB.y + GB.d, 9], text: '256', size: 13, fit: GB.w - 12 });
+
+      // 복제본 몫의 작은 배치 4개
+      const minis = node('minis', el('g', { class: 'n' }, L.node));
+      G.ys.forEach((_, k) => {
+        box(minis, { x: 24, y: yc(k) - 12, w: 28, d: 24, h: 14, tone: 'user' });
+        faceText(minis, { at: [28, yc(k) + 12, 4], text: '64', size: 10, fit: 20 });
+      });
+
+      // GPU 4장: GPU 0 과 나머지 셋(처음엔 유휴)
+      const g0 = node('g0', el('g', { class: 'n' }, L.node));
+      const gx = node('gx', el('g', { class: 'n' }, L.node));
+      const gpus = G.ys.map((y, k) => {
+        const g = server(k ? gx : g0, { x: G.x, y, w: G.w, d: G.d, h: G.h, tone: 'dark' });
+        faceText(k ? gx : g0, { at: [G.x + 8, y + G.d, 18], text: 'GPU ' + k, size: 13, cls: 'light', fit: G.w - 16 });
+        return g;
+      });
+
+      // 모델 복제본: GPU 위에 얹은 작은 상자
+      const m0 = node('m0', el('g', { class: 'n' }, L.node));
+      const mx = node('mx', el('g', { class: 'n' }, L.node));
+      G.ys.forEach((y, k) => {
+        const par = k ? mx : m0;
+        box(par, { x: G.x + 10, y: y + 8, w: 44, d: 40, h: 14, z: G.h, tone: 'app' });
+        faceText(par, { at: [G.x + 14, y + 48, G.h + 3], text: 'model', size: 10, fit: 36 });
+      });
+
+      // 손실을 모으는 곳 (strategy.reduce)
+      const red = node('red', el('g', { class: 'n' }, L.node));
+      box(red, { ...RED, tone: 'ok' });
+      faceText(red, { at: [RED.x + 5, RED.y + RED.d, 8], text: 'loss', size: 11, fit: RED.w - 10 });
+
+      // 두 번째 머신 (MultiWorker 자리, 점선)
+      const h2 = node('host2', el('g', { class: 'n' }, L.node));
+      box(h2, { x: H2.bus - 10, y: H2.ys[0] - 14, w: H2.x + H2.w - H2.bus + 24, d: H2.ys[3] + H2.d - H2.ys[0] + 28, h: 2, dash: true });
+      H2.ys.forEach((y) => box(h2, { x: H2.x, y, w: H2.w, d: H2.d, h: H2.h, dash: true }));
+      label(h2, { at: [H2.x + H2.w / 2, H2.ys[3] + H2.d + 26, 0], text: 'worker 1', cls: 'mono', size: 12 });
+
+      // 꼬리표
+      const M0 = [G.x + 54, yc(0), G.h + 14], M3 = [G.x + 32, yc(3), G.h];
+      tag('b256', { at: [GB.x + GB.w / 2, 0, GB.h], text: '배치 256 → GPU 0 혼자', dx: 90, dy: -50 });
+      tag('idle', { at: M3, text: 'GPU 3장 유휴', dx: -150, dy: 20, tone: 'bad', hand: true });
+      tag('copy', { at: M0, text: '같은 model × 4', dx: 70, dy: -40, tone: 'brand' });
+      tag('split', { at: [SPLIT, 0, 0], text: '256 → 64 × 4', dx: -90, dy: 40, tone: 'mono' });
+      tag('nrep', { at: M0, text: 'num_replicas_in_sync = 4', dx: 70, dy: -40, tone: 'mono' });
+      tag('nccl', { at: [GR, yc(1), 30], text: 'GPU 사이 통신: NCCL', dx: 130, dy: 10 });
+      tag('scope', { at: [G.x + G.w + 18, G.ys[3] + G.d + 18, 0], text: 'with strategy.scope():', dx: 70, dy: 40, tone: 'brand mono' });
+      tag('mvar', { at: M0, text: 'MirroredVariable', dx: 70, dy: -40, tone: 'mono' });
+      tag('fit', { at: [GB.x + GB.w / 2, 0, GB.h], text: 'model.fit(train_ds) 그대로', dx: 100, dy: -50, tone: 'mono' });
+      tag('gb', { at: [GB.x + GB.w / 2, 0, GB.h], text: 'batch(64 × N)', dx: 80, dy: -50, tone: 'brand mono' });
+      tag('per64', { at: [38, yc(3), 14], text: '복제본마다 64', dx: -80, dy: 40, tone: 'brand' });
+      tag('ring', { at: [OUT, 60, 0], text: 'all-reduce: 기울기 합산', dx: 100, dy: 30, tone: 'brand' });
+      tag('same', { at: M0, text: '넷이 같은 가중치', dx: 70, dy: -40, tone: 'brand' });
+      tag('lr', { at: M0, text: 'Adam(1e-3 × 4)', dx: 70, dy: -40, tone: 'mono' });
+      tag('div', { at: M0, text: 'global_batch_size=256', dx: 70, dy: -40, tone: 'brand mono' });
+      tag('sum', { at: [OUT, 60, 0], text: '기울기는 합으로 모인다', dx: 100, dy: 30 });
+      tag('run', { at: M0, text: 'strategy.run → PerReplica', dx: 70, dy: -40, tone: 'mono' });
+      tag('reduce', { at: [RED.x + RED.w, RED.y + RED.d / 2, RED.h], text: 'reduce(SUM) → 스칼라', dx: 80, dy: -50, tone: 'mono' });
+      tag('multi', { at: [H2.x + H2.w / 2, H2.ys[0], H2.h], text: 'MultiWorker: 머신 여러 대', dx: 20, dy: -50, tone: 'brand' });
+      tag('tfconfig', { at: [(OUT + H2.bus) / 2, 8, 0], text: 'TF_CONFIG로 클러스터 알림', dx: 90, dy: 80, tone: 'mono' });
+      tag('start', { at: [G.x + G.w + 18, G.ys[3] + G.d + 18, 0], text: 'MirroredStrategy로 시작', dx: 70, dy: 40, tone: 'brand' });
+      tag('swap', { at: M0, text: 'make_strategy(kind)만 바꿈', dx: 70, dy: -40, tone: 'mono' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        src: { path: R.src, rate: 1.2, speed: 120, tone: 'user', size: 8 },
+        solo: { path: R.split(0), rate: 0.5, speed: 110, tone: 'user', size: 11 },
+        ring: { path: R.ring, rate: 2.2, speed: 170, tone: GRAD, size: 7 },
+        net: { path: R.net, rate: 1.2, speed: 120, tone: GRAD, size: 7, back: true, backTone: 'ok' },
+      });
+      G.ys.forEach((_, k) => {
+        FLOW['s' + k] = { path: R.split(k), rate: 0.9, speed: 160, tone: 'user', size: 8 };
+        FLOW['g' + k + 'f'] = { path: R.grad(k), rate: 0.8, speed: 70, tone: GRAD, size: 8, back: true, backTone: 'ok' };
+        FLOW['l' + k] = { path: R.loss(k), rate: 0.5, speed: 150, tone: 'ok', size: 8 };
+      });
+
+      return {
+        enter(step) { gbT._say((step.my && step.my.gb) || '256'); },
+        draw() {},
+        gpus,
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '한 장으로 며칠', title: 'GPU 4장 중 1장만 일한다',
+        body: ['list_physical_devices로 보면 이 머신에 GPU가 4장 있습니다. 그런데 지금까지의 코드는 배치 256을 <b>GPU 한 장</b>이 통째로 처리합니다.', '나머지 3장은 내내 놉니다. 한 epoch에 몇 시간, 전체 학습에 며칠이 걸립니다. 하이퍼파라미터 하나 바꿔 보는 데 또 며칠이 듭니다. 배치를 줄여도 스텝 수가 늘 뿐이라 총 시간은 그대로입니다.'],
+        code: [F1, 7, 20, [8, 9, 12, 20]],
+        v: ONE, show: BASE, dim: ['gx'], tags: ['b256', 'idle'], spot: 'g0', flows: ['src', 'solo'],
+        board: { h: '지금의 학습', rows: [['GPU', '하는 일'], ['GPU 0', '배치 256 전부'], ['GPU 1~3', '<span class="bad">유휴</span>']], head: true } },
+      { g: '원리', nm: '데이터 병렬', title: '모델은 복제하고 배치는 나눈다',
+        body: ['가장 쉬운 해법은 <b>데이터 병렬</b>입니다. 같은 모델을 GPU마다 복제해 두고, 배치 256을 64씩 네 조각으로 나눠 각자 처리합니다. 합치는 것은 결과인 기울기뿐입니다.', '통신 비용이 있어 정확히 1/4은 아니지만 GPU 수에 가깝게 빨라집니다. 모델이 한 장에 안 들어갈 만큼 클 때만 모델 병렬을 고민합니다. PyTorch의 DDP도 같은 아이디어입니다.'],
+        call: ['핵심', '모델 코드는 그대로 두고 데이터만 GPU 수만큼 나눕니다.'],
+        code: [F1, 22, 25, [22, 23, 24, 25]],
+        v: FOUR, show: DP, tags: ['copy', 'split'], spot: 'gpus', flows: SPL,
+        board: { h: '두 가지 병렬', rows: [['방식', '나누는 것', '언제'], ['데이터 병렬', '배치', '<span class="ok">기본</span>'], ['모델 병렬', '모델(층)', '한 장에 안 들어갈 때']], head: true } },
+      { g: '해법', nm: 'MirroredStrategy', title: '전략 한 줄이 GPU를 모두 잡는다',
+        body: ['tf.distribute.<b>MirroredStrategy()</b>를 만들면 TensorFlow에 보이는 GPU를 전부 씁니다. GPU 하나에 복제본(replica) 하나를 두고, num_replicas_in_sync가 그 개수 4를 돌려줍니다.', '일부만 쓰려면 devices 인자로 고릅니다. GPU 사이 통신은 기본으로 NVIDIA의 NCCL all-reduce를 씁니다. 아직 모델은 만들지 않았습니다.'],
+        code: [F2, 7, 10, [8, 9, 10]],
+        v: { ...FOUR, per: null, time: null }, show: BASE, tags: ['nrep', 'nccl'], spot: 'gpus', flows: [],
+        board: { h: '출력 (GPU 4장일 때)', l: 'Using MirroredStrategy with devices\n(GPU:0, GPU:1, GPU:2, GPU:3)\n복제본(replica) 수: 4' },
+        run: async (api) => {
+          for (const g of api.scene.gpus) {
+            if (!api.alive()) return;
+            const a = g._at || [G.x + G.w / 2, 0, G.h];
+            api.burst(a);
+            await api.wait(450);
+          }
+        } },
+      { g: '해법', nm: 'scope', title: 'scope 안에서 만든 변수는 GPU마다 복제된다',
+        body: ['with strategy.<b>scope()</b>: 블록 안에서 모델을 만들고 compile합니다. 이 안에서 생긴 변수는 GPU마다 하나씩 복제되고, 넷이 묶여 MirroredVariable 하나처럼 움직입니다.', '규칙은 하나입니다. 변수를 가진 것은 scope 안에서 만듭니다. 모델·레이어·옵티마이저·지표가 그 대상입니다. 모델을 밖에서 만들면 변수가 이미 한 곳에만 생긴 뒤입니다.'],
+        call: ['핵심', 'scope는 "여기서 만든 변수를 미러링하라"는 표시입니다.'],
+        code: [F2, 12, 21, [14, 15, 19]],
+        v: { ...FOUR, per: null, time: null }, show: [...BASE, 'mx', 'scope'], tags: ['scope', 'mvar'], spot: null, flows: [],
+        board: { h: '어디에 둘까', rows: [['scope 안', 'scope 밖'], ['모델 · 레이어', 'tf.data 파이프라인'], ['옵티마이저', '전략 만들기'], ['compile의 지표', '데이터 준비']], head: true } },
+      { g: '해법', nm: 'fit 그대로', title: 'fit은 평소대로 부른다',
+        body: ['학습은 model.fit(train_ds) 그대로입니다. 배치를 나누고 기울기를 맞추는 일은 전략이 맡습니다. 그래서 기존 코드가 <b>거의 그대로</b> 돕니다.', '원본처럼 fit을 scope 밖에서 불러도 됩니다. 다만 Keras 3 분산 가이드는 첫 fit이 변수를 만들 수도 있으니 fit도 scope 안에 두기를 권합니다.'],
+        code: [F2, 23, 28, [24, 26, 27]],
+        v: FOUR, show: SC, tags: ['fit', 'split'], spot: 'gb', flows: SPL,
+        board: { h: '바뀐 줄', l: '+ strategy = MirroredStrategy()\n+ with strategy.scope():\n    (모델 · compile 은 들여쓰기만)\n  model.fit(...) 그대로' } },
+      { g: '원리', nm: '글로벌 배치', title: 'fit에 주는 배치는 전체 배치다',
+        body: ['가장 흔한 오해가 여기 있습니다. batch(N)의 N은 GPU 한 장의 배치가 아니라 <b>글로벌 배치</b>입니다. 전략이 이것을 복제본 수만큼 쪼개 나눠 줍니다.', 'GPU 한 장에 64씩 맡기려면 64 × 4 = 256으로 묶습니다. 4를 코드에 박지 말고 num_replicas_in_sync에서 읽으면 장비가 바뀌어도 그대로 돕니다.'],
+        call: ['주의', 'batch(64)로 두면 GPU 한 장이 16개씩만 받습니다.'],
+        code: [F3, 7, 17, [8, 12, 13, 16]],
+        v: FOUR, show: SC, tags: ['gb', 'per64'], spot: 'gb', flows: ['src'],
+        board: { h: 'batch(…)에 넣는 수', rows: [['batch(…)', 'GPU 한 장이 받는 양'], ['batch(64)', '<span class="bad">16</span>'], ['batch(64 × 4 = 256)', '<span class="ok">64</span>']], head: true },
+        run: async (api) => {
+          await api.wait(600);
+          for (let k = 0; k < 4; k++) {
+            if (!api.alive()) return;
+            api.shoot({ path: R.split(k), tone: 'user', speed: 200, size: 10 });
+          }
+          await api.wait(1500);
+          if (!api.alive()) return;
+          G.ys.forEach((_, k) => api.burst([38, yc(k), 14]));
+          api.flow('s0'); api.flow('s1'); api.flow('s2'); api.flow('s3');
+        } },
+      { g: '원리', nm: 'all-reduce', title: '기울기를 all-reduce로 합쳐 모두 같게 갱신한다',
+        body: ['GPU마다 자기 몫 64개로 forward·backward를 돌려 기울기를 구합니다. 그다음 <b>all-reduce</b>가 네 기울기를 합쳐 결과를 모든 GPU에 똑같이 돌려줍니다.', '모두 같은 기울기로 같은 갱신을 하니 복제본 넷은 늘 같은 상태입니다. 이것이 동기 학습입니다. 배치 256 한 번을 네 장이 나눠 계산한 것과 같습니다.'],
+        code: [F3, 31, 34, [31, 33, 34]],
+        v: FOUR, show: AR, tags: ['ring', 'same'], spot: 'ring', flows: [...SPL, ...RING],
+        board: { h: '한 스텝 안에서', l: '① 256 → 64 × 4 로 나눔\n② GPU마다 forward · backward\n③ all-reduce: 기울기 합산\n④ 넷이 같은 값으로 갱신' } },
+      { g: '주의', nm: 'lr 조정', title: '배치가 4배면 learning rate도 다시 맞춘다',
+        body: ['배치가 64에서 256으로 커지면 한 epoch의 스텝 수가 1/4로 줍니다. lr을 그대로 두면 학습이 느려지고 정확도가 떨어지기 쉽습니다. 흔한 출발점은 lr도 배치에 비례해 키우는 <b>선형 스케일링</b>입니다.', '예제는 1e-3 × 4 = 4e-3으로 잡았습니다. 이것은 출발점일 뿐이고, TensorFlow 문서도 모델에 따라 lr을 다시 맞추라고 합니다. 옵티마이저에 lr을 넘기므로 옵티마이저도 scope 안에서 만듭니다.'],
+        call: ['주의', '선형 스케일링은 규칙이 아니라 첫 추정값입니다.'],
+        code: [F3, 19, 29, [21, 22, 27]],
+        v: FOUR, show: AR, tags: ['lr'], spot: 'g0', flows: [...SPL, ...RING],
+        board: { h: '배치와 lr (예시)', rows: [['설정', '글로벌 배치', 'lr'], ['GPU 1장', '64', '1e-3'], ['GPU 4장', '256', '4e-3 (출발점)']], head: true } },
+      { g: '해법', nm: '커스텀 루프', title: '커스텀 루프는 손실을 글로벌 배치로 나눈다',
+        body: ['GradientTape로 짠 루프도 분산할 수 있습니다. 손실은 reduction="none"으로 만들어 샘플별 값을 받습니다. 원본의 Reduction.NONE은 Keras 3에 없어서 문자열로 고쳤습니다.', '함정은 평균의 분모입니다. 복제본은 64개만 보지만 <b>global_batch_size=256</b>으로 나눠야 합니다. 복제본 사이 기울기는 평균이 아니라 합으로 모이기 때문입니다. 64로 나누면 기울기가 4배로 커집니다.'],
+        call: ['핵심', 'tf.nn.compute_average_loss에 글로벌 배치를 넘깁니다.'],
+        code: [F4, 11, 29, [16, 24, 25, 28]],
+        v: FOUR, show: AR, tags: ['div', 'sum'], spot: 'ring', flows: [...SPL, ...RING],
+        board: { h: '손실을 나누는 분모', rows: [['분모', '합친 기울기'], ['64 (복제본 몫)', '<span class="bad">4배로 커짐</span>'], ['256 (글로벌)', '<span class="ok">GPU 1장과 같음</span>']], head: true } },
+      { g: '해법', nm: 'run · reduce', title: 'strategy.run으로 넷이 함께 돌고 reduce로 모은다',
+        body: ['strategy.run(train_step)은 복제본마다 train_step을 동시에 돌리고, 복제본별 값을 담은 PerReplica를 돌려줍니다. 로그에 찍을 손실은 <b>strategy.reduce(SUM)</b>으로 하나로 모읍니다. 각자 이미 256으로 나눴으니 평균이 아니라 합이 맞습니다.', '데이터는 distribute_datasets_from_function으로 나눕니다. 이 함수는 배치를 쪼개 주지 않으니 함수 안에서 get_per_replica_batch_size(256)로 64씩 묶습니다. 루프 모양은 GPU 한 장 때와 같습니다.'],
+        code: [F4, 31, 45, [34, 36, 37, 41]],
+        v: FOUR, show: [...AR, 'red', 'redL'], tags: ['run', 'reduce'], spot: 'red', flows: [...SPL, 'l0', 'l1', 'l2', 'l3'],
+        board: { h: 'distributed_step 한 번', rows: [['호출', '돌려받는 것'], ['strategy.run', 'PerReplica (값 4개)'], ['strategy.reduce(SUM)', '스칼라 1개']], head: true } },
+      { g: '정리', nm: '전략 지도', title: '상황마다 전략은 달라도 모양은 같다',
+        body: ['MirroredStrategy는 한 머신의 여러 GPU, MultiWorkerMirroredStrategy는 여러 머신을 묶는 동기 학습입니다. 여러 머신은 TF_CONFIG로 클러스터를 알려 줍니다. TPUStrategy는 클러스터에 연결하고 TPU를 초기화한 뒤 만듭니다. 원본에 빠진 연결 줄을 넣었습니다.', 'ParameterServerStrategy만 <b>비동기</b>입니다. 워커들이 파라미터 서버의 변수를 각자 읽고 갱신합니다. 공식 문서 기준 아직 실험적 지원이라 초대형 학습이 아니면 쓸 일이 드뭅니다. 예제의 cluster_resolver는 TF_CONFIG로 만든 리졸버 자리입니다.'],
+        code: [F5, 7, 23, [11, 14, 17, 18, 22]],
+        v: { ...FOUR, gpus: '8 / 8', time: null }, show: [...AR, 'host2', 'netL'], tags: ['multi', 'tfconfig'], spot: 'h2', flows: [...SPL, ...RING, 'net'],
+        board: { h: '전략 지도', rows: [['전략', '쓰는 곳'], ['MirroredStrategy', '한 머신 · 여러 GPU'], ['MultiWorkerMirrored', '여러 머신 (TF_CONFIG)'], ['TPUStrategy', 'TPU'], ['ParameterServer', '비동기 · 실험적']], head: true } },
+      { g: '정리', nm: 'Mirrored로 시작', title: '한 대에 GPU가 여러 장이면 Mirrored부터',
+        body: ['원칙은 단순합니다. 한 머신의 GPU를 다 쓰고도 모자랄 때만 여러 머신으로 넓힙니다. 처음부터 멀티 노드를 짜면 운영 부담만 커집니다.', '어떤 전략이든 scope 안에서 모델을 만들고 fit을 부르는 모양은 같아서 전략 객체만 바꿔 끼우면 됩니다. 다음 장은 이 위에 얹는 두 가지 속도 무기, <b>혼합 정밀도와 XLA</b>입니다.'],
+        call: ['정리', '변수는 scope 안, 배치는 글로벌, 기울기는 all-reduce. 전략만 바꾸면 코드는 그대로입니다.'],
+        code: [F5, 25, 36, [27, 29, 32]],
+        v: FOUR, show: AR, tags: ['start', 'swap'], spot: 'gpus', flows: [...SPL, ...RING] },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

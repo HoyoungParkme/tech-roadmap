@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>혼합 정밀도·XLA · TensorFlow</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* TensorFlow IV-2-2. 혼합 정밀도·XLA — 층의 연산은 float16으로 낮추고 가중치는 float32로 지키며, 작은 연산들은 XLA로 한 커널에 합친다 */
+(() => {
+  const { el, box, cyl, link, label, faceText, reshape, paint, mover } = ISO;
+
+  // 기존 챕터의 코드 (tensorflow/part4/IV-2-2.html 에서. 고친 줄: 2 안정 장치 24·33·36)
+  const CODE = {
+    'amp_xla.py · 1 정책': ["\"\"\"","amp_xla.py — ① 혼합 정밀도 정책 켜기 (AMP)","연산은 fp16(텐서코어), 변수는 fp32(마스터 가중치)","\"\"\"","import tensorflow as tf","from tensorflow import keras","from tensorflow.keras import mixed_precision","","# ── 전역 정책을 한 줄로 설정 ──","# 이후 만드는 모든 층이 이 정책을 따른다.","mixed_precision.set_global_policy(\"mixed_float16\")","","policy = mixed_precision.global_policy()","print(policy.name)              # mixed_float16","print(policy.compute_dtype)    # float16  ← 연산","print(policy.variable_dtype)   # float32  ← 변수(가중치)","","# 왜 나누나?","#  - 연산 fp16: 텐서코어가 켜져 처리량 2~3배 · 메모리 절반","#  - 변수 fp32: 작은 그래디언트가 반올림으로 사라지는 것을 방지","#","# ── 하드웨어 확인 (텐서코어가 있어야 이득) ──","gpus = tf.config.list_physical_devices(\"GPU\")","if gpus:","    details = tf.config.experimental.get_device_details(gpus[0])","    cc = details.get(\"compute_capability\")","    print(\"compute capability:\", cc)  # (7,0) 이상이면 텐서코어","# CPU/구형 GPU 라면 정책을 켜지 않는 편이 빠르다."],
+    'amp_xla.py · 2 안정 장치': ["\"\"\"","amp_xla.py — ② 수치 안정: 출력층 float32 + loss scaling","\"\"\"","import tensorflow as tf","from tensorflow import keras","from tensorflow.keras import layers, mixed_precision","","mixed_precision.set_global_policy(\"mixed_float16\")","","# ── 모델: 마지막 활성화만 float32 로 승격 ──","inputs = keras.Input(shape=(32, 32, 3))","x = layers.Conv2D(32, 3, activation=\"relu\")(inputs)","x = layers.GlobalAveragePooling2D()(x)","x = layers.Dense(10)(x)                    # logits (fp16)","# softmax·손실은 예민 → 출력만 float32 로","outputs = layers.Activation(\"softmax\", dtype=\"float32\")(x)","model = keras.Model(inputs, outputs)","","# ── 방식 1: fit() 이면 손실 스케일링이 자동 ──","model.compile(optimizer=\"adam\",","              loss=\"sparse_categorical_crossentropy\")","# model.fit(...) 내부에서 LossScaleOptimizer 자동 적용","","# ── 방식 2: 커스텀 루프 수동 스케일링 (Keras 3 API) ──","opt = mixed_precision.LossScaleOptimizer(","    keras.optimizers.Adam())","","@tf.function","def train_step(x, y):","    with tf.GradientTape() as tape:","        pred = model(x, training=True)","        loss = loss_fn(y, pred)","        scaled_loss = opt.scale_loss(loss)        # ×2^15 (처음 값)","    scaled_g = tape.gradient(scaled_loss,","                             model.trainable_variables)","    grads = scaled_g   # Keras 3: ÷스케일 복원은 apply_gradients 가 한다","    opt.apply_gradients(","        zip(grads, model.trainable_variables))","    return loss"],
+    'amp_xla.py · 3 XLA': ["\"\"\"","amp_xla.py — ③ XLA 컴파일 (jit_compile)","작은 연산들을 하나의 \"융합 커널\" 로 컴파일","\"\"\"","import tensorflow as tf","","# ── 방법 A: fit() 경로 — compile 에 인자 하나 ──","model.compile(","    optimizer=\"adam\",","    loss=\"sparse_categorical_crossentropy\",","    jit_compile=True,        # ← XLA 켜기",")","","# ── 방법 B: 커스텀 루프 — 함수에 데코레이터 ──","@tf.function(jit_compile=True)   # ← 이 함수를 XLA 로","def train_step(x, y):","    with tf.GradientTape() as tape:","        pred = model(x, training=True)","        loss = loss_fn(y, pred)","    grads = tape.gradient(loss, model.trainable_variables)","    opt.apply_gradients(","        zip(grads, model.trainable_variables))","    return loss","","# 무슨 일이 일어나나?","#  eager:  y = relu(x*w + b)*s","#          → mul, add, relu, mul  (커널 4번 · 메모리 왕복 4번)","#  XLA :   → fused_kernel(x,w,b,s) (커널 1번 · 중간값은 레지스터)","#","# tf.function(I-2-1) = 그래프화(1차) → XLA = 융합 컴파일(2차)","# AMP 와 XLA 는 독립 → 같이 켜면 이득이 곱해진다."],
+    'amp_xla.py · 4 측정': ["\"\"\"","amp_xla.py — ④ 올바른 벤치마크와 함정 회피","\"\"\"","import time","import tensorflow as tf","","def benchmark(train_step, dataset, warmup=10, measure=100):","    it = iter(dataset)","","    # ── 워밍업: trace·컴파일이 일어나는 구간은 버린다 ──","    for _ in range(warmup):","        x, y = next(it)","        train_step(x, y)","","    # ── 측정: 여러 스텝 평균 (단일 측정은 무의미) ──","    t0 = time.perf_counter()","    for _ in range(measure):","        x, y = next(it)","        train_step(x, y)","    dt = (time.perf_counter() - t0) / measure","    print(f\"{dt*1000:.2f} ms/step  ({1/dt:.1f} steps/s)\")","","# 함정 1) 가변 shape → 재컴파일. padding 으로 고정하라.","#   ds = ds.padded_batch(32, padded_shapes=([256], []))","# 함정 2) 짧은 실험은 컴파일 비용을 못 뽑는다.","# 함정 3) 디버깅 중엔 XLA 를 끈다:","#   @tf.function(jit_compile=False) 로 원인 추적을 쉽게","#","# 숨은 이득) AMP 로 메모리 절반 → 배치를 키워 처리량으로 전환","#   global_batch = 128  →  256 (OOM 안 나는 선까지)"],
+    'amp_xla.py · 5 스택': ["\"\"\"","amp_xla.py — ⑤ 성능 최적화 스택 총정리","tf.data → XLA → AMP → 분산 순으로 쌓는다","\"\"\"","import tensorflow as tf","from tensorflow import keras","from tensorflow.keras import mixed_precision","","# ④ 분산 전략 (IV-2-1) — 가장 바깥에서 GPU 들에 펼친다","strategy = tf.distribute.MirroredStrategy()","","# ③ AMP — 텐서코어 켜기","mixed_precision.set_global_policy(\"mixed_float16\")","","# ① tf.data (IV-1-1) — GPU 가 데이터를 굶지 않게","ds = (make_dataset()","      .batch(256)                       # AMP 메모리 여유로 배치↑","      .prefetch(tf.data.AUTOTUNE))","ds = strategy.experimental_distribute_dataset(ds)  # 커스텀 루프용 (fit 은 자동)","","with strategy.scope():","    model = build_model()             # 출력층 dtype=\"float32\"","    # ② XLA — 계산 그래프 융합","    model.compile(optimizer=\"adam\",","                  loss=\"sparse_categorical_crossentropy\",","                  jit_compile=True)","","# 체크리스트","#  1) 프로파일러로 병목 확인 (입력 vs 계산)","#  2) 입력 병목 → tf.data / 계산 병목 → AMP+XLA","#  3) 손실 곡선이 fp32 baseline 과 같은지 검증","#","# → Part Ⅴ: 이렇게 빠르게 학습한 모델을 SavedModel 로 저장·배포"],
+  };
+  const F1 = 'amp_xla.py · 1 정책', F2 = 'amp_xla.py · 2 안정 장치', F3 = 'amp_xla.py · 3 XLA', F4 = 'amp_xla.py · 4 측정', F5 = 'amp_xla.py · 5 스택';
+
+  // 세계 좌표
+  //  뒤 줄(y = -170): 모델의 층 다섯 개. float32 = 파랗고 높은 상자, float16 = 청록 · 절반 높이
+  //  그 뒤: 마스터 가중치(float32) 원통
+  //  앞 마당(y ≈ 0): 단계마다 하나만 켠다 — XLA(HBM과 연산 커널) / 기울기와 float16 하한 / 측정 타임라인
+  const GRAD = ['#ffe8cc', '#fdd09a', '#f8b46a'];
+  const LY = -170, LD = 40, H32 = 30, H16 = 15;
+  const LAYERS = [['Input', -140, 36, 'in'], ['Conv2D', -92, 52, 'h'], ['Pool', -28, 46, 'h'], ['Dense', 30, 46, 'h'], ['softmax', 88, 58, 'out']];
+  const lc = (k) => LAYERS[k][1] + LAYERS[k][2] / 2;
+  const W = { x: 0, y: -250, r: 20, h: 30 };
+  const ZY = 50; // 앞 마당의 가운데 줄 (y)
+  const HBM = { x: -250, y: ZY - 30, w: 50, d: 100, h: 46 };
+  const OPS = { names: ['mul', 'add', 'relu', 'mul'], xs: [-120, -62, -4, 54], y: ZY - 20, w: 44, d: 40, h: 22 };
+  const oc = (k) => OPS.xs[k] + OPS.w / 2;
+  const FUSED = { x: -120, y: ZY - 20, w: 218, d: 40, h: 22 };
+  const lane = (k) => ZY + 34 + 10 * k;
+  const PLATE = { x: -124, y: ZY - 24, w: 236, d: 48, z: 20 };
+  const LIFT = 34;
+  const TL = { y: ZY - 12, d: 24, h: 8 };
+  const R = {
+    fwd: [[-122, LY + 20, 40], [160, LY + 20, 40]],
+    cast: (k) => [[W.x, W.y + W.r], [W.x, -205], [lc(k), -205], [lc(k), LY]],
+    lane: (k) => [[HBM.x + HBM.w, lane(k)], [oc(k), lane(k)], [oc(k), OPS.y + OPS.d]],
+    fl: [[HBM.x + HBM.w, lane(0)], [FUSED.x + FUSED.w / 2, lane(0)], [FUSED.x + FUSED.w / 2, FUSED.y + FUSED.d]],
+  };
+
+  const FP32 = { policy: 'float32', kern: 4, thr: '1× (기준)', amp: 0, out: 0 };
+  const MIX = { policy: 'mixed_float16', kern: 4, thr: '약 2.5×', amp: 1, out: 0 };
+  const SAFE = { ...MIX, out: 1 };
+  const A = ['layers', 'lnk'];
+  const AW = [...A, 'w', 'castL'];
+  const XB = [...A, 'hbm'];
+  const CASTS = ['c1', 'c2', 'c3'];
+  const LANES = ['ln0', 'ln1', 'ln2', 'ln3'];
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'TensorFlow', topicId: 'tensorflow', part: 'Part Ⅳ. 데이터와 규모', id: 'IV-2-2', kick: 'Part Ⅳ. 데이터와 규모 · 챕터 4 / 4',
+      title: '혼합 정밀도·XLA', sub: '값을 작게 만들고 연산을 합치면 같은 GPU에서 얼마나 더 빨라질까.',
+      chips: ['중급'], back: '../index.html', old: '../part4/IV-2-2.html', next: './V-1-1.html',
+    },
+    hud: [
+      { k: 'policy', label: '정밀도 정책', tone: (v) => (v === 'mixed_float16' ? 'good' : '') },
+      { k: 'kern', label: '커널 호출 · relu(x·w+b)·s', fmt: 'int', tone: (v) => (v >= 3.5 ? 'bad' : v <= 1.5 ? 'good' : '') },
+      { k: 'thr', label: '학습 처리량 (예시)' },
+    ],
+    init: FP32,
+    viewBox: [-390, -235, 880, 421],
+    boardPos: 'br',
+    legend: [['#c2d5f7', 'float32'], ['#a3e1d5', 'float16'], ['#f8b46a', '기울기'], ['#f8bdbd', '사라짐 · 낭비']],
+    code: CODE,
+    learn: [['mixed_float16: 연산 fp16 · 변수 fp32', 1], ['출력층 float32와 손실 스케일링', 3], ['XLA로 작은 커널 합치기', 6], ['워밍업을 뺀 측정과 쌓는 순서', 9]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // 바닥 길
+      const lnk = node('lnk', el('g', { class: 'n' }, L.link));
+      link(lnk, [[LAYERS[0][1] + LAYERS[0][2], LY + 20], [LAYERS[4][1], LY + 20]]);
+      const castL = node('castL', el('g', { class: 'n' }, L.link));
+      [1, 2, 3].forEach((k) => link(castL, R.cast(k)));
+      const lanes = node('lanes', el('g', { class: 'n' }, L.link));
+      OPS.xs.forEach((_, k) => link(lanes, R.lane(k)));
+      const lane1 = node('lane1', el('g', { class: 'n' }, L.link));
+      link(lane1, R.fl);
+
+      spot('layers', [0, LY + LD / 2], 150); spot('w', [W.x, W.y], 36); spot('out', [lc(4), LY + LD / 2], 40);
+      spot('hbm', [HBM.x + HBM.w / 2, HBM.y + HBM.d / 2], 60); spot('ops', [-11, ZY], 120); spot('grads', [-6, ZY], 130); spot('tl', [0, ZY], 150);
+
+      // 모델의 층 다섯 개
+      const layers = node('layers', el('g', { class: 'n' }, L.node));
+      const lay = LAYERS.map(([name, x, w, kind]) => {
+        const g = box(layers, { x, y: LY, w, d: LD, h: kind === 'in' ? 20 : H32, tone: kind === 'in' ? 'user' : 'app' });
+        faceText(layers, { at: [x + 4, LY + LD, 4], text: name, size: 10, fit: w - 8 });
+        return { g, kind, tone: kind === 'in' ? 'user' : 'app' };
+      });
+
+      // 마스터 가중치 (float32)
+      const w = node('w', el('g', { class: 'n' }, L.node));
+      cyl(w, { ...W, tone: 'app', bands: [0.5] });
+      label(w, { at: [W.x, W.y + W.r, 0], text: 'W', cls: 'mono', dy: -12, size: 13 });
+
+      // XLA 마당: HBM, 작은 연산 커널 4개, 합친 커널 1개
+      const hbm = node('hbm', el('g', { class: 'n' }, L.node));
+      box(hbm, { ...HBM, tone: 'db' });
+      faceText(hbm, { at: [HBM.x + 6, HBM.y + HBM.d, 16], text: 'HBM', size: 13, fit: HBM.w - 12 });
+      const ops = node('ops', el('g', { class: 'n' }, L.node));
+      OPS.xs.forEach((x, k) => {
+        box(ops, { x, y: OPS.y, w: OPS.w, d: OPS.d, h: OPS.h, tone: 'app' });
+        faceText(ops, { at: [x + 4, OPS.y + OPS.d, 6], text: OPS.names[k], size: 11, fit: OPS.w - 8 });
+      });
+      const fused = node('fused', el('g', { class: 'n' }, L.node));
+      box(fused, { ...FUSED, tone: 'cache' });
+      faceText(fused, { at: [FUSED.x + 8, FUSED.y + FUSED.d, 6], text: 'fused_kernel(x, w, b, s)', size: 11, fit: FUSED.w - 16 });
+
+      // 기울기 마당: float16 하한 판과 기울기 조각
+      const plate = node('plate', el('g', { class: 'n' }, L.node));
+      box(plate, { x: PLATE.x, y: PLATE.y, w: PLATE.w, d: PLATE.d, h: 1, z: PLATE.z, dash: true });
+      const gm = mover(L.node);
+      node('grads', gm.outer);
+      const cubes = [];
+      for (let i = 0; i < 8; i++) cubes.push(box(gm, { x: PLATE.x + 12 + i * 28, y: ZY - 6, w: 12, d: 12, h: 4 + (i % 3) * 3, tone: GRAD }));
+
+      // 측정 타임라인: 워밍업 / 재컴파일
+      const tile = (par, x, w, tone) => box(par, { x, y: TL.y, w, d: TL.d, h: TL.h, tone, noShadow: true });
+      const tlW = node('tlW', el('g', { class: 'n' }, L.node));
+      tile(tlW, -160, 100, 'bad');
+      for (let i = 0; i < 8; i++) tile(tlW, -50 + i * 20, 14, 'ok');
+      const tlR = node('tlR', el('g', { class: 'n' }, L.node));
+      tile(tlR, -160, 100, 'bad');
+      [-50, -30].forEach((x) => tile(tlR, x, 14, 'ok'));
+      tile(tlR, -10, 56, 'bad');
+      [56, 76].forEach((x) => tile(tlR, x, 14, 'ok'));
+      tile(tlR, 96, 56, 'bad');
+
+      // 꼬리표
+      const top = (k, z) => [lc(k), LY, z == null ? H32 : z];
+      tag('fp32all', { at: top(2), text: '모든 층 float32', dx: 30, dy: -60, tone: 'mono' });
+      tag('cc', { at: [lc(0), LY + LD, 0], text: 'compute capability ≥ 7.0 → 텐서코어', dx: -60, dy: 50 });
+      tag('c16', { at: top(2, H16), text: 'compute_dtype = float16', dx: -30, dy: -60, tone: 'brand mono' });
+      tag('v32', { at: [W.x + W.r, W.y, W.h], text: 'variable_dtype = float32', dx: 90, dy: -20, tone: 'mono' });
+      tag('master', { at: [W.x + W.r, W.y, W.h], text: '마스터 가중치는 float32', dx: 90, dy: -20, tone: 'brand' });
+      tag('round', { at: [lc(1), LY + LD, 0], text: 'float16: 1 + 0.0001 = 1', dx: -50, dy: 50, tone: 'bad mono' });
+      tag('logits', { at: [lc(3), LY + LD, 0], text: 'logits는 float16', dx: -40, dy: 56, tone: 'mono' });
+      tag('out32', { at: [lc(4), LY, H32], text: 'dtype="float32"', dx: 70, dy: -40, tone: 'brand mono' });
+      tag('floor', { at: [PLATE.x, PLATE.y + PLATE.d / 2, PLATE.z], text: 'float16 하한 ≈ 6×10⁻⁸', dx: -40, dy: -60, tone: 'mono' });
+      tag('under', { at: [PLATE.x + 18, ZY + 6, 4], text: '하한 아래 → 0', dx: -70, dy: 50, tone: 'bad', hand: true });
+      tag('scale', { at: [PLATE.x + PLATE.w, ZY, PLATE.z + LIFT], text: 'loss × 2¹⁵', dx: 80, dy: -40, tone: 'brand mono' });
+      tag('sl', { at: [PLATE.x + PLATE.w, ZY, PLATE.z + LIFT], text: 'opt.scale_loss(loss)', dx: 80, dy: -40, tone: 'brand mono' });
+      tag('apply', { at: [PLATE.x + 18, ZY + 6, PLATE.z + LIFT], text: 'apply_gradients가 ÷ 스케일', dx: -70, dy: 60, tone: 'mono' });
+      tag('k4', { at: [oc(0), OPS.y, OPS.h], text: '커널 4번', dx: -20, dy: -70, tone: 'bad' });
+      tag('hbm', { at: [HBM.x + HBM.w / 2, HBM.y + HBM.d, HBM.h / 2], text: 'HBM 왕복 × 4', dx: 0, dy: 60, tone: 'bad' });
+      tag('jit', { at: [FUSED.x + 20, FUSED.y, FUSED.h], text: 'jit_compile=True', dx: -20, dy: -70, tone: 'brand mono' });
+      tag('auto', { at: [FUSED.x + FUSED.w / 2, FUSED.y + FUSED.d, 0], text: 'Keras 3 기본값 "auto"', dx: 40, dy: 56, tone: 'mono' });
+      tag('k1', { at: [FUSED.x + 20, FUSED.y, FUSED.h], text: '커널 1번 · 중간값은 레지스터', dx: -20, dy: -70, tone: 'brand' });
+      tag('indep', { at: top(3, H16), text: 'AMP와 XLA는 서로 독립', dx: 40, dy: -60, tone: 'brand' });
+      tag('warm', { at: [-110, TL.y + TL.d, TL.h], text: 'warmup: trace · 컴파일 → 버림', dx: -40, dy: 56, tone: 'bad' });
+      tag('meas', { at: [0, TL.y, TL.h], text: 'measure: 100스텝 평균', dx: -10, dy: -64, tone: 'brand' });
+      tag('recomp', { at: [18, TL.y, TL.h], text: '새 shape → 재컴파일', dx: -10, dy: -64, tone: 'bad' });
+      tag('pad', { at: [-110, TL.y + TL.d, TL.h], text: 'padded_batch로 shape 고정', dx: -40, dy: 56, tone: 'brand mono' });
+      tag('order', { at: top(0, 20), text: 'tf.data → XLA → AMP → 분산', dx: -90, dy: -36, tone: 'brand' });
+      tag('check', { at: [FUSED.x + FUSED.w / 2, FUSED.y + FUSED.d, 0], text: '손실 곡선이 float32와 같은가', dx: -60, dy: 50 });
+
+      // 흐름
+      Object.assign(FLOW, {
+        fwd: { path: R.fwd, rate: 1.1, speed: 120, tone: 'user', size: 8, front: true },
+        fl: { path: R.fl, rate: 1, speed: 110, tone: 'db', size: 8, back: true, backTone: 'ok' },
+      });
+      [1, 2, 3].forEach((k) => { FLOW['c' + k] = { path: R.cast(k), rate: 0.6, speed: 90, tone: 'app', size: 7 }; });
+      OPS.xs.forEach((_, k) => { FLOW['ln' + k] = { path: R.lane(k), rate: 0.7, speed: 110, tone: 'db', size: 8, back: true, backTone: 'bad' }; });
+
+      let last = '';
+      return {
+        enter(step) {
+          const my = step.my || {};
+          gm.to(0, 0, my.lift ? LIFT : 0);
+          ISO.quiet(() => cubes.forEach((c) => paint(c, GRAD)));
+        },
+        draw(v) {
+          const key = [];
+          lay.forEach((l, k) => {
+            if (l.kind === 'in') return;
+            const t = l.kind === 'out' ? v.amp * (1 - v.out) : v.amp;
+            const h = H32 - (H32 - H16) * t;
+            if (Math.abs(l.g._box.h - h) > 0.2) reshape(l.g, { h });
+            key.push(t > 0.5 ? 1 : 0);
+          });
+          const s = key.join('');
+          if (s !== last) {
+            last = s;
+            ISO.quiet(() => lay.filter((l) => l.kind !== 'in').forEach((l, i) => paint(l.g, key[i] ? 'cache' : 'app')));
+          }
+        },
+        cubes, gm,
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: 'float32 기준', title: '모든 층이 float32로 돈다',
+        body: ['지금까지의 모델은 모든 층이 float32입니다. 값 하나가 4바이트라 활성값이 메모리를 많이 차지합니다. 최근 NVIDIA GPU의 <b>텐서코어</b>는 16비트 행렬곱을 훨씬 빠르게 처리하는데, float32로는 그 속도를 다 쓰지 못합니다.', '텐서코어는 compute capability 7.0 이상(Volta 이후)에 있습니다. 그래서 장비부터 확인합니다. 텐서코어가 없는 GPU나 CPU에서는 형변환 비용만 늘어 오히려 느려질 수 있습니다.'],
+        code: [F1, 22, 28, [25, 26, 27, 28]],
+        v: FP32, hudOff: ['kern'], show: A, tags: ['fp32all', 'cc'], spot: 'layers', flows: ['fwd'],
+        board: { h: '값 하나의 크기', rows: [['dtype', '바이트'], ['float32', '4'], ['float16', '2']], head: true } },
+      { g: '해법', nm: 'mixed_float16', title: '정책 한 줄로 연산을 float16으로 내린다',
+        body: ['mixed_precision.set_global_policy("<b>mixed_float16</b>") 한 줄이면 이후 만드는 층이 모두 이 정책을 따릅니다. 정책은 이름 하나가 아니라 dtype 두 개를 품습니다.', 'compute_dtype은 float16이라 연산과 활성값이 16비트가 됩니다. variable_dtype은 float32라 가중치는 32비트로 남습니다. 텐서코어 GPU에서는 메모리가 줄고 처리량이 크게 오릅니다. 아래 숫자는 모델마다 다른 예시입니다.'],
+        call: ['주의', '정책은 이후에 만드는 층에만 적용됩니다. 모델보다 먼저 켭니다.'],
+        code: [F1, 9, 16, [11, 15, 16]],
+        v: MIX, hudOff: ['kern'], show: AW, tags: ['c16', 'v32'], spot: 'layers', flows: ['fwd'],
+        board: { h: 'float32 → mixed_float16 (예시)', rows: [['', 'float32', 'mixed_float16'], ['메모리', '100%', '55%'], ['처리량', '1×', '2.5×']], head: true } },
+      { g: '원리', nm: '왜 나누나', title: '가중치는 float32로 지킨다',
+        body: ['가중치까지 float16이면 작은 갱신이 반올림으로 사라집니다. float16은 1 근처 간격이 약 0.001이라, 1에 0.0001을 더해도 그대로 1입니다.', '그래서 <b>마스터 가중치</b>는 float32로 두고, 층이 연산할 때만 float16으로 바꿔 씁니다. 갱신은 float32 가중치에 하므로 작은 변화도 쌓입니다.'],
+        code: [F1, 18, 20, [19, 20]],
+        v: MIX, hudOff: ['kern'], show: AW, tags: ['master', 'round'], spot: 'w', flows: ['fwd', ...CASTS],
+        board: { h: '1 + 0.0001', rows: [['dtype', '결과'], ['float16', '<span class="bad">1</span>'], ['float32', '<span class="ok">1.0001</span>']], head: true } },
+      { g: '주의', nm: '출력층 float32', title: '출력층만은 float32로 올린다',
+        body: ['softmax와 손실은 수치에 예민합니다. float16으로 계산하면 확률이 뭉개지거나 NaN이 나기 쉽습니다. 그래서 마지막 Activation에 <b>dtype="float32"</b>를 줍니다.', '은닉층은 float16으로 빠르게 돌고, 출력만 float32로 계산합니다. 출력층 하나뿐이라 속도 손해는 거의 없습니다.'],
+        code: [F2, 10, 17, [14, 16]],
+        v: SAFE, hudOff: ['kern'], show: AW, tags: ['logits', 'out32'], spot: 'out', flows: ['fwd', ...CASTS],
+        board: { h: '층마다 연산 dtype', rows: [['층', '연산'], ['Conv2D · Pool · Dense', 'float16'], ['Activation(softmax)', '<span class="ok">float32</span>']], head: true } },
+      { g: '원리', nm: '손실 스케일링', title: '작은 기울기가 0이 되지 않게 손실을 키운다',
+        body: ['float16이 나타낼 수 있는 가장 작은 양수는 약 6×10⁻⁸입니다. 기울기가 이보다 작으면 0이 되어 학습 신호가 사라집니다. 이것이 언더플로입니다.', '<b>손실 스케일링</b>은 손실에 큰 수(처음 2¹⁵)를 곱해 기울기를 표현 범위 안으로 올리고, 갱신 직전에 다시 나눕니다. fit()을 쓰면 compile이 옵티마이저를 LossScaleOptimizer로 알아서 감쌉니다.'],
+        call: ['핵심', 'fit() 경로는 출력층 float32만 챙기면 손실 스케일링은 자동입니다.'],
+        code: [F2, 19, 22, [20, 22]],
+        v: SAFE, hudOff: ['kern'], show: [...A, 'plate', 'grads'], tags: ['floor', 'under'], spot: 'grads', flows: [],
+        board: { h: '기울기 1×10⁻⁸ 하나', rows: [['', 'float16에 담으면'], ['그대로', '<span class="bad">0</span>'], ['× 2¹⁵ (≈ 3.3×10⁻⁴)', '<span class="ok">남는다</span>']], head: true },
+        run: async (api) => {
+          const cs = api.scene.cubes;
+          await api.wait(900);
+          if (!api.alive()) return;
+          cs.forEach((c) => { ISO.paint(c, 'bad'); api.burst(c._at); });
+          await api.wait(1800);
+          if (!api.alive()) return;
+          cs.forEach((c) => ISO.paint(c, GRAD));
+          api.hide('under');
+          await api.slide(api.scene.gm, [0, 0, LIFT], 900);
+          if (!api.alive()) return;
+          api.show('scale');
+        } },
+      { g: '해법', nm: '커스텀 루프', title: '커스텀 루프는 scale_loss 한 줄을 넣는다',
+        body: ['GradientTape 루프에서는 옵티마이저를 LossScaleOptimizer로 직접 감쌉니다. 테이프 안에서 <b>opt.scale_loss(loss)</b>로 손실을 키우고, 그 값으로 기울기를 구합니다.', '원본의 get_scaled_loss와 get_unscaled_gradients는 Keras 2 이름이라 Keras 3에는 없어서 고쳤습니다. Keras 3에서는 apply_gradients가 스케일을 나눠 되돌립니다. 기울기에 inf나 NaN이 있으면 그 스텝을 건너뛰고 스케일을 반으로 줄이며, 2000스텝 동안 문제가 없으면 두 배로 키웁니다.'],
+        code: [F2, 24, 39, [25, 33, 36, 37]],
+        v: SAFE, hudOff: ['kern'], show: [...A, 'plate', 'grads'], tags: ['sl', 'apply'], spot: 'grads', flows: [],
+        my: { lift: true },
+        board: { h: 'LossScaleOptimizer의 스케일', rows: [['상황', '스케일'], ['처음', '2¹⁵ = 32768'], ['inf · NaN 기울기', '÷ 2 · 스텝 건너뜀'], ['2000스텝 무사', '× 2']], head: true } },
+      { g: '문제', nm: '커널 4번', title: '작은 연산마다 커널을 따로 부른다',
+        body: ['이번에는 정밀도가 아니라 연산 횟수를 봅니다. y = relu(x·w + b)·s는 mul, add, relu, mul 네 연산입니다. 합치지 않으면 GPU 커널을 <b>네 번</b> 부릅니다.', '커널마다 GPU 메모리(HBM)에서 값을 읽고 결과를 다시 씁니다. 중간값이 매번 HBM을 오갑니다. 이런 작은 연산에서는 계산보다 메모리 왕복이 시간을 더 먹는 경우가 많습니다.'],
+        code: [F3, 25, 28, [26, 27]],
+        v: SAFE, hudOff: ['thr'], show: [...XB, 'ops', 'lanes'], tags: ['k4', 'hbm'], spot: 'ops', flows: LANES,
+        board: { h: '커널 하나마다', rows: [['연산', 'HBM'], ['mul', '<span class="bad">읽기 · 쓰기</span>'], ['add', '<span class="bad">읽기 · 쓰기</span>'], ['relu', '<span class="bad">읽기 · 쓰기</span>'], ['mul', '<span class="bad">읽기 · 쓰기</span>']], head: true } },
+      { g: '해법', nm: 'jit_compile', title: 'XLA가 네 연산을 커널 하나로 합친다',
+        body: ['XLA는 연산 그래프를 컴파일하며 이어지는 작은 연산을 <b>융합 커널</b> 하나로 묶습니다. 중간값은 HBM에 내려가지 않고 레지스터에 머뭅니다.', 'fit 경로는 compile(jit_compile=True), 커스텀 루프는 @tf.function(jit_compile=True)입니다. Keras 3의 compile은 기본값이 "auto"라서 모델이 지원하면 이미 XLA로 컴파일합니다. True는 그것을 분명히 적는 것입니다.'],
+        call: ['핵심', '융합 범위는 컴파일한 함수입니다. 학습 스텝 전체를 감싸야 합칠 거리가 많습니다.'],
+        code: [F3, 7, 23, [11, 15]],
+        v: SAFE, hudOff: ['thr'], show: [...XB, 'ops', 'lanes'], tags: ['jit', 'auto'], spot: 'ops', flows: LANES,
+        run: async (api) => {
+          await api.wait(1400);
+          if (!api.alive()) return;
+          LANES.forEach((id) => api.flow(id, false));
+          api.node('ops', false); api.node('lanes', false);
+          await api.wait(350);
+          if (!api.alive()) return;
+          api.node('fused', true); api.node('lane1', true);
+          api.burst([FUSED.x + FUSED.w / 2, ZY, FUSED.h]);
+          api.flow('fl');
+          api.set({ kern: 1 }, 700);
+        },
+        board: { h: '켜는 두 방법', rows: [['경로', '코드'], ['fit()', 'compile(jit_compile=True)'], ['커스텀 루프', '@tf.function(jit_compile=True)']], head: true } },
+      { g: '결과', nm: 'AMP × XLA', title: 'AMP와 XLA는 서로 독립이다',
+        body: ['tf.function이 파이썬을 그래프로 바꾸는 1차 최적화라면, XLA는 그 그래프를 한 번 더 융합하는 2차 최적화입니다.', 'AMP는 값 하나를 작게 만들고, XLA는 커널 호출과 메모리 왕복을 줄입니다. 건드리는 곳이 달라서 함께 켜면 이득이 <b>대체로 곱해집니다</b>. 실제 배율은 모델과 GPU마다 다르니 직접 재 봐야 합니다.'],
+        code: [F3, 30, 31, [30, 31]],
+        v: { ...SAFE, kern: 1 }, hudOff: ['thr'], show: [...XB, 'fused', 'lane1'], tags: ['indep', 'k1'], spot: null, flows: ['fl', 'fwd'],
+        board: { h: '줄이는 것이 다르다', rows: [['최적화', '줄이는 것'], ['AMP', '값 하나의 크기 (4 → 2바이트)'], ['XLA', '커널 호출 · HBM 왕복']], head: true } },
+      { g: '주의', nm: '워밍업', title: '첫 스텝들은 재지 않는다',
+        body: ['"켰더니 느려졌다"는 대개 측정 실수입니다. 첫 호출에서 tf.function은 그래프를 추적(trace)하고 XLA는 컴파일합니다. 이 시간이 평균에 섞이면 XLA는 늘 느려 보입니다.', '그래서 <b>warmup</b> 스텝은 버리고, 그 뒤 수십~수백 스텝을 perf_counter로 한 구간으로 잽니다. 결과는 ms/step으로 바꿔 float32 기준과 배율로 비교합니다.'],
+        call: ['주의', '스텝 하나를 time.time()으로 재는 것은 거의 의미가 없습니다.'],
+        code: [F4, 7, 21, [11, 16, 17, 20]],
+        v: { ...SAFE, kern: 1 }, hudOff: ['thr'], show: [...A, 'tlW'], tags: ['warm', 'meas'], spot: 'tl', flows: [],
+        board: { h: 'benchmark(warmup=10, measure=100)', rows: [['구간', '하는 일'], ['warmup 10스텝', 'trace · 컴파일 → 버림'], ['measure 100스텝', '평균 ms/step']], head: true } },
+      { g: '주의', nm: '재컴파일', title: '입력 shape가 바뀌면 다시 컴파일한다',
+        body: ['XLA는 입력 shape마다 따로 컴파일합니다. 길이가 제각각인 시퀀스를 그대로 넣으면 새 shape가 올 때마다 다시 컴파일해 이득을 다 잡아먹습니다. <b>padded_batch</b>로 shape를 고정합니다.', '몇 스텝만 도는 짧은 실험은 컴파일 비용을 뽑지 못합니다. NaN이나 shape 오류를 쫓을 때는 jit_compile=False로 잠시 끕니다. 융합된 커널 안에서는 어느 연산이 터졌는지 보이지 않습니다. AMP로 남은 메모리는 배치를 키워 처리량으로 바꿉니다.'],
+        code: [F4, 23, 30, [23, 24, 27, 30]],
+        v: { ...SAFE, kern: 1 }, hudOff: ['thr'], show: [...A, 'tlR'], tags: ['recomp', 'pad'], spot: 'tl', flows: [],
+        board: { h: '함정과 대처', rows: [['함정', '대처'], ['가변 shape', 'padded_batch로 고정'], ['짧은 실험', 'XLA를 굳이 켜지 않음'], ['디버깅', 'jit_compile=False']], head: true } },
+      { g: '정리', nm: '최적화 스택', title: '입력부터 분산까지 순서대로 쌓는다',
+        body: ['① tf.data로 GPU가 데이터를 굶지 않게 하고, ② XLA로 계산을 합치고, ③ mixed_float16으로 텐서코어를 쓰고, ④ MirroredStrategy로 여러 GPU에 펼칩니다. 입력이 병목이면 나머지는 헛수고라 순서가 중요합니다.', '켜기 전에 프로파일러로 병목이 입력인지 계산인지 봅니다. 켠 뒤에는 손실 곡선이 float32 기준과 같은지 확인합니다. 다음 Part Ⅴ에서는 이렇게 학습한 모델을 <b>저장하고 배포</b>합니다.'],
+        call: ['정리', '입력은 tf.data, 계산은 XLA와 AMP, 규모는 분산. 병목을 재고 하나씩 켭니다.'],
+        code: [F5, 9, 33, [10, 13, 17, 26]],
+        v: { ...SAFE, kern: 1 }, hudOff: ['thr'], show: [...XB, 'fused', 'lane1'], tags: ['order', 'check'], spot: 'layers', flows: ['fwd', 'fl'],
+        board: { h: '쌓는 순서', rows: [['순서', '층', '이 Part'], ['①', 'tf.data', 'IV-1-1'], ['②', 'XLA', 'IV-2-2'], ['③', 'AMP', 'IV-2-2'], ['④', '분산', 'IV-2-1']], head: true } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

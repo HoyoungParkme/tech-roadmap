@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>디버깅 실전 — shape·NaN·OOM 처방전 · PyTorch</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* PyTorch V-2-2. 디버깅 실전 — shape·NaN·OOM 처방전 */
+(() => {
+  const { el, box, link, reshape, paint, dashed } = ISO;
+
+  // 기존 챕터의 코드 (pytorch/part5/V-2-2.html 에서 그대로)
+  // 고친 줄: (3/5) 32 — checkpoint 는 use_reentrant 를 명시해 넘기라고 문서가 요구한다 (권장값 False)
+  //          (4/5) 13 — CUDA 에서 use_deterministic_algorithms(True) 는 CUBLAS_WORKSPACE_CONFIG 환경 변수가 없으면
+  //                     cuBLAS 연산에서 RuntimeError 를 낸다 (원래 주석 "일부 연산은 결정 버전이 없다"는 본문으로 옮김)
+  //          (4/5) 27 — CUDA_LAUNCH_BLOCKING 은 CUDA 를 처음 쓰기 전에 정해야 먹는다
+  const CODE = {
+    'debug_playbook.py (1/5)': ['"""','debug_playbook.py — PyTorch 3대 사망 원인 처방전','1호: shape mismatch — 에러 메시지의 두 숫자를 먼저 읽어라.','"""','import torch','import torch.nn as nn','','# ── 대표 에러 재현: CNN feature 를 잘못 계산한 Linear ──','class Net(nn.Module):','    def __init__(self):','        super().__init__()','        self.conv = nn.Conv2d(3, 16, 3)   # 28x28 -> 26x26','        self.pool = nn.MaxPool2d(2)        # 26 -> 13, 채널 16','        # 진짜 flatten 크기 = 16 * 13 * 13 = 2704','        self.fc = nn.Linear(500, 10)       # 500 은 틀린 값!','','    def forward(self, x):','        x = self.pool(torch.relu(self.conv(x)))','        # 방어선 1) 의심 구간에서 shape 를 소리내어 확인','        print("after pool:", x.shape)  # [32, 16, 13, 13]','        x = x.flatten(1)               # [32, 2704]','        # 방어선 2) Linear 입력 차원을 assert 로 못박는다','        assert x.shape[1] == self.fc.in_features, (','            f"flatten={x.shape[1]} != fc.in={self.fc.in_features}")','        return self.fc(x)','','x = torch.randn(32, 3, 28, 28)','try:','    Net()(x)','except AssertionError as e:','    print("잡았다:", e)   # flatten=2704 != fc.in=500','','# 처방: nn.Linear(16*13*13, 10) 또는 nn.LazyLinear(10) 사용','# LazyLinear 는 첫 forward 때 입력 크기를 스스로 추론한다.'],
+    'debug_playbook.py (2/5)': ['"""','debug_playbook.py — 2호: NaN loss 수색 루틴','발생 확률 순으로: lr → log/÷0 → fp16 → 데이터.','"""','import torch','import torch.nn as nn','','# 0) 어디서 처음 NaN 이 나오는지부터 특정한다','def assert_finite(name, t):','    if not torch.isfinite(t).all():','        raise RuntimeError(f"NaN/Inf 발견: {name}")','','# 1) 발생 연산 자체를 추적: anomaly detection (버그 잡을 때만!)','torch.autograd.set_detect_anomaly(True)','','# 2) 수학적 정의역 위반 — log(0) 을 eps 로 막는다','eps = 1e-8','p = torch.tensor([0.0, 1.0])','bad  = (p * torch.log(p)).sum()          # 0 × log(0) = 0 × -inf → nan','safe = (p * torch.log(p + eps)).sum()    # 유한 (안정)','# 분류 손실은 직접 log 대신 BCEWithLogitsLoss 를 써라 (안정판)','','# 3) 학습 루프의 표준 방어: clip + NaN 조기 차단','def train_step(model, x, y, opt, loss_fn):','    opt.zero_grad()','    out = model(x)','    loss = loss_fn(out, y)','    assert_finite("loss", loss)          # 번지기 전에 잡는다','    loss.backward()','    # lr 과대로 인한 gradient 폭발을 잘라낸다 (1순위 처방)','    nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)','    opt.step()','    return loss.item()','','# 처방 요약: lr 을 1/10 로 → eps/안정손실 → AMP 는 GradScaler 동반'],
+    'debug_playbook.py (3/5)': ['"""','debug_playbook.py — 3호: CUDA OOM 단계별 처방','배치↓ → AMP → accumulation → checkpoint 순으로 시도.','"""','import torch','from torch.amp import autocast, GradScaler   # torch.cuda.amp 는 deprecated','','# ── 흔한 누수: loss 를 그래프째 리스트에 쌓는다 ──','losses = []','# losses.append(loss)          # ❌ 그래프 통째로 살아남음 → OOM','# losses.append(loss.item())   # ✅ 스칼라만 떼어 담는다','','# ── 처방 2: AMP — activation 을 fp16 으로 절반 절약 ──','scaler = GradScaler("cuda")','','# ── 처방 3: gradient accumulation ──','#   작은 배치 4번 = 큰 배치 1번 효과 (메모리는 작은 배치만큼)','ACCUM = 4','def train_epoch(model, loader, opt, loss_fn):','    for i, (x, y) in enumerate(loader):','        with autocast("cuda"):           # fp16 자동','            loss = loss_fn(model(x), y) / ACCUM','        scaler.scale(loss).backward()','        if (i + 1) % ACCUM == 0:','            scaler.step(opt)             # fp16 오버플로 안전 처리','            scaler.update()','            opt.zero_grad()','','# ── 처방 4(최후): gradient checkpointing ──','#   activation 을 저장 대신 backward 때 재계산 (메모리↔시간 교환)','from torch.utils.checkpoint import checkpoint','# out = checkpoint(heavy_block, x, use_reentrant=False)  # 저장 안 하고 다시 계산','','# 진단 도구: 지금 얼마나 쓰는지 눈으로 본다','# print(torch.cuda.memory_summary())'],
+    'debug_playbook.py (4/5)': ['"""','debug_playbook.py — 재현과 격리: 버그 사냥의 기본기','seed 고정 → 최소 재현 → 이진 탐색 → CPU 강하.','"""','import os, torch','import torch.nn as nn','','# 1) 완전 재현 — seed + deterministic 까지 켜야 진짜 고정','def fix_seed(seed=42):','    torch.manual_seed(seed)','    torch.cuda.manual_seed_all(seed)','    torch.use_deterministic_algorithms(True)  # cuDNN 비결정 차단','    # CUDA 면 CUBLAS_WORKSPACE_CONFIG=:4096:8 도 필요 (없으면 cuBLAS 에러)','','# 2) 층마다 검사해 NaN 이 처음 생기는 층을 찾는다 (층이 많으면 절반씩)','def find_bad_layer(layers, x):','    for i, layer in enumerate(layers):','        x = layer(x)','        if not torch.isfinite(x).all():','            return i          # 이 층 출력에서 NaN/Inf 첫 등장','    return -1','net = [nn.Linear(8, 8) for _ in range(10)]','net[6].bias.data[0] = float("nan")   # 일부러 심은 버그','print("범인 층:", find_bad_layer(net, torch.randn(4, 8)))','','# 3) CUDA 비동기 함정 — 동기 실행으로 진짜 위치를 본다','os.environ["CUDA_LAUNCH_BLOCKING"] = "1"   # CUDA 를 처음 쓰기 전에 (보통 셸에서)','# 그래도 안 보이면 CPU 로 내려 사람이 읽을 메시지를 받는다','model_cpu = nn.Linear(8, 8).cpu()','out = model_cpu(torch.randn(4, 8))   # 에러가 이 줄에서 정확히','','# 최소 재현 원칙: 데이터로더/모델 전체 대신 랜덤 텐서 1개 +','# 의심 레이어 1개로 줄여라 — 버그가 벌거벗는다.'],
+    'debug_playbook.py (5/5)': ['"""','debug_playbook.py — 졸업: 학습 시작 전 종합 안전 점검','3대 처방전을 한 함수로 묶어 매 프로젝트 첫 줄에 둔다.','"""','import torch','import torch.nn as nn','','def preflight_check(model, sample_x, sample_y, loss_fn, device):','    """학습 루프를 돌리기 전, 3대 사망 원인을 한 번에 점검한다."""','    model = model.to(device)','    x, y = sample_x.to(device), sample_y.to(device)','','    # 1호) shape — forward 가 통과하는지, 출력 모양이 맞는지','    out = model(x)','    assert out.shape[0] == x.shape[0], "배치 차원 불일치"','    print("shape OK:", tuple(out.shape))','','    # 2호) NaN — 한 스텝 돌려 loss/grad 가 유한한지','    loss = loss_fn(out, y)','    assert torch.isfinite(loss).all(), "loss 가 이미 NaN/Inf"','    loss.backward()','    g = torch.cat([p.grad.flatten() for p in model.parameters()','                   if p.grad is not None])','    assert torch.isfinite(g).all(), "gradient 에 NaN/Inf"','    print("finite OK — grad_norm:", g.norm().item())','','    # 3호) OOM — 현재 GPU 사용량을 눈으로 확인','    if device == "cuda":','        mb = torch.cuda.max_memory_allocated() / 1e6','        print(f"peak memory: {mb:.0f} MB")','    print("✅ preflight 통과 — 이제 안심하고 학습을 시작한다")','','# 사용: 본 학습 전에 딱 한 번','# preflight_check(model, xb, yb, nn.CrossEntropyLoss(), "cuda")','# ── PyTorch 20장 졸업. 다음 길: dl · tensorflow · mlops ──'],
+  };
+  const F1 = 'debug_playbook.py (1/5)', F2 = 'debug_playbook.py (2/5)', F3 = 'debug_playbook.py (3/5)', F4 = 'debug_playbook.py (4/5)', F5 = 'debug_playbook.py (5/5)';
+
+  // 세계 좌표: 왼쪽 위 shape 작업대 / 가운데 층 10개 / 오른쪽 GPU 메모리 기둥
+  const LX = (i) => -40 + i * 18;                  // 층 i 의 x
+  const MEM = { x: 190, y: -80 };                  // 메모리 칸 하나 = 0.5 GiB, 16칸 = 8 GiB (예시 GPU)
+  const R = {
+    fwd: [[-70, 0, 18], [150, 0, 18]],
+    bwd: [[150, 0, 18], [-70, 0, 18]],
+    toFc: [[-200, 48, 14], [-112, 48, 14]],
+  };
+  const SHAPE = ['fm', 'bar', 'fc', 'slot'];
+  const LAYERS = ['layers', 'lnL'];
+  const MEMN = ['mem'];
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'PyTorch', topicId: 'pytorch', part: 'Part Ⅴ. 프로덕션', id: 'V-2-2', kick: 'Part Ⅴ. 프로덕션 · 챕터 4 / 4',
+      title: '디버깅 실전 — shape·NaN·OOM 처방전', sub: '학습을 멈추게 하는 세 가지 에러를 순서대로 잡는다.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-2-2.html',
+    },
+    hud: [
+      { k: 'sym', label: '증상', fmt: (v) => String(v), tone: (v) => (v === '없음' ? 'good' : v === '—' ? '' : 'bad') },
+      { k: 'loss', label: 'loss (예시)', fmt: (v) => String(v), tone: (v) => (v === 'nan' ? 'bad' : '') },
+      { k: 'mem', label: 'GPU 메모리 (예시)', fmt: (v) => (v > 0 ? v.toFixed(1) + ' / 8 GiB' : '—'), tone: (v) => (v > 8 ? 'bad' : '') },
+      { k: 'rx', label: '처방', fmt: (v) => String(v) },
+    ],
+    init: { sym: '—', loss: '—', mem: 0, rx: '—', fcw: 16, nanAt: 99, spread: -1, scan: -1, w: 0, a: 0, l: 0, grid: 0 },
+    viewBox: [-350, -205, 860, 411],
+    boardPos: 'bl',
+    legend: [['#c2d5f7', '층·모델'], ['#c5e9b7', '정상'], ['#f8bdbd', '에러·NaN'], ['#d9ccf4', '가중치'], ['#fde0a8', 'activation']],
+    code: CODE,
+    learn: [['shape 에러의 두 숫자와 assert', 4], ['NaN 수색 순서와 clip', 7], ['OOM 처방 사다리', 10], ['재현·격리와 preflight 점검', 12]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const lnk = (id, path, cls) => { const g = node(id, el('g', { class: 'n' }, L.link)); link(g, path, cls); return g; };
+      lnk('lnL', R.fwd, 'soft');
+
+      spot('shape', [-160, 48], 80); spot('fc', [-100, 48], 40); spot('bcast', [-190, 30], 60);
+      spot('layers', [LX(4.5), 0], 100); spot('l6', [LX(6) + 4, 0], 30); spot('mem', [MEM.x + 15, MEM.y + 15], 60);
+
+      // ── shape 작업대: feature map → flatten 막대 → fc (받는 칸 = 점선) ──
+      node('fm', box(L.node, { x: -250, y: 30, w: 36, d: 36, h: 36, tone: 'user' }));
+      const bar = node('bar', box(L.node, { x: -200, y: 42, w: 85, d: 12, h: 8, z: 10, tone: 'bad' }));
+      node('fc', box(L.node, { x: -110, y: 26, w: 30, d: 44, h: 36, tone: 'app' }));
+      const slot = node('slot', box(L.node, { x: -128, y: 40, w: 16, d: 16, h: 12, z: 8, tone: 'ok', dash: true }));
+
+      // ── 브로드캐스팅: (N,1) 기둥 + (N,) 줄 → (N,N) 판 ──
+      const bc = node('bcast', el('g', { class: 'n' }, L.node));
+      for (let k = 0; k < 5; k++) box(bc, { x: -250, y: 10 + k * 12, w: 10, d: 10, h: 8, tone: 'user' });
+      for (let k = 0; k < 5; k++) box(bc, { x: -230 + k * 12, y: -10, w: 10, d: 10, h: 8, tone: 'db' });
+      const grid = [];
+      for (let j = 0; j < 5; j++) for (let i = 0; i < 5; i++) { const c = box(bc, { x: -230 + i * 12, y: 10 + j * 12, w: 10, d: 10, h: 6, tone: 'bad', noShadow: true }); c.classList.add('off'); grid.push(c); }
+
+      // ── 층 10개 ──
+      const lg = node('layers', el('g', { class: 'n' }, L.node));
+      const layers = [];
+      for (let i = 0; i < 10; i++) layers.push(box(lg, { x: LX(i), y: -30, w: 8, d: 60, h: 36, tone: 'app' }));
+
+      // ── GPU 메모리 기둥: 16칸 + 용량선 + 요청 상자 ──
+      const mg = node('mem', el('g', { class: 'n' }, L.node));
+      const cells = [];
+      for (let k = 0; k < 16; k++) cells.push(box(mg, { x: MEM.x, y: MEM.y, w: 30, d: 30, h: 7, z: k * 8, tone: 'mute', noShadow: k > 0 }));
+      box(mg, { x: MEM.x - 3, y: MEM.y - 3, w: 36, d: 36, h: 1, z: 128, tone: 'mute', dash: true });
+      const reqBox = node('req', box(L.node, { x: MEM.x, y: MEM.y, w: 30, d: 30, h: 31, z: 112, tone: 'bad', dash: true }));
+
+      // 꼬리표
+      tag('fm', { at: [-232, 48, 36], text: '[32, 16, 13, 13]', dx: -20, dy: -50, tone: 'mono' });
+      tag('flat', { at: [-157, 48, 18], text: 'flatten(1) → 2704', dx: -10, dy: -70, tone: 'mono' });
+      tag('fcin', { at: [-95, 48, 36], text: 'Linear(500, 10)', dx: 70, dy: -40, tone: 'mono' });
+      tag('two', { at: [-120, 48, 18], text: '2704 ≠ 500', dx: 60, dy: 40, hand: true, tone: 'bad' });
+      tag('print', { at: [-232, 48, 36], text: 'print(x.shape)', dx: -20, dy: -50, tone: 'mono' });
+      tag('assert', { at: [-120, 48, 18], text: 'assert flatten == fc.in', dx: 60, dy: 40, tone: 'bad mono' });
+      tag('lazy', { at: [-95, 48, 36], text: 'nn.LazyLinear(10)', dx: 70, dy: -40, tone: 'brand mono' });
+      tag('col', { at: [-245, 34, 8], text: 'pred (N, 1)', dx: -40, dy: 40, tone: 'mono' });
+      tag('row', { at: [-200, -5, 8], text: 'y (N,)', dx: 30, dy: -50, tone: 'mono' });
+      tag('gridT', { at: [-200, 40, 6], text: '→ (N, N) · 에러 없음', dx: 130, dy: 40, hand: true, tone: 'bad' });
+      tag('nan6', { at: [LX(6) + 4, -30, 36], text: '6번 층 · 첫 NaN', dx: -30, dy: -60, tone: 'bad' });
+      tag('spread', { at: [LX(8) + 4, 0, 36], text: '뒤로 모두 번진다', dx: 80, dy: -40, hand: true, tone: 'bad' });
+      tag('lossT', { at: [150, 0, 18], text: 'loss = nan', dx: 60, dy: 40, tone: 'bad mono' });
+      tag('anomaly', { at: [LX(2) + 4, 30, 18], text: 'set_detect_anomaly(True)', dx: -60, dy: 60, tone: 'mono' });
+      tag('logT', { at: [LX(6) + 4, -30, 36], text: '0 × log(0) = nan', dx: -30, dy: -60, tone: 'bad mono' });
+      tag('eps', { at: [LX(8) + 4, 30, 18], text: 'log(p + eps) · BCEWithLogitsLoss', dx: 60, dy: 60, tone: 'brand mono' });
+      tag('clip', { at: [LX(1) + 4, -30, 36], text: 'clip_grad_norm_(max_norm=1.0)', dx: -10, dy: -60, tone: 'brand mono' });
+      tag('finite', { at: [150, 0, 18], text: 'assert_finite("loss")', dx: 60, dy: 40, tone: 'mono' });
+      tag('cap', { at: [MEM.x + 15, MEM.y + 15, 128], text: '8 GiB GPU (예시)', dx: 90, dy: 40 });
+      tag('reqT', { at: [MEM.x + 30, MEM.y + 15, 128], text: '+2.00 GiB 요청', dx: 80, dy: -60, hand: true, tone: 'bad' });
+      tag('leakT', { at: [MEM.x, MEM.y + 30, 60], text: 'losses.append(loss)', dx: -120, dy: -40, tone: 'bad mono' });
+      tag('item', { at: [MEM.x + 30, MEM.y + 30, 30], text: 'losses.append(loss.item())', dx: 70, dy: 40, tone: 'brand mono' });
+      tag('ladder', { at: [MEM.x + 30, MEM.y + 15, 40], text: '배치 ↓ → AMP → 누적 → checkpoint', dx: 60, dy: 60, tone: 'brand' });
+      tag('seed', { at: [LX(0) + 4, -30, 36], text: 'fix_seed(42)', dx: -40, dy: -50, tone: 'mono' });
+      tag('scanT', { at: [LX(6) + 4, -30, 36], text: 'find_bad_layer → 6', dx: 20, dy: -70, hand: true, tone: 'brand' });
+      tag('cpu', { at: [150, 0, 18], text: 'CUDA_LAUNCH_BLOCKING=1 · CPU 로', dx: 40, dy: 50, tone: 'mono' });
+      tag('shapeOK', { at: [-95, 48, 36], text: 'shape OK', dx: 40, dy: -50, tone: 'brand' });
+      tag('finOK', { at: [LX(5) + 4, -30, 36], text: 'finite OK', dx: 20, dy: -60, tone: 'brand' });
+      tag('peak', { at: [MEM.x + 15, MEM.y + 15, 60], text: 'peak memory', dx: 80, dy: -30, tone: 'brand' });
+
+      Object.assign(FLOW, {
+        fwd: { path: R.fwd, rate: 1.4, speed: 150, tone: 'user' },
+        bwdBad: { path: R.bwd, rate: 1.4, speed: 150, tone: 'bad' },
+        bwd: { path: R.bwd, rate: 1.0, speed: 150, tone: 'ok' },
+        toFc: { path: R.toFc, rate: 1.0, speed: 90, tone: 'user' },
+      });
+
+      let kFc = -1, kL = '', kM = '', kG = -1;
+      return {
+        draw(v) {
+          const fw = Math.round(v.fcw);
+          if (fw !== kFc) { reshape(slot, { x: -112 - fw, w: fw }); ISO.quiet(() => paint(bar, fw >= 80 ? 'ok' : 'bad')); kFc = fw; }
+          const sp = Math.round(v.spread), sc = Math.round(v.scan), lk = v.nanAt + '|' + sp + '|' + sc;
+          if (lk !== kL) { ISO.quiet(() => layers.forEach((g, i) => paint(g, i >= v.nanAt && i <= sp ? 'bad' : i <= sc ? 'ok' : 'app'))); kL = lk; }
+          const w = Math.round(v.w), a = Math.round(v.a), l = Math.round(v.l), mk = w + '|' + a + '|' + l;
+          if (mk !== kM) {
+            ISO.quiet(() => cells.forEach((c, k) => {
+              const t = k < w ? 'db' : k < w + a ? 'user' : k < w + a + l ? 'bad' : null;
+              if (t) dashed(c, false, t); else dashed(c, true);
+            }));
+            reshape(reqBox, { z: Math.min(w + a + l, 16) * 8 });
+            kM = mk;
+          }
+          const gc = Math.round(v.grid);
+          if (gc !== kG) { grid.forEach((c, k) => c.classList.toggle('off', k >= gc)); kG = gc; }
+        },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: 'shape 에러', title: '에러 메시지의 두 숫자가 범인이다',
+        body: ['PyTorch를 처음 돌릴 때 가장 자주 만나는 벽이 shape mismatch입니다. CNN을 거친 feature map을 flatten해서 Linear에 넣을 때 입력 크기를 잘못 계산하면 터집니다.', '이 Net은 flatten 결과가 16×13×13 = 2704인데 fc는 500을 받도록 만들었습니다. 에러 메시지에는 <b>(32x2704 and 500x10)</b>이 찍힙니다. 앞 행렬의 열 2704와 뒤 행렬의 행 500이 맞지 않는다는 뜻입니다.'],
+        code: [F1, 8, 15, [12, 13, 14, 15]],
+        v: { sym: 'shape', loss: '—', fcw: 16 },
+        show: [...SHAPE], tags: ['fm', 'flat', 'fcin', 'two'], spot: 'shape', flows: ['toFc'],
+        board: { h: 'RuntimeError', l: 'mat1 and mat2 shapes cannot be\nmultiplied (<span class="bad">32x2704</span> and <span class="bad">500x10</span>)' } },
+      { g: '해법', nm: 'print·assert', title: 'shape가 스스로 말하게 만든다',
+        body: ['shape는 눈에 보이지 않습니다. 의심 구간마다 <b>print(x.shape)</b>로 소리 내어 확인하고, Linear에 들어가기 직전에 assert로 입력 크기를 못 박습니다.', 'assert가 있으면 행렬 곱까지 가지 않고 "flatten=2704 != fc.in=500"이라는, 사람이 바로 읽을 수 있는 메시지로 멈춥니다.'],
+        code: [F1, 17, 31, [20, 23, 24, 31]],
+        v: { sym: 'shape', loss: '—', fcw: 16 },
+        show: [...SHAPE], tags: ['print', 'assert'], spot: 'fc', flows: ['toFc'],
+        board: { h: '출력', l: 'after pool: torch.Size([32, 16, 13, 13])\n잡았다: <span class="bad">flatten=2704 != fc.in=500</span>' },
+        run: async (api) => { await api.wait(900); if (!api.alive()) return; api.burst([-112, 48, 20], 'warn'); } },
+      { g: '해법', nm: 'LazyLinear', title: '받는 쪽을 실제 크기에 맞춘다',
+        body: ['처방은 둘입니다. fc를 nn.Linear(16*13*13, 10)으로 고치거나, <b>nn.LazyLinear(10)</b>을 씁니다. LazyLinear는 첫 forward 때 들어온 입력을 보고 in_features를 스스로 정합니다.', '그림에서 fc가 받는 칸(점선)이 막대 길이 2704에 맞게 늘어납니다. 그다음부터는 같은 모델이 문제없이 통과합니다.'],
+        code: [F1, 33, 34, [33, 34]],
+        v: { sym: '없음', loss: '—', fcw: 85 },
+        show: [...SHAPE], tags: ['flat', 'lazy'], spot: 'fc', flows: ['toFc'],
+        board: { h: '처방', l: 'nn.Linear(16 * 13 * 13, 10)\n또는 nn.LazyLinear(10)' },
+        run: async (api) => {
+          api.set({ fcw: 16 }, 10);
+          await api.wait(600); if (!api.alive()) return;
+          api.set({ fcw: 85 }, 1200);
+          await api.wait(1300); if (!api.alive()) return;
+          api.burst([-112, 48, 20], 'ok');
+        } },
+      { g: '주의', nm: '브로드캐스팅', title: '에러 없이 틀리는 shape',
+        body: ['더 무서운 쪽은 에러가 나지 않는 경우입니다. 예측이 (N, 1)이고 정답이 (N,)인 채로 빼거나 더하면, 브로드캐스팅이 둘을 늘려 <b>(N, N)</b> 행렬을 만듭니다.', 'loss는 숫자 하나로 잘 나오지만 엉뚱한 값입니다. 손실 함수에 넣기 직전에 두 텐서의 shape를 찍어 보고, y.view(-1, 1)이나 pred.squeeze(1)로 모양을 맞춥니다.'],
+        call: ['주의', '에러가 없다고 shape가 맞는 것은 아닙니다.'],
+        code: [F1, 19, 21, [19, 20]],
+        v: { sym: 'shape (조용함)', loss: '—', grid: 25 },
+        show: ['bcast'], tags: ['col', 'row', 'gridT'], spot: 'bcast', flows: [],
+        board: { h: '조용한 함정', l: 'pred (N, 1) - y (N,)\n→ (N, N)   <span class="bad">에러 없음</span>\n처방: y.view(-1, 1)' },
+        run: async (api) => {
+          api.set({ grid: 0 }, 10);
+          await api.wait(500); if (!api.alive()) return;
+          api.set({ grid: 25 }, 1800);
+        } },
+      { g: '문제', nm: 'NaN 번짐', title: 'NaN은 한 번 생기면 뒤로 다 번진다',
+        body: ['loss가 nan이 되면 학습은 그대로 끝납니다. NaN과 섞인 연산은 결과가 모두 NaN이라, 한 층에서 생긴 NaN이 뒤의 모든 층과 gradient로 번집니다.', '그래서 먼저 <b>처음 생긴 자리</b>를 찾습니다. assert_finite로 loss가 번지기 전에 멈추게 하고, 그래도 못 찾으면 set_detect_anomaly(True)를 켭니다. backward 중 NaN을 만든 연산의 forward 위치를 짚어 주지만 느려서 버그를 잡을 때만 켭니다.'],
+        code: [F2, 8, 14, [9, 10, 11, 14]],
+        v: { sym: 'NaN', loss: 'nan', nanAt: 6, spread: 9 },
+        show: [...LAYERS], tags: ['nan6', 'spread', 'lossT', 'anomaly'], spot: 'layers', flows: ['fwd'],
+        board: { h: '수색 첫 단계', l: '어디서 처음 NaN 이 나오는가\n→ assert_finite · detect_anomaly' },
+        run: async (api) => {
+          api.set({ spread: 5, loss: '2.31' }, 10);
+          await api.wait(900); if (!api.alive()) return;
+          api.set({ spread: 6 }, 10); api.burst([LX(6) + 4, 0, 36], 'warn');
+          await api.wait(700); if (!api.alive()) return;
+          api.set({ spread: 9 }, 1400);
+          await api.wait(1400); if (!api.alive()) return;
+          api.set({ loss: 'nan' }, 10);
+        } },
+      { g: '원리', nm: '수색 순서', title: '아무 데나 찌르지 않고 순서대로',
+        body: ['원인은 확률 순으로 찾습니다. 1순위는 <b>learning rate 과대</b>입니다. 가중치가 발산하면서 exp·log가 터집니다. 그다음이 log(0)·0으로 나누기 같은 정의역 위반, fp16 overflow, 데이터 자체의 NaN·극단값입니다.', '정의역 위반은 0 × log(0)처럼 조용히 nan을 만듭니다. log에 작은 eps를 더하고, 분류 손실은 sigmoid 뒤에 log를 직접 쓰지 말고 BCEWithLogitsLoss 같은 안정판을 씁니다.'],
+        code: [F2, 16, 21, [17, 19, 20, 21]],
+        v: { sym: 'NaN', loss: 'nan', nanAt: 6, spread: 9 },
+        show: [...LAYERS], tags: ['logT', 'eps'], spot: 'l6', flows: ['bwdBad'],
+        board: { h: '수색 순서', rows: [['', '의심'], ['1', 'lr 과대 → 발산'], ['2', 'log(0) · 0 으로 나누기'], ['3', 'fp16 overflow'], ['4', '데이터 NaN · 극단값']], head: true } },
+      { g: '해법', nm: 'clip', title: '루프에 방어선 두 개를 친다',
+        body: ['표준 학습 스텝에 방어선을 둘 넣습니다. backward 전에 loss가 유한한지 확인하고, backward 뒤에는 <b>clip_grad_norm_</b>으로 gradient 크기를 잘라 폭발을 막습니다.', '그래도 nan이 나오면 lr을 1/10로 줄여 봅니다. AMP를 쓰고 있다면 GradScaler를 같이 써야 fp16 gradient가 0으로 사라지거나 넘치는 일을 막습니다.'],
+        call: ['핵심', 'NaN은 원인을 고치고, clip은 폭발이 번지지 않게 막는 안전띠입니다.'],
+        code: [F2, 23, 35, [28, 31, 35]],
+        v: { sym: '없음', loss: '0.87', nanAt: 99, spread: -1 },
+        show: [...LAYERS], tags: ['clip', 'finite'], spot: 'layers', flows: ['fwd', 'bwd'],
+        board: { h: 'train_step', l: 'loss = loss_fn(out, y)\nassert_finite("loss", loss)\nloss.backward()\nclip_grad_norm_(…, max_norm=1.0)' } },
+      { g: '문제', nm: 'CUDA OOM', title: 'OOM 메시지는 진단서다',
+        body: ['CUDA out of memory도 메시지를 읽으면 절반은 풀립니다. 얼마를 더 달라고 했는지, GPU 전체가 얼마이고 지금 비어 있는 게 얼마인지가 적혀 있습니다.', '그림은 8 GiB GPU(예시)에서 가중치·optimizer 상태가 2 GiB, activation이 5 GiB를 차지한 상태입니다. 남은 1 GiB에 <b>2 GiB</b>를 더 달라고 해서 넘칩니다.'],
+        code: [F3, 1, 6, [6]],
+        v: { sym: 'OOM', loss: '—', mem: 7.0, w: 4, a: 10, l: 0 },
+        show: [...MEMN, 'req'], tags: ['cap', 'reqT'], spot: 'mem', flows: [],
+        board: { h: '메시지 (예시)', l: 'CUDA out of memory. Tried to allocate\n<span class="bad">2.00 GiB</span>. GPU 0 has a total capacity of\n8.00 GiB of which <span class="bad">1.00 GiB</span> is free.' },
+        run: async (api) => { await api.wait(900); if (!api.alive()) return; api.burst([MEM.x + 15, MEM.y + 15, 140], 'warn'); } },
+      { g: '주의', nm: '누수', title: '스텝마다 조금씩 차오르는 메모리',
+        body: ['배치가 크지 않은데도 몇 백 스텝 뒤에 OOM이 나면 누수를 의심합니다. 전형은 기록용으로 <b>losses.append(loss)</b>를 하는 것입니다. loss 텐서가 계산 그래프를 붙잡고 있어 스텝마다 그래프가 쌓입니다.', 'loss.item()으로 숫자만 떼어 담으면 그래프가 풀립니다. 총량은 남는데 연속된 큰 블록이 없어 실패하는 파편화도 있습니다. torch.cuda.memory_summary()로 실제 쓰임을 확인합니다.'],
+        code: [F3, 8, 11, [10, 11]],
+        v: { sym: '없음', loss: '—', mem: 4.0, w: 4, a: 4, l: 0 },
+        show: [...MEMN], tags: ['leakT', 'item'], spot: 'mem', flows: [],
+        board: { h: '기록 습관', l: 'total_loss += loss.item()\n<span class="bad">losses.append(loss)</span>  ← 그래프째 보관' },
+        run: async (api) => {
+          api.hide('item'); api.set({ l: 0, mem: 4.0, sym: '—' }, 10);
+          await api.wait(400); if (!api.alive()) return;
+          api.set({ l: 8, mem: 8.0 }, 3000);
+          await api.wait(3100); if (!api.alive()) return;
+          api.set({ sym: 'OOM' }, 10); api.burst([MEM.x + 15, MEM.y + 15, 130], 'warn');
+          await api.wait(1000); if (!api.alive()) return;
+          api.show('item'); api.set({ l: 0, mem: 4.0, sym: '없음' }, 700);
+        } },
+      { g: '해법', nm: '처방 사다리', title: '배치 → AMP → 누적 → checkpoint',
+        body: ['처방은 쉬운 것부터 내려갑니다. 먼저 배치를 줄입니다. 그다음 <b>AMP</b>(autocast)로 activation을 fp16으로 들고 있어 크게 줄입니다. 배치를 줄여 학습이 흔들리면 gradient accumulation으로 작은 배치 4번을 큰 배치 1번처럼 씁니다.', '최후 수단은 gradient checkpointing입니다. activation을 저장하지 않고 backward 때 다시 계산해 메모리를 시간과 바꿉니다. checkpoint는 use_reentrant를 명시해 넘기라고 문서가 요구하며, 권장값은 False입니다. 그림의 칸 수는 예시입니다.'],
+        code: [F3, 13, 32, [14, 18, 21, 22, 24, 32]],
+        v: { sym: '없음', loss: '—', mem: 2.5, w: 4, a: 1, l: 0, rx: 'checkpoint' },
+        show: [...MEMN], tags: ['cap', 'ladder'], spot: 'mem', flows: [],
+        board: { h: '사다리', rows: [['', '처방', '줄이는 것'], ['1', '배치 ↓', 'activation'], ['2', 'AMP', 'activation 정밀도'], ['3', '누적 ×4', '배치를 줄인 손해'], ['4', 'checkpoint', '저장할 activation']], head: true },
+        run: async (api) => {
+          api.set({ a: 10, mem: 7.0, rx: '—' }, 10);
+          await api.wait(700); if (!api.alive()) return;
+          api.set({ a: 5, mem: 4.5, rx: '배치 ↓' }, 700);
+          await api.wait(1200); if (!api.alive()) return;
+          api.set({ a: 3, mem: 3.5, rx: 'AMP' }, 700);
+          await api.wait(1200); if (!api.alive()) return;
+          api.set({ rx: '누적 ×4' }, 10);
+          await api.wait(1200); if (!api.alive()) return;
+          api.set({ a: 1, mem: 2.5, rx: 'checkpoint' }, 700);
+          await api.wait(800); if (!api.alive()) return;
+          api.burst([MEM.x + 15, MEM.y + 15, 50], 'ok');
+        } },
+      { g: '해법', nm: '재현·격리', title: '같은 자리에서 터지게 하고, 범인 층을 좁힌다',
+        body: ['버그를 잡으려면 먼저 매번 같은 자리에서 터져야 합니다. seed를 고정하고 use_deterministic_algorithms(True)까지 켭니다. CUDA에서는 CUBLAS_WORKSPACE_CONFIG 환경 변수도 있어야 하고, 결정 버전이 없는 연산은 에러를 냅니다.', '그다음 층마다 출력을 검사해 처음 NaN이 나오는 층을 찾습니다. 이 코드는 <b>6번 층</b>을 짚습니다. CUDA는 비동기라 에러가 엉뚱한 줄에서 보이므로 CUDA_LAUNCH_BLOCKING=1을 CUDA를 쓰기 전에 걸거나, 모델을 CPU로 내려 진짜 위치를 봅니다.'],
+        code: [F4, 8, 30, [12, 13, 16, 19, 20, 27]],
+        v: { sym: 'NaN', loss: 'nan', nanAt: 6, spread: 6, scan: 5, rx: '—', mem: 0 },
+        show: [...LAYERS], tags: ['seed', 'scanT', 'cpu'], spot: 'layers', flows: [],
+        board: { h: '출력', l: '범인 층: <span class="bad">6</span>' },
+        run: async (api) => {
+          api.set({ spread: 5, scan: -1 }, 10);
+          await api.wait(500); if (!api.alive()) return;
+          api.set({ scan: 5 }, 2200);
+          await api.wait(2300); if (!api.alive()) return;
+          api.set({ spread: 6 }, 10); api.burst([LX(6) + 4, 0, 36], 'warn');
+        } },
+      { g: '정리', nm: 'preflight', title: '학습 전에 세 가지를 한 번에 점검한다',
+        body: ['세 처방전을 함수 하나로 묶어 본 학습 전에 한 번 돌립니다. forward가 통과하고 출력 배치가 맞는지, 한 스텝의 loss와 gradient가 유한한지, GPU 최대 사용량이 얼마인지 확인합니다.', '이 점검에는 과정 전체가 들어 있습니다. shape는 텐서, NaN은 autograd와 학습 루프, OOM은 프로덕션 최적화입니다. 다음 길은 원리를 더 파는 dl, 다른 프레임워크와 비교하는 tensorflow, 배포·운영의 mlops입니다.'],
+        call: ['정리', 'shape는 두 숫자와 assert, NaN은 lr부터 순서대로와 clip, OOM은 배치 → AMP → 누적 → checkpoint.'],
+        code: [F5, 8, 31, [14, 15, 20, 24, 29, 31]],
+        v: { sym: '없음', loss: '0.87', mem: 3.5, rx: '—', fcw: 85, nanAt: 99, spread: -1, scan: -1, w: 4, a: 3, l: 0, grid: 0 },
+        show: [...SHAPE, ...LAYERS, ...MEMN], tags: ['shapeOK', 'finOK', 'peak'], spot: 'layers', flows: ['fwd'],
+        board: { h: '처방전 한 장', rows: [['', '증상', '첫 처방'], ['1호', 'shape', '두 숫자 · assert'], ['2호', 'NaN', 'lr ↓ · clip'], ['3호', 'OOM', '배치 ↓ → AMP → …']], head: true },
+        run: async (api) => {
+          api.hide('shapeOK'); api.hide('finOK'); api.hide('peak');
+          await api.wait(500); if (!api.alive()) return;
+          api.show('shapeOK'); api.burst([-95, 48, 36], 'ok');
+          await api.wait(800); if (!api.alive()) return;
+          api.show('finOK'); api.burst([LX(5) + 4, 0, 36], 'ok');
+          await api.wait(800); if (!api.alive()) return;
+          api.show('peak'); api.burst([MEM.x + 15, MEM.y + 15, 60], 'ok');
+        } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
