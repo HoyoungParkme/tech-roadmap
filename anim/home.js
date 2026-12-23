@@ -9,15 +9,15 @@
   const DEMOS = [['DB 과부하', 'redis', 'I-1-1', 1], ['로드밸런싱', 'nginx', 'III-1-1'], ['메시지 큐', 'kafka', 'II-2-1'], ['무중단 배포', 'kubernetes', 'II-1-2']];
   // 하는 일에 맞춘 순서: [이름, 설명, [[주제, 왜 이 자리에 있는지]]]
   const PATHS = [
-    ['백엔드', '요청을 받아 데이터를 저장하고 응답하는 서버를 만듭니다', [['python', '문법과 타입 힌트를 먼저 익힙니다'], ['fastapi', '요청을 받아 응답하는 API를 만듭니다'], ['postgres', '데이터를 저장하고 빠르게 찾습니다'], ['redis', '자주 읽는 값을 메모리에 둡니다'], ['docker', '어디서나 똑같이 실행되게 묶습니다'], ['nginx', '앞단에서 요청을 나눠 보냅니다']]],
-    ['자바 백엔드', '스프링으로 서비스를 만들고 여러 서버로 나눕니다', [['java', 'JVM과 객체지향의 기본을 봅니다'], ['springboot', '빈 주입부터 JPA, 보안까지 봅니다'], ['postgres', '쿼리와 인덱스, 트랜잭션을 다룹니다'], ['kafka', '서비스끼리 메시지로 일을 넘깁니다'], ['microservices', '서비스를 나누는 기준을 세웁니다'], ['spring-cloud', '나눈 서비스를 찾고 연결합니다']]],
-    ['프론트엔드', '화면을 그리고, 사용자의 동작에 반응하게 합니다', [['html', '문서의 뼈대와 의미를 잡습니다'], ['css', '배치와 반응형을 다룹니다'], ['js', '이벤트와 비동기를 이해합니다'], ['typescript', '실행 전에 타입으로 실수를 잡습니다'], ['react', '상태가 바뀌면 화면이 바뀝니다'], ['nextjs', '서버에서 그려 빠르게 보여 줍니다']]],
-    ['AI 엔지니어', '언어 모델이 우리 데이터로 답하고 일하게 합니다', [['python', 'AI 도구 대부분이 쓰는 언어입니다'], ['rag', '문서를 찾아 근거 있게 답합니다'], ['vector-db', '비슷한 뜻의 글을 빠르게 찾습니다'], ['langchain', '모델과 도구를 이어 붙입니다'], ['ai-agent', '모델이 스스로 도구를 골라 씁니다'], ['llmops', '품질과 비용을 재며 운영합니다']]],
-    ['머신러닝', '데이터로 모델을 학습시키고 서비스에 올립니다', [['python', '표와 배열을 다루는 기본입니다'], ['ml', '회귀, 분류, 군집의 원리를 봅니다'], ['dl', '신경망이 배우는 과정을 봅니다'], ['pytorch', '학습 루프를 직접 짭니다'], ['tensorflow', 'Keras로 같은 일을 해 봅니다'], ['mlops', '학습한 모델을 배포하고 지켜봅니다']]],
-    ['데이터 엔지니어', '흩어진 데이터를 모아 분석할 수 있게 만듭니다', [['postgres', 'SQL과 인덱스로 시작합니다'], ['data-engineering', '수집, 저장, 처리의 큰 그림을 봅니다'], ['kafka', '끊임없이 들어오는 데이터를 받습니다'], ['dw-pipeline', '원본을 분석용 표로 다듬습니다'], ['elasticsearch', '많은 글과 로그에서 찾습니다'], ['grafana', '결과를 대시보드로 보여 줍니다']]],
-    ['DevOps', '배포를 자동으로 돌리고 서버의 상태를 지켜봅니다', [['linux', '서버의 파일과 프로세스를 다룹니다'], ['docker', '앱을 컨테이너로 묶습니다'], ['kubernetes', '컨테이너 여러 개를 운영합니다'], ['terraform', '인프라를 코드로 만듭니다'], ['argocd', 'Git에 올리면 배포되게 합니다'], ['prometheus', '이상을 숫자로 먼저 알아챕니다']]],
+    ['백엔드', 'API 서버 개발과 데이터 저장, 배포', [['python', '문법과 타입 힌트'], ['fastapi', 'REST API 개발'], ['postgres', 'SQL과 인덱스'], ['redis', '캐시와 세션'], ['docker', '컨테이너 이미지'], ['nginx', '리버스 프록시']]],
+    ['자바 백엔드', '스프링 기반 서버 개발과 서비스 분리', [['java', 'JVM과 객체지향'], ['springboot', 'DI, JPA, 보안'], ['postgres', 'SQL과 트랜잭션'], ['kafka', '메시지 처리'], ['microservices', '서비스 분리 설계'], ['spring-cloud', '서비스 연결과 설정']]],
+    ['프론트엔드', '웹 화면 개발과 서버 렌더링', [['html', '문서 구조와 폼'], ['css', '레이아웃과 반응형'], ['js', '이벤트와 비동기'], ['typescript', '타입 시스템'], ['react', '컴포넌트와 상태'], ['nextjs', '서버 렌더링']]],
+    ['AI 엔지니어', '언어 모델을 활용한 서비스 개발', [['python', '문법과 타입 힌트'], ['rag', '문서 검색과 답변 생성'], ['vector-db', '유사도 검색'], ['langchain', '체인과 그래프'], ['ai-agent', '도구 사용과 MCP'], ['llmops', '평가와 운영']]],
+    ['머신러닝', '모델 학습부터 배포까지', [['python', '문법과 타입 힌트'], ['ml', '회귀, 분류, 군집'], ['dl', '신경망 구조와 학습'], ['pytorch', '학습 루프 작성'], ['tensorflow', 'Keras 모델 작성'], ['mlops', '모델 배포와 모니터링']]],
+    ['데이터 엔지니어', '데이터 수집, 가공, 분석 환경 구축', [['postgres', 'SQL과 인덱스'], ['data-engineering', '데이터 웨어하우스와 ETL'], ['kafka', '실시간 데이터 수집'], ['dw-pipeline', 'dbt와 Airflow'], ['elasticsearch', '로그와 문서 검색'], ['grafana', '대시보드']]],
+    ['DevOps', '배포 자동화와 서버 모니터링', [['linux', '셸과 프로세스'], ['docker', '컨테이너 이미지'], ['kubernetes', '컨테이너 운영'], ['terraform', '인프라 코드화'], ['argocd', 'GitOps 배포'], ['prometheus', '지표 수집과 알림']]],
   ];
-  const CAT_DESC = { 'AI / LLM': '모델을 만드는 일부터 언어 모델로 서비스를 만드는 일까지', '백엔드': '언어, 프레임워크, 서비스 사이의 통신', '프론트엔드': '브라우저에서 도는 것과 그것을 묶는 도구', '데이터': '저장, 검색, 흐름, 관측', '인프라 / DevOps': '실행 환경과 배포, 운영' };
+  const CAT_DESC = { 'AI / LLM': '머신러닝, 딥러닝, 언어 모델 활용', '백엔드': '프로그래밍 언어, 프레임워크, 서버 통신', '프론트엔드': '웹 표준, 프레임워크, 빌드 도구', '데이터': '데이터베이스, 메시지 큐, 검색, 모니터링', '인프라 / DevOps': '컨테이너, 클라우드, 배포, 운영' };
   // 분류마다 먼저 보일 8개. 나머지는 '모두 보기'에 있다
   const FIRST = ['rag', 'ai-agent', 'langchain', 'ml', 'dl', 'vector-db', 'pytorch', 'llmops',
     'python', 'fastapi', 'java', 'springboot', 'postgres', 'nodejs', 'go', 'microservices',
@@ -26,11 +26,11 @@
     'docker', 'kubernetes', 'linux', 'github', 'terraform', 'gcp', 'prometheus', 'cloud-infra'];
   // 카드에 보일 한 문장 (CATS 의 낱말 나열은 검색에 쓴다)
   const DESC = {
-    ml: '데이터에서 규칙을 찾는 회귀, 분류, 군집의 원리', dl: '신경망이 틀린 만큼 고쳐 가며 배우는 과정', pytorch: '텐서와 학습 루프를 직접 짜 보는 딥러닝', tensorflow: 'Keras로 모델을 쌓고 학습시키는 방법', 'ai-agent': '모델이 도구를 골라 쓰며 일을 끝내는 구조', rag: '문서를 찾아 근거로 삼아 답하게 하는 방법', langchain: '프롬프트, 모델, 도구를 잇는 체인과 그래프', 'vector-db': '뜻이 비슷한 글을 빠르게 찾는 저장소', graphrag: '지식을 그래프로 엮어 관계까지 찾는 검색', llmops: '언어 모델의 품질과 비용을 재며 운영하기',
-    python: '문법부터 객체, 타입 힌트, 현장 도구까지', java: 'JVM 위에서 도는 객체지향과 모던 자바', c: '포인터와 메모리를 직접 다루는 언어', csharp: '.NET에서 LINQ와 async로 만드는 서비스', cpp: '자원을 스스로 정리하는 빠른 코드', nodejs: '이벤트 루프로 많은 요청을 받는 서버', go: '고루틴과 채널로 쉽게 쓰는 동시성', rust: '소유권으로 메모리 실수를 미리 막는 언어', kotlin: 'null 실수를 막고 코루틴으로 비동기를 쉽게', fastapi: '타입으로 검증하는 비동기 API 서버', springboot: '의존성 주입부터 JPA와 보안까지', postgres: '쿼리, 인덱스, 트랜잭션이 도는 방식', graphql: '필요한 데이터만 골라 받는 API', microservices: '서비스를 나누고 다시 잇는 기준과 패턴', 'spring-cloud': '나눈 스프링 서비스를 찾고 지키는 도구', grpc: '서비스끼리 빠르게 부르는 바이너리 통신', nginx: '요청을 받아 나눠 보내는 앞단 서버',
-    html: '의미가 살아 있는 문서와 폼, 접근성', css: 'Flex와 Grid로 잡는 배치와 반응형', js: '이벤트, 비동기, DOM이 맞물리는 방식', react: '상태가 바뀌면 화면이 바뀌는 컴포넌트', nextjs: '서버와 브라우저가 나눠 그리는 화면', typescript: '실행 전에 타입으로 잡는 실수', vue: 'Composition API로 나누는 화면 로직', storybook: '컴포넌트를 따로 띄워 보고 시험하기', svelte: '컴파일할 때 정해지는 가벼운 반응성', vite: '저장하면 바로 바뀌는 개발 서버와 빌드', webpack: '여러 파일을 하나로 묶는 번들러의 속', webassembly: '브라우저에서 도는 빠른 바이너리', tailwindcss: '클래스 조합으로 만드는 일관된 디자인',
-    search: '키워드 검색과 의미 검색을 섞는 방법', 'dw-pipeline': '원본을 분석용 표로 다듬는 단계들', 'data-engineering': '모으고, 저장하고, 처리하는 큰 그림', kafka: '쏟아지는 메시지를 순서대로 나눠 받기', rabbitmq: '메시지를 알맞은 큐로 보내고 다시 살리기', redis: '메모리에 두고 바로 꺼내는 데이터', elasticsearch: '많은 글에서 원하는 것을 찾는 역색인', opensearch: '검색과 집계를 함께 하는 클러스터 운영', mongodb: '문서 그대로 저장하고 여러 서버로 나누기', sqlite: '파일 하나로 끝나는 내장 데이터베이스', mlops: '학습한 모델을 배포하고 지켜보기', grafana: '흩어진 지표를 한 화면에 모으는 대시보드', opentelemetry: '요청 하나가 지나간 길을 남기는 표준', jaeger: '느린 요청이 어디서 막혔는지 찾기',
-    docker: '어디서나 똑같이 실행되는 상자 만들기', kubernetes: '컨테이너 여러 개를 스스로 유지하는 클러스터', terraform: '인프라를 코드로 적고 똑같이 되살리기', pulumi: '익숙한 언어로 쓰는 인프라 코드', 'cloud-infra': '클라우드의 네트워크, 서버, 복구 설계', gcp: 'Cloud Run부터 권한과 네트워크까지', linux: '셸, 프로세스, 서비스가 도는 서버의 속', github: '브랜치, 병합, 자동화가 이어지는 협업', observability: '지표, 로그, 추적으로 장애를 읽는 법', prometheus: '숫자를 모으고 이상을 먼저 알리기', argocd: 'Git에 올리면 클러스터가 따라 바뀌는 배포', helm: '쿠버네티스 설정을 묶어 되풀이해 쓰기', vault: '비밀번호와 키를 안전하게 빌려 쓰기',
+    ml: '지도·비지도·강화 학습과 SVM, XGBoost', dl: 'ANN, CNN, RNN, Transformer의 구조와 학습', pytorch: '텐서, 자동 미분, 학습 루프 작성', tensorflow: 'Keras와 GradientTape로 모델 학습', 'ai-agent': 'ReAct, 도구 호출, MCP로 만드는 에이전트', rag: '문서 분할과 임베딩, 검색, 답변 생성', langchain: 'LCEL, LangGraph, LangSmith 사용법', 'vector-db': '임베딩 유사도 검색과 FAISS, pgvector', graphrag: '지식 그래프 구축과 Cypher 검색', llmops: '프롬프트 관리, 평가, 가드레일',
+    python: '문법, 객체지향, 타입 힌트, 실무 도구', java: 'JVM, 객체지향, 컬렉션, 최신 문법', c: '포인터, 메모리 관리, 자료구조 구현', csharp: '.NET, LINQ, async, ASP.NET', cpp: 'RAII, STL, 이동 의미론, 멀티스레딩', nodejs: '이벤트 루프, 비동기 처리, Express', go: '고루틴과 채널 기반 동시성, gRPC', rust: '소유권, 트레잇, async', kotlin: 'null 안전성, 코루틴, 안드로이드', fastapi: '비동기 API 개발과 Pydantic 검증', springboot: '의존성 주입, JPA, Spring Security', postgres: 'SQL, 인덱스, 트랜잭션', graphql: '스키마, 리졸버, Federation', microservices: '도메인 분리, Saga, API 게이트웨이', 'spring-cloud': '설정 서버, Eureka, 게이트웨이, Resilience4j', grpc: 'Protobuf, HTTP/2, 스트리밍', nginx: '리버스 프록시, 로드밸런싱, TLS',
+    html: '시맨틱 태그, 폼, 접근성, 성능', css: 'Flex, Grid, 반응형, 애니메이션', js: '비동기, DOM, 이벤트, 최신 문법', react: 'Hooks, 라우팅, 배포', nextjs: 'App Router와 SSR, ISR', typescript: '제네릭과 고급 타입', vue: 'Composition API와 Pinia', storybook: '컴포넌트 문서화와 시각 테스트', svelte: '반응성, 스토어, SvelteKit', vite: 'ESM 개발 서버, HMR, 빌드', webpack: '번들링, 로더, 코드 스플리팅', webassembly: '모듈 구조, JS 연동, WASI', tailwindcss: '유틸리티 클래스와 디자인 토큰',
+    search: '역색인, BM25, 벡터 검색, RRF', 'dw-pipeline': 'ODS, DW, DM 구성과 dbt, Airflow', 'data-engineering': '데이터 웨어하우스, ETL, 레이크하우스', kafka: '토픽, 컨슈머 그룹, 복제', rabbitmq: 'Exchange, 재처리 큐, Quorum, Streams', redis: '캐시, Pub/Sub, 클러스터', elasticsearch: '역색인, Query DSL, kNN 검색', opensearch: '검색, 분석기, 집계, 클러스터 운영', mongodb: '문서 모델, 집계, 샤딩', sqlite: '내장 DB, SQL, 인덱스, WAL', mlops: 'MLflow, Kubeflow, 모델 모니터링', grafana: '대시보드, 데이터 소스, 알림', opentelemetry: '트레이스, SDK, Collector', jaeger: '분산 추적, 샘플링, 저장소',
+    docker: '이미지, Compose, 배포', kubernetes: 'Pod, Service, Helm', terraform: 'HCL, 상태 관리, 모듈', pulumi: '프로그래밍 언어로 작성하는 인프라 코드', 'cloud-infra': 'AWS, GCP, Azure와 VPC 구성', gcp: 'Cloud Run, IAM, 네트워크', linux: '셸, 프로세스, systemd', github: '브랜치, PR, GitHub Actions', observability: '메트릭, 로그, 트레이스', prometheus: 'PromQL, Exporter, 알림', argocd: 'GitOps 동기화와 점진적 배포', helm: '차트, 템플릿, 의존성 관리', vault: '시크릿 관리, 동적 자격 증명, PKI',
   };
   // 한글로 찾는 말
   const ALIAS = { ml: '머신러닝 기계학습', dl: '딥러닝 신경망', pytorch: '파이토치', tensorflow: '텐서플로', 'ai-agent': '에이전트 mcp', rag: '검색증강생성 래그', langchain: '랭체인 랭그래프', 'vector-db': '벡터디비 벡터db', graphrag: '그래프래그 지식그래프 neo4j', llmops: '프롬프트',
@@ -58,9 +58,9 @@
   /* ── 머리 ── 이어서 볼 자리: 최근 기록 → 예전 기록(완료한 장만 있는 주제) */
   function resumeOf(t, r) {
     const at = r ? t.ch.findIndex((c) => c[0] === r.id) : -1;
-    if (at >= 0 && r.step < r.steps - 1) return { t, c: t.ch[at], url: file(t, t.ch[at]) + '#s=' + r.step, s: `${r.steps}단계 중 ${r.step + 1}단계까지 봤습니다` };
+    if (at >= 0 && r.step < r.steps - 1) return { t, c: t.ch[at], url: file(t, t.ch[at]) + '#s=' + r.step, s: `${r.steps}단계 중 ${r.step + 1}단계까지 학습` };
     const nx = (at >= 0 && t.ch.slice(at + 1).find((c) => !t.read[c[0]])) || t.ch.find((c) => !t.read[c[0]]);
-    return nx ? { t, c: nx, url: file(t, nx), s: at >= 0 ? `「${t.ch[at][1]}」 다음 장입니다` : '아직 보지 않은 장입니다' } : null;
+    return nx ? { t, c: nx, url: file(t, nx), s: at >= 0 ? `「${t.ch[at][1]}」 다음 장` : '다음에 볼 장' } : null;
   }
   const seen = new Set(), going = [];
   for (const r of load('trn-recent', [])) if (r && TOPIC[r.topic] && !seen.has(r.topic)) { seen.add(r.topic); const x = resumeOf(TOPIC[r.topic], r); if (x) going.push(x); }
@@ -68,16 +68,16 @@
 
   if (going.length) {
     const g = going[0], rest = going.slice(1, 4);
-    $('top').innerHTML = `<div class="hm-in hm-back"><h1>이어서 볼까요?</h1><div class="hm-resume ${rest.length ? '' : 'solo'}">
+    $('top').innerHTML = `<div class="hm-in hm-back"><h1>최근 학습</h1><div class="hm-resume ${rest.length ? '' : 'solo'}">
       <div class="pf-card hm-now">${img(g.t.id, false)}<div class="t"><div class="k">${esc(g.t.name)}</div><h3>${esc(g.c[1])}</h3><p class="s">${esc(g.s)}</p>
         <div class="b">${bar(g.t)}<div>${g.t.n}장 중 ${g.t.done}장 완료</div></div><a class="pf-btn primary" href="${esc(g.url)}">이어서 보기</a></div></div>
-      ${rest.length ? `<div class="hm-also">${rest.map((x) => `<a class="pf-card" href="${esc(x.url)}">${img(x.t.id, false)}<div class="t"><b>${esc(x.t.name)}</b><span>${esc(x.c[1])}</span>${x.t.done ? bar(x.t) : `<small>첫 장을 보는 중</small>`}</div></a>`).join('')}</div>` : ''}</div></div>`;
+      ${rest.length ? `<div class="hm-also">${rest.map((x) => `<a class="pf-card" href="${esc(x.url)}">${img(x.t.id, false)}<div class="t"><b>${esc(x.t.name)}</b><span>${esc(x.c[1])}</span>${x.t.done ? bar(x.t) : `<small>학습 중</small>`}</div></a>`).join('')}</div>` : ''}</div></div>`;
   } else {
-    $('top').innerHTML = `<div class="hm-in hm-hero"><div><h1>코드 뒤에서<br>일어나는 일을<br><em>눈으로 봅니다</em></h1>
-      <p class="p">요청이 어디를 거치는지, 캐시가 비면 무엇이 느려지는지. 개발 개념을 움직이는 그림으로 한 단계씩 넘기며 이해합니다.</p>
-      <div class="hm-cta"><a class="pf-btn primary" href="#paths">순서대로 배우기</a><a class="pf-btn" href="#topics">주제 고르기</a></div>
-      <p class="hm-facts">${all.length}개 주제, ${total}장. 가입 없이 바로 볼 수 있습니다.</p></div>
-      <div class="pf-card hm-demo"><div class="hm-dtabs"><div role="tablist" aria-label="맛보기 레슨">${DEMOS.map((d, i) => `<button role="tab" data-i="${i}">${esc(d[0])}</button>`).join('')}</div><a id="demoGo">크게 보기</a></div><iframe id="demo" title="맛보기 레슨"></iframe></div></div>`;
+    $('top').innerHTML = `<div class="hm-in hm-hero"><div><h1>개발 기술의<br>동작 원리를<br><em>그림으로 배웁니다</em></h1>
+      <p class="p">Redis, Kafka, Kubernetes 같은 기술이 어떻게 동작하는지 움직이는 그림과 짧은 설명으로 한 단계씩 보여 줍니다.</p>
+      <div class="hm-cta"><a class="pf-btn primary" href="#paths">학습 순서 보기</a><a class="pf-btn" href="#topics">전체 주제 보기</a></div>
+      <p class="hm-facts">주제 ${all.length}개, 레슨 ${total}장. 가입 없이 무료로 볼 수 있습니다.</p></div>
+      <div class="pf-card hm-demo"><div class="hm-dtabs"><div role="tablist" aria-label="레슨 미리보기">${DEMOS.map((d, i) => `<button role="tab" data-i="${i}">${esc(d[0])}</button>`).join('')}</div><a id="demoGo">크게 보기</a></div><iframe id="demo" title="레슨 미리보기"></iframe></div></div>`;
     const tabs = [...document.querySelectorAll('.hm-dtabs button')];
     const show = (i) => {
       const [, t, c, s = 0] = DEMOS[i], u = `./${t}/iso/${c}.html`;
@@ -95,7 +95,7 @@
     const [, desc, st] = PATHS[path], ts = st.map((s) => TOPIC[s[0]]), sum = ts.reduce((s, t) => s + t.n, 0);
     const at = Math.max(0, ts.findIndex((t) => t.done < t.n)), go = resumeOf(ts[at], null);
     $('ptabs').innerHTML = PATHS.map((p, i) => `<button role="tab" aria-selected="${i === path}" data-i="${i}">${esc(p[0])}</button>`).join('');
-    $('path').innerHTML = `<div class="hm-pd"><p>${esc(desc)}. <span>${ts.length}개 주제, ${sum}장</span></p><a class="pf-btn primary" href="${esc(go ? go.url : ts[at].home)}">${ts[at].done ? `${esc(ts[at].name)} 이어서 보기` : at ? `다음: ${esc(ts[at].name)} 시작` : `${esc(ts[at].name)}부터 시작`}</a></div>
+    $('path').innerHTML = `<div class="hm-pd"><p>${esc(desc)}<span>${ts.length}개 주제, ${sum}장</span></p><a class="pf-btn primary" href="${esc(go ? go.url : ts[at].home)}">${ts[at].done ? `${esc(ts[at].name)} 이어서 보기` : at ? `다음: ${esc(ts[at].name)} 시작` : `${esc(ts[at].name)}부터 시작`}</a></div>
       <ol class="hm-stops">${st.map(([id, why], i) => {
         const t = TOPIC[id], c = t.done >= t.n ? 'done' : i === at ? 'cur' : '';
         return `<li class="${c}"><a href="${t.home}"><span class="no"><i>${c === 'done' ? '✓' : i + 1}</i></span><span class="im">${img(id)}</span><div><b>${esc(t.name)}</b><p>${esc(why)}</p></div></a></li>`;
@@ -148,7 +148,7 @@
       ...cs.slice(0, 12).map(([t, c]) => ({ g: cg, u: file(t, c), h: `<span>${hl(c[1], ws.find((x) => c[1].toLowerCase().includes(x)))}</span><small>${esc(t.name)}</small>` }))];
     on = 0; let g = '';
     res.innerHTML = hits.length ? hits.map((x, i) => (x.g !== g ? `<div class="gh">${(g = x.g)}</div>` : '') + `<a role="option" id="r${i}" href="${esc(x.u)}">${x.h}</a>`).join('')
-      : `<div class="no">「${esc(w)}」에 맞는 주제나 장이 없습니다. 더 짧은 말로 찾아보세요.</div>`;
+      : `<div class="no">「${esc(w)}」에 대한 검색 결과가 없습니다. 다른 검색어를 입력해 보세요.</div>`;
     res.hidden = false; res.scrollTop = 0; q.setAttribute('aria-expanded', 'true'); mark();
   }
   function mark() {
