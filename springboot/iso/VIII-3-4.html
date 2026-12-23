@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>커스텀 메트릭 · Spring Boot</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Spring Boot VIII-3-4. 커스텀 메트릭 — 가운데 계기판에 Counter 계단, Gauge 기둥, Timer 히스토그램, 태그 탑을 차례로 세운다 */
+(() => {
+  const { P, el, box, server, cyl, pawn, panel, link, arrow, faceText, label } = ISO;
+
+  const CODE = {
+    'counter.java': ['// Step 1. Counter — 누적 주문 수 메트릭','package com.example.metrics;','','import io.micrometer.core.instrument.Counter;','import io.micrometer.core.instrument.MeterRegistry;','import org.springframework.stereotype.Service;','','@Service','public class OrderService {','','    private final Counter orderCounter;','    private final OrderRepository orderRepository;','','    // 생성자에서 Counter 를 한 번만 등록 (재사용)','    public OrderService(MeterRegistry registry,','                        OrderRepository orderRepository) {','        this.orderRepository = orderRepository;','        this.orderCounter = Counter.builder("order.placed.count")','            .description("누적 주문 수")','            .baseUnit("orders")','            .register(registry);','    }','','    // 비즈니스 메서드: 주문 1건 생성 → 카운터 +1','    public Order placeOrder(OrderRequest req) {','        Order saved = orderRepository.save(req.toOrder());','        orderCounter.increment();        // 1 증가','        // orderCounter.increment(3);  // n 증가도 가능','        return saved;','    }','}','','// ─── Prometheus 노출 결과 ────────────────────','// # TYPE order_placed_count_orders_total counter   (baseUnit 이 이름에 붙는다)','// order_placed_count_orders_total{application="shop"} 1523.0','','// ─── PromQL 활용 ─────────────────────────────','// 초당 주문 수:  rate(order_placed_count_orders_total[1m])','// 5분 합계:     increase(order_placed_count_orders_total[5m])','','// 💡 핵심: Counter 는 "지금까지 몇 번?" 만 답한다.','//    감소(decrement) 가 필요하면 Counter 가 아니라 Gauge.'],
+    'gauge.java': ['// Step 2. Gauge — 현재 활성 사용자 / 큐 크기 측정','package com.example.metrics;','','import io.micrometer.core.instrument.Gauge;','import io.micrometer.core.instrument.MeterRegistry;','import org.springframework.stereotype.Service;','import java.util.Queue;','import java.util.concurrent.ConcurrentLinkedQueue;','import java.util.concurrent.atomic.AtomicInteger;','','@Service','public class SessionMetricsService {','','    // 1) AtomicInteger — set 가능한 단일 값','    private final AtomicInteger activeUsers = new AtomicInteger(0);','','    // 2) Queue — 컬렉션 크기를 그대로 노출','    private final Queue<String> orderQueue = new ConcurrentLinkedQueue<>(); // size() 는 O(n)','','    public SessionMetricsService(MeterRegistry registry) {','        // 패턴 A — 객체 + 측정 함수','        Gauge.builder("user.active.count", activeUsers, AtomicInteger::get)','            .description("현재 활성 사용자 수")','            .baseUnit("users")','            .register(registry);','','        // 패턴 B — 컬렉션의 size 를 그대로','        Gauge.builder("order.queue.size", orderQueue, Queue::size)','            .description("대기 중인 주문 수")','            .register(registry);','','        // 패턴 C — 람다로 즉석 계산','        Gauge.builder("memory.heap.usage.ratio",','                      Runtime.getRuntime(),','                      r -> (double)(r.totalMemory() - r.freeMemory()) / r.totalMemory())','            .register(registry);','    }','','    public void onUserLogin()  { activeUsers.incrementAndGet(); }','    public void onUserLogout() { activeUsers.decrementAndGet(); }','','    public void enqueue(String orderId) { orderQueue.add(orderId); }','    public String dequeue()             { return orderQueue.poll(); }','}','','// ─── Gauge 동작 원리 (pull 방식) ─────────────','// Prometheus 가 스크레이핑할 때마다 람다가 실행된다.','// 즉 "값을 push" 가 아니라 "조회 시점 pull".','','// ❌ DON\'T — gauge.set(5)  // set() 메서드 자체가 없음','// ✅ DO    — activeUsers.set(5)   // 람다가 알아서 읽어감','','// ─── PromQL 예시 ─────────────────────────────','// 현재값:  user_active_count_users   (baseUnit 이 이름에 붙는다)','// 5분 평균: avg_over_time(user_active_count_users[5m])','','// 💡 핵심: 약한 참조라, 측정 대상이 GC 되지 않도록 필드로 강한 참조 유지.'],
+    'timer.java': ['// Step 3. Timer — 응답 시간 분포 측정','package com.example.metrics;','','import io.micrometer.core.instrument.MeterRegistry;','import io.micrometer.core.instrument.Timer;','import org.springframework.stereotype.Service;','import java.time.Duration;','','@Service','public class PaymentService {','','    private final Timer paymentTimer;','    private final MeterRegistry registry;','','    public PaymentService(MeterRegistry registry) {','        this.registry = registry;','        this.paymentTimer = Timer.builder("payment.processing.time")','            .description("결제 처리 시간")','            .serviceLevelObjectives(Duration.ofMillis(100), Duration.ofMillis(500)) // 0.1초·0.5초 경계','            .publishPercentileHistogram()           // 히스토그램 버킷 (켜면 publishPercentiles 는 무시됨)','            .register(registry);','    }','','    // 패턴 A — record(Supplier) 로 감싸기 (가장 단순, 반환값도 돌려준다)','    public PaymentResult process(PaymentRequest req) {','        return paymentTimer.record(() -> doProcess(req));','    }','    // externalGateway: CompletableFuture 를 돌려주는 외부 결제 클라이언트 (필드 선언 생략)','    // 패턴 B — Timer.Sample 로 시작/종료 분리 (비동기에 유리)','    public void processAsync(PaymentRequest req) {','        Timer.Sample sample = Timer.start(registry);','        externalGateway.callAsync(req).whenComplete((result, ex) -> {','            sample.stop(paymentTimer);','        });','    }','','    // 패턴 C — 직접 Duration 기록 (이미 측정한 시간)','    public void recordExternal(Duration elapsed) {','        paymentTimer.record(elapsed);','    }','','    private PaymentResult doProcess(PaymentRequest req) {','        // ... 실제 결제 로직','        return new PaymentResult();','    }','}','','// ─── 측정 결과 (한 메트릭에 3가지 통계) ──────','// GET /actuator/metrics/payment.processing.time','// {','//   "measurements": [','//     { "statistic": "COUNT",      "value": 1523    },  // 호출 횟수','//     { "statistic": "TOTAL_TIME", "value": 45.2    },  // 누적(초)','//     { "statistic": "MAX",        "value": 1.8     }   // 최대','//   ]','// }','','// ─── Prometheus 노출 ──────────────────────────','// payment_processing_time_seconds_count          1523','// payment_processing_time_seconds_sum            45.2','// payment_processing_time_seconds_max            1.8','// payment_processing_time_seconds_bucket{le="0.1"}   1451','// payment_processing_time_seconds_bucket{le="0.5"}   1507','// payment_processing_time_seconds_bucket{le="+Inf"}  1523','','// ─── PromQL 예시 ─────────────────────────────','// 평균 응답:  rate(..._sum[1m]) / rate(..._count[1m])','// p95 추적:  histogram_quantile(0.95, sum by (le) (rate(..._seconds_bucket[5m])))','','// 💡 핵심: Timer 는 횟수 + 합계 + 최대 + 분포(버킷)를 한 번에 준다.','//    평균만 보면 "꼬리(tail) latency" 를 놓치니 p95/p99 도 함께 알람 걸자.'],
+    'tags.java': ['// Step 4. Tags — 차원 분리 (region, status, ...)','package com.example.metrics;','','import io.micrometer.core.instrument.Counter;','import io.micrometer.core.instrument.MeterRegistry;','import io.micrometer.core.instrument.Tag;','import org.springframework.stereotype.Service;','import java.util.List;','','@Service','public class TaggedOrderService {','','    private final MeterRegistry registry;','','    public TaggedOrderService(MeterRegistry registry) {','        this.registry = registry;','    }','','    // 패턴 A — 호출 시점에 Tag 를 동적으로 조합','    public void recordOrder(String region, String status) {','        Counter.builder("order.placed.count")','            .tag("region", region)    // 예: "KR", "US", "JP"','            .tag("status", status)    // 예: "success", "fail"','            .description("지역/상태별 주문 수")','            .register(registry)       // 같은 (이름, 태그) 조합은 캐시됨','            .increment();','    }','','    // 패턴 B — 한 줄로 찾아서 증가 (태그는 List 로, 없으면 등록)','    public void recordOrderBulk(String region, String status, int n) {','        registry.counter("order.placed.count",','                         List.of(Tag.of("region", region),','                                 Tag.of("status", status)))','                .increment(n);','    }','}','','// ─── 결과: 같은 이름, 여러 시계열 (baseUnit 이 없어 _orders 도 없다) ─────────────','// order_placed_count_total{region="KR", status="success"}  823','// order_placed_count_total{region="KR", status="fail"}     14','// order_placed_count_total{region="US", status="success"}  411','// order_placed_count_total{region="US", status="fail"}      6','// order_placed_count_total{region="JP", status="success"}  267','// order_placed_count_total{region="JP", status="fail"}      2','','// ─── PromQL 으로 차원 분석 ─────────────────','// 지역별 합계:','//   sum by (region) (rate(order_placed_count_total[1m]))','// 실패율:','//   sum(rate(...{status="fail"}[5m])) / sum(rate(...[5m]))','// KR 의 성공/실패 비율:','//   sum by (status) (rate(...{region="KR"}[5m]))','','// ─── 공통 태그 (별도 파일) o.s.boot.micrometer.metrics.autoconfigure.MeterRegistryCustomizer','@Configuration','class MetricsCommonTagsConfig {','    @Bean','    MeterRegistryCustomizer<MeterRegistry> commonTags(','            @Value("${spring.application.name}") String app,','            @Value("${ENV:local}") String env) {','        return r -> r.config().commonTags("application", app,','                                          "env", env);','    }','}','','// ─── ⚠ 카디널리티 폭발 (반드시 피할 것) ─────','// ❌ DON\'T — 무한 값 태그','//   .tag("userId", "u-2391023")           // 사용자마다 시계열 1개','//   .tag("requestId", UUID.randomUUID())  // 호출마다 새 시계열','//   .tag("path", request.getRequestURI()) // /orders/123 처럼 변하는 경로','// → Prometheus TSDB 메모리 폭발 → 모니터링 시스템이 먼저 죽는다','','// ✅ DO — 유한 enum 태그','//   region: 운영 가능한 5~10개','//   status: success / fail / timeout','//   plan:   free / pro / enterprise','','// 💡 핵심: Tag 를 하나 더할 때마다 시계열은 (값 종류) 배 늘어난다.','//    region(5) × status(3) × plan(3) = 45 시계열. 곱셈을 머릿속으로 검산하라.'],
+    'timed-annotation.java': ['// Step 5. @Timed — 어노테이션 한 줄로 자동 측정','package com.example.metrics;','','import io.micrometer.core.aop.TimedAspect;','import io.micrometer.core.annotation.Timed;','import io.micrometer.core.instrument.MeterRegistry;','import org.springframework.context.annotation.Bean;','import org.springframework.context.annotation.Configuration;','import org.springframework.stereotype.Service;','','// ─── (1) TimedAspect Bean 등록 — 한 번만 (starter-aspectj 필요) ────','@Configuration','public class MetricsAopConfig {','    @Bean','    public TimedAspect timedAspect(MeterRegistry registry) {','        return new TimedAspect(registry);','    }','}','// 또는 management.observations.annotations.enabled=true → Boot 가 TimedAspect·CountedAspect 등록','// ─── (2) 비즈니스 코드에 @Timed 한 줄 ────────','@Service','class OrderService {','    // orderRepository 필드와 생성자는 생략','    // 가장 단순 — 메트릭 이름만','    @Timed("order.place.time")','    public Order placeOrder(OrderRequest req) {','        return orderRepository.save(req.toOrder());','    }','','    // 풀 옵션 — 설명 + 태그 + 히스토그램','    @Timed(','        value         = "order.processing.time",','        description   = "주문 처리 시간",','        extraTags     = { "channel", "web" },','        serviceLevelObjectives = { 0.1, 0.5 },  // 초. percentiles 는 histogram 과 함께 못 쓴다','        histogram     = true','    )','    public Order placeOrderWeb(OrderRequest req) {','        return orderRepository.save(req.toOrder());','    }','','    // 길게 걸리는 메서드는 longTask=true 로 진행 중인 작업도 측정','    @Timed(value = "report.generation", longTask = true)','    public void generateMonthlyReport() {','        // 5~30분 걸리는 배치','    }','}','','// ─── (3) 메트릭 결과 ─────────────────────────','// order_processing_time_seconds_count{channel="web", ...}            1523','// order_processing_time_seconds_sum{channel="web", ...}              45.2','// order_processing_time_seconds_max{channel="web", ...}              1.8   (... = class·method·exception)','// order_processing_time_seconds_bucket{channel="web", ..., le="0.5"} 1507','','// ─── (4) @Counted 형제 어노테이션 (별도 파일, CountedAspect 필요) ────','import io.micrometer.core.annotation.Counted;','','@Service','class SignupService {','    @Counted(value = "signup.attempt.count",','             description = "회원가입 시도 횟수")','    public User signup(SignupRequest req) {','        return userRepository.save(req.toUser());','    }','}','','// ─── (5) Spring AOP 프록시 — 함정 ────────────','// ⚠ self-invocation 은 측정 안 됨','//   같은 클래스 내부에서 this.placeOrder() 로 호출하면','//   AOP 프록시를 우회 → @Timed 가 동작하지 않는다.','//','//   해결: 메서드를 별도 Bean(예: OrderProcessor) 으로 분리하거나','//        ApplicationContext 에서 self-bean 을 다시 주입.','','// ─── (6) 빠른 비교 — 명시 vs @Timed ─────────','// ❌ 명시 (Step 3): 비즈니스 코드에 Timer 호출 섞임','//   timer.record(() -> doWork());','//','// ✅ @Timed:        비즈니스 코드에 메트릭 1줄도 없음','//   @Timed("...") public void doWork() { ... }','','// 💡 핵심: @Timed 는 "Spring 컨테이너가 만든 Bean" 을 "밖에서 호출" 할 때만,','//    프록시가 가로챌 수 있는 메서드(private·final 이 아닌)만 측정한다.'],
+  };
+
+  const PROM = ['#ffe3d3', '#f9bd9f', '#ee9468'];
+  // 계기판 바닥: x 70..390, y -90..110
+  const BASE = ['svc', 'plate', 'lnS', 'lnP', 'prom'];
+  const PX = ['svc', 'plate', 'lnS', 'proxy', 'bean', 'lnB', 'meter'];
+  const LOOP = [[340, 40], [370, 40], [370, 84], [305, 84], [305, 57]];
+  const V = (o) => Object.assign({ n: 8, u: 4, k: 45 }, o);
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'Spring Boot', topicId: 'springboot', part: 'Part Ⅷ. 실무 설정과 운영', id: 'VIII-3-4', kick: 'Part Ⅷ. 실무 설정과 운영 · 챕터 11 / 11',
+      title: '커스텀 메트릭', sub: '주문 수, 접속자 수, 결제 시간처럼 우리 서비스만 아는 숫자를 직접 잰다.',
+      chips: ['실무'], back: '../index.html', old: '../chapters/chapter-08-11-custom-metrics.html',
+    },
+    hud: [],
+    init: V({}),
+    viewBox: [-340, -146, 1090, 546],
+    boardPos: 'bl',
+    legend: [['#c2d5f7', '서비스 빈'], ['#fde0a8', 'Counter · 요청'], ['#c5e9b7', 'Gauge · 성공'], ['#d9ccf4', 'Timer'], ['#f8bdbd', '실패 · 느린 꼬리'], ['#f9bd9f', 'Prometheus']],
+    code: CODE,
+    learn: [['Counter 등록과 PromQL에서의 이름', 2], ['Gauge가 값을 읽는 방식과 약한 참조', 4], ['Timer 세 가지 기록법과 p95 · p99', 6], ['태그 설계와 카디널리티 계산', 8], ['@Timed가 측정하지 못하는 호출', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const G = (id, layer) => node(id, el('g', { class: 'n' }, layer || L.node));
+
+      box(G('plate', L.floor), { x: 70, y: -90, w: 320, d: 200, h: 4, tone: 'mute' });
+      link(G('lnS', L.link), [[-40, 25], [110, 25]]);
+      link(G('lnP', L.link), [[390, 10], [506, 10]]);
+      link(G('lnB', L.link), [[170, 25], [270, 25]]);
+
+      spot('svc', [-75, 25], 62); spot('all', [230, 10], 150); spot('mid', [230, 30], 100); spot('proxy', [140, 25], 58); spot('bean', [305, 25], 62); spot('prom', [540, 10], 56);
+
+      const svc = node('svc', server(L.node, { x: -110, y: -10, w: 70, d: 70, h: 80, tone: 'app' }));
+      faceText(svc, { at: [-105, 60, 30], face: 'left', text: 'shop', size: 15, fit: 60 });
+      node('prom', cyl(L.node, { x: 540, y: 10, r: 34, h: 74, tone: PROM, bands: [0.35, 0.68] }));
+
+      // 자동 메트릭 + 빈자리
+      const auto = G('auto');
+      [['http', 96, 'mute'], ['jvm', 176, 'mute']].forEach(([t, x, tone]) => { box(auto, { x, y: -20, w: 56, d: 56, h: 40, z: 4, tone, noShadow: true }); faceText(auto, { at: [x + 6, 36, 18], face: 'left', text: t, size: 14, fit: 46 }); });
+      const hole = G('hole'); box(hole, { x: 270, y: -24, w: 76, d: 64, h: 56, z: 4, dash: true }); faceText(hole, { at: [282, 40, 26], face: 'left', text: '주문?', size: 17, fit: 56 });
+
+      // Counter 계단 / 재시작이 낀 계단
+      const stairs = (id, hs) => { const g = G(id); return hs.map((h, k) => box(g, { x: 100 + k * 34, y: 0, w: 24, d: 46, h, z: 4, tone: 'user', noShadow: true })); };
+      const cn = stairs('cnt', [9, 18, 27, 36, 45, 54, 63, 72]);
+      stairs('cntR', [18, 32, 46, 60, 8, 22, 36, 50]);
+
+      // Gauge 셋: 사람 · 큐 · 힙
+      const gg = G('gauge'), gone = G('gGone'), people = [], col = [], col2 = [], jobs = [];
+      for (let k = 0; k < 5; k++) people.push(pawn(gg, { x: 96 + k * 26, y: -56, z: 4, tone: 'user' }));
+      for (let k = 0; k < 5; k++) col.push(box(gg, { x: 262, y: -74, w: 36, d: 36, h: 13, z: 4 + k * 13, tone: 'ok', noShadow: true }));
+      for (let k = 0; k < 3; k++) { jobs.push(box(gg, { x: 94 + k * 34, y: 0, w: 24, d: 24, h: 16, z: 4, tone: 'user', noShadow: true })); }
+      for (let k = 0; k < 3; k++) col2.push(box(gg, { x: 262, y: -6, w: 36, d: 36, h: 13, z: 4 + k * 13, tone: 'ok', noShadow: true }));
+      box(gg, { x: 94, y: 62, w: 92, d: 30, h: 22, z: 4, tone: 'db', noShadow: true }); faceText(gg, { at: [100, 92, 10], face: 'left', text: 'Runtime', size: 12.5, fit: 80 });
+      box(gg, { x: 262, y: 60, w: 36, d: 36, h: 24, z: 4, tone: 'ok', noShadow: true }); box(gg, { x: 262, y: 60, w: 36, d: 36, h: 18, z: 28, dash: true });
+      box(gone, { x: 262, y: -74, w: 36, d: 36, h: 65, z: 4, dash: true }); faceText(gone, { at: [266, -38, 28], face: 'left', text: 'NaN', size: 15, fit: 30 });
+
+      // Timer: 기록법 세 가지 + 히스토그램
+      const pat = G('pat');
+      [['record', -72], ['Sample', -6], ['Duration', 60]].forEach(([t, y]) => { box(pat, { x: 84, y, w: 66, d: 36, h: 26, z: 4, tone: 'app', noShadow: true }); faceText(pat, { at: [88, y + 36, 12], face: 'left', text: t, size: 12.5, fit: 58 }); });
+      const lnT = G('lnT', L.link); [-54, 12, 78].forEach((y) => link(lnT, [[150, y], [176, y], [176, 12], [192, 12]]));
+      const hist = G('hist');
+      [34, 82, 54, 26, 11, 7].forEach((h, k) => box(hist, { x: 194 + k * 31, y: -10, w: 24, d: 44, h, z: 4, tone: k > 3 ? 'bad' : 'db', noShadow: true }));
+
+      // 태그 탑 3 × 2
+      const tw = G('towers');
+      const REG = ['KR', 'US', 'JP'];
+      [[62, 6], [32, 4], [21, 3]].forEach((r, i) => r.forEach((h, j) => box(tw, { x: 110 + i * 84, y: -50 + j * 74, w: 44, d: 44, h, z: 4, tone: j ? 'bad' : 'ok', noShadow: true })));
+      REG.forEach((t, i) => label(tw, { at: [132 + i * 84, 96, 4], text: t, dx: 0, dy: 6 }));
+
+      // 카디널리티 5 × 3 × 3
+      const cube = G('cube'), cells = [];
+      for (let s = 0; s < 3; s++) for (let r = 0; r < 5; r++) for (let p = 0; p < 3; p++) cells.push([box(cube, { x: 112 + r * 50, y: -62 + s * 54, w: 34, d: 34, h: 13, z: 4 + p * 15, tone: ['ok', 'bad', 'user'][s], noShadow: true }), p === 0 && s === 0 ? 0 : p === 0 ? 5 : 15]);
+
+      // @Timed: 프록시 → 진짜 빈
+      const px = G('proxy'); box(px, { x: 110, y: -5, w: 60, d: 60, h: 48, z: 4, tone: ['#d9f3ec', '#a3e1d5', '#6fcbb9'], noShadow: true }); faceText(px, { at: [114, 55, 22], face: 'left', text: 'proxy', size: 14, fit: 52 });
+      const bn = G('bean'); box(bn, { x: 270, y: -7, w: 70, d: 64, h: 48, z: 4, tone: 'app', noShadow: true }); faceText(bn, { at: [274, 57, 22], face: 'left', text: 'OrderSvc', size: 13, fit: 62 });
+      const mt = G('meter'); link(mt, [[140, 57, 4], [140, 76, 4]]); box(mt, { x: 116, y: 76, w: 48, d: 26, h: 18, z: 4, tone: 'db', noShadow: true }); faceText(mt, { at: [120, 102, 8], face: 'left', text: 'Timer', size: 12, fit: 40 });
+      arrow(G('loop', L.fx), LOOP, { cls: 'bad' });
+      const lt = G('long'); box(lt, { x: 110, y: -78, w: 230, d: 28, h: 18, z: 4, tone: 'user', noShadow: true }); faceText(lt, { at: [118, -50, 9], face: 'left', text: 'generateMonthlyReport()', size: 12.5, fit: 210 });
+
+      // 정리: 작은 계기 넷
+      const sm = G('sum');
+      [12, 24, 36, 48].forEach((h, k) => box(sm, { x: 96 + k * 22, y: -66, w: 16, d: 30, h, z: 4, tone: 'user', noShadow: true }));
+      box(sm, { x: 262, y: -66, w: 34, d: 34, h: 34, z: 4, tone: 'ok', noShadow: true });
+      [14, 34, 24, 8].forEach((h, k) => box(sm, { x: 96 + k * 22, y: 30, w: 16, d: 30, h, z: 4, tone: k === 3 ? 'bad' : 'db', noShadow: true }));
+      [[0, 0, 32, 'ok'], [44, 0, 20, 'ok'], [0, 38, 6, 'bad'], [44, 38, 5, 'bad']].forEach(([a, b, h, t]) => box(sm, { x: 244 + a, y: 20 + b, w: 28, d: 28, h, z: 4, tone: t, noShadow: true }));
+
+      // 질의 화면 (뒤쪽 세운 판)
+      const QX = 470, QY = -150, QZ = 20, QW = 180;
+      const q = (u, w) => { const p = P(QX + u, QY, QZ + w); return p[0].toFixed(1) + ',' + p[1].toFixed(1); };
+      const scr = (id, title, lines) => { const g = G(id); panel(g, { x: QX, y: QY, z: QZ, w: QW, h: 104, fill: '#ffffff' }); panel(g, { x: QX, y: QY, z: QZ + 104, w: QW, h: 22, tone: 'dark' }); faceText(g, { at: [QX + 7, QY, QZ + 110], face: 'left', text: title, size: 12.5, fit: QW - 12, cls: 'light' });
+        el('path', { d: `M${q(12, 94)} L${q(12, 12)} L${q(172, 12)}`, fill: 'none', stroke: '#9a9da3', 'stroke-width': 1.3 }, g);
+        lines.forEach(([ys, c]) => el('path', { d: 'M' + ys.map((y, i) => q(14 + i * (154 / (ys.length - 1)), 12 + y)).join(' L'), fill: 'none', stroke: c, 'stroke-width': 2.5, 'stroke-linejoin': 'round' }, g)); };
+      scr('sRate', 'rate(…_total[1m])', [[[34, 38, 36, 40, 38, 36, 40, 38], '#c98a12']]);
+      scr('sReg', 'sum by (region)', [[[62, 66, 64, 72, 70, 76], '#0f766e'], [[34, 32, 36, 38, 36, 40], '#2563eb'], [[18, 20, 18, 22, 20, 24], '#7c3aed']]);
+
+      tag('svc', { at: [-75, 25, 80], text: '주문 서비스 앱', dx: -104, dy: 0 });
+      tag('prom', { at: [540, 10, 74], text: 'Prometheus', dx: 0, dy: -44 });
+      tag('auto', { at: [160, -20, 44], text: 'Boot가 재 주는 것', dx: 10, dy: -74, tone: 'mute' });
+      tag('hole', { at: [308, 40, 20], text: '오늘 주문은 몇 건?', dx: -40, dy: 96, tone: 'bad' });
+      tag('reg', { at: [110, 25, 0], text: 'orderCounter.increment()', dx: 30, dy: -104, tone: 'mono' });
+      tag('val', { at: [350, 23, 76], text: '1523', dx: 40, dy: -40, tone: 'brand mono' });
+      tag('up', { at: [230, 46, 4], text: '오르기만 한다', dx: 124, dy: 136, hand: true, tone: 'brand' });
+      tag('pname', { at: [350, 46, 20], text: 'order_placed_count_orders_total', dx: 10, dy: 90, tone: 'mono' });
+      tag('restart', { at: [248, 0, 20], text: '재시작하면 0부터', dx: 0, dy: -110, tone: 'bad' });
+      tag('rate', { at: [QX + 60, QY, QZ + 50], text: '재시작을 알아서 보정', dx: -120, dy: -56, tone: 'brand' });
+      tag('ga', { at: [280, -56, 69], text: '활성 사용자', dx: 90, dy: -16, tone: 'brand' });
+      tag('gb', { at: [298, 12, 36], text: '큐 크기', dx: 90, dy: 8 });
+      tag('gc', { at: [298, 78, 24], text: '힙 사용 비율', dx: 80, dy: 32 });
+      tag('pull', { at: [450, 10, 0], text: '읽을 때마다 함수를 부른다', dx: -20, dy: 100, tone: 'mute' });
+      tag('noset', { at: [298, 12, 20], text: 'gauge.set() 은 없다', dx: 110, dy: 26, tone: 'bad' });
+      tag('weak', { at: [148, -56, 24], text: '필드가 놓으면 GC 대상', dx: 0, dy: -84, tone: 'bad' });
+      tag('on', { at: [146, 24, 10], text: 'size()가 O(n)인 큐도 있다', dx: -84, dy: 102, tone: 'mute' });
+      tag('pa', { at: [117, -54, 30], text: '감싸서 재기', dx: -20, dy: -56 });
+      tag('pb', { at: [84, 12, 16], text: '시작 · 끝 따로', dx: -156, dy: 40 });
+      tag('pc', { at: [117, 96, 8], text: '이미 잰 시간', dx: -90, dy: 66 });
+      tag('b1', { at: [237, -10, 86], text: '0.1초 이하 1451건', dx: 40, dy: -56, tone: 'mono' });
+      tag('tail', { at: [361, 34, 8], text: '느린 꼬리 1%', dx: 20, dy: 82, tone: 'bad' });
+      tag('avg', { at: [268, 34, 4], text: '평균 0.03초', dx: -40, dy: 92, tone: 'mute' });
+      tag('ok1', { at: [132, -28, 66], text: 'KR · success 823', dx: 0, dy: -56, tone: 'mono' });
+      tag('bad1', { at: [132, 46, 10], text: 'KR · fail 14', dx: -130, dy: 34, tone: 'bad mono' });
+      tag('six', { at: [390, 60, 4], text: '3 지역 × 2 상태 = 시계열 6개', dx: 10, dy: 90, tone: 'brand' });
+      tag('card', { at: [350, -45, 45], text: 'region 5', dx: 60, dy: -60, tone: 'brand mono' });
+      tag('uid', { at: [346, 90, 30], text: 'userId를 붙이면 사용자 수만큼', dx: 60, dy: 90, tone: 'bad' });
+      tag('call', { at: [-10, 25, 0], text: 'placeOrder()', dx: 62, dy: -56, tone: 'mono' });
+      tag('asp', { at: [140, 25, 52], text: 'TimedAspect가 앞뒤로 잰다', dx: 92, dy: -82, tone: 'brand' });
+      tag('bean', { at: [305, 25, 52], text: '메트릭 코드 0줄', dx: 60, dy: -70 });
+      tag('self', { at: [340, 84, 4], text: 'this.placeOrder() → 안 재진다', dx: 40, dy: 70, tone: 'bad' });
+      tag('lt', { at: [225, -64, 22], text: 'longTask: 지금 1건 진행 중', dx: 60, dy: -76, tone: 'brand' });
+      tag('s1', { at: [130, -50, 40], text: 'Counter', dx: -20, dy: -60, tone: 'mono' });
+      tag('s2', { at: [279, -50, 38], text: 'Gauge', dx: 30, dy: -56, tone: 'mono' });
+      tag('s3', { at: [130, 60, 8], text: 'Timer', dx: -40, dy: 56, tone: 'mono' });
+      tag('s4', { at: [302, 86, 6], text: 'Tags', dx: 20, dy: 66, tone: 'mono' });
+
+      Object.assign(FLOW, {
+        put: { path: [[-40, 25], [96, 25]], rate: 1.2, speed: 140, tone: 'user' },
+        read: { path: [[506, 10], [394, 10]], rate: 0.6, speed: 130, tone: 'mute', back: true, backTone: PROM },
+        rec: { path: [[150, 12], [190, 12]], rate: 1.2, speed: 90, tone: 'db' },
+        toBean: { path: [[172, 25], [268, 25]], rate: 1, speed: 140, tone: 'user' },
+      });
+      const off = (list, n) => list.forEach((b, k) => b.classList.toggle('off', k >= n));
+      return { draw(v) {
+        off(cn, Math.round(v.n));
+        const u = Math.round(v.u); off(people, u); off(col, u);
+        cells.forEach(([b, need]) => b.classList.toggle('off', v.k <= need));
+      } };
+    },
+
+    steps: [
+      { g: '문제', nm: '빈자리', title: '자동 메트릭은 오늘 주문 수를 모른다',
+        body: ['Actuator와 Micrometer를 넣으면 HTTP 요청 수, JVM 메모리 같은 숫자는 저절로 쌓입니다. 하지만 <b>주문이 몇 건인지</b>, 지금 접속자가 몇 명인지는 우리 코드만 압니다.', '그런 숫자를 직접 재는 것이 <b>커스텀 메트릭</b>입니다. MeterRegistry를 주입받아 계기를 만들고, 알맞은 자리에서 값을 넣습니다.'],
+        code: ['counter.java', 8, 31, [15, 16, 26]],
+        v: V({}), show: [...BASE, 'auto', 'hole'], tags: ['svc', 'auto', 'hole', 'prom'], spot: 'all', flows: ['read'],
+        board: { h: '무엇으로 잴까', l: '몇 번 일어났나   Counter\n지금 얼마인가    Gauge\n얼마나 걸렸나    Timer\n어떻게 나눌까    Tags' } },
+      { g: '해법', nm: 'Counter', title: '주문이 저장될 때마다 1을 더한다',
+        body: ['<b>Counter</b>는 "지금까지 몇 번"을 셉니다. 생성자에서 이름, 설명, 단위를 주어 한 번 등록하고 필드로 들고 있습니다.', '비즈니스 메서드에서는 <b>increment()</b> 한 줄이면 됩니다. increment(3)처럼 여러 개를 한꺼번에 더할 수도 있습니다. 줄어들 수 있는 값이라면 Counter가 아니라 Gauge입니다.'],
+        code: ['counter.java', 8, 31, [11, 15, 18, 19, 20, 21, 27, 28]],
+        v: V({ n: 0 }), show: [...BASE, 'cnt'], tags: ['reg', 'up'], spot: 'mid', flows: [],
+        board: { h: 'Counter', l: 'Counter.builder(\n    "order.placed.count")\n  .baseUnit("orders")\n  .register(registry)' },
+        run: async (api) => {
+          await api.wait(400);
+          for (let i = 1; i <= 8; i++) { if (!api.alive()) return; await api.shoot({ path: [[-40, 25], [96, 25]], tone: 'user', speed: 300 }); if (!api.alive()) return; api.set({ n: i }, 120); await api.wait(330); }
+          if (!api.alive()) return; api.show('val');
+        } },
+      { g: '원리', nm: '이름과 rate', title: 'PromQL에서는 이름이 바뀌어 보인다',
+        body: ['점은 밑줄로 바뀌고, <b>baseUnit</b>과 _total이 뒤에 붙습니다. 그래서 order.placed.count는 order_placed_count_orders_total이 됩니다. 쿼리가 비어 있으면 /actuator/prometheus에서 진짜 이름부터 확인합니다.', '카운터는 앱을 다시 띄우면 0부터 셉니다. <b>rate와 increase</b>는 값이 떨어진 것을 재시작으로 보고 보정하므로, 누적값을 그대로 그리는 대신 이 함수를 씁니다.'],
+        code: ['counter.java', 33, 42, [34, 35, 38, 39, 41, 42]],
+        v: V({}), show: [...BASE, 'cntR', 'sRate'], tags: ['pname', 'restart', 'rate'], spot: 'mid', flows: ['read'],
+        board: { h: 'PromQL', l: '초당 주문 수\n  <span class="hi">rate</span>(…_orders_total[1m])\n5분 주문 수\n  <span class="hi">increase</span>(…_orders_total[5m])' } },
+      { g: '해법', nm: 'Gauge', title: 'Gauge는 물어볼 때마다 값을 읽어 온다',
+        body: ['<b>Gauge</b>는 오르내리는 지금 값을 보여 줍니다. 숫자를 넣어 주는 것이 아니라 <b>읽는 방법</b>을 등록합니다. Prometheus가 긁어 갈 때마다 그 함수가 실행됩니다.', '예제는 세 가지입니다. AtomicInteger를 읽는 활성 사용자 수, 큐의 size를 읽는 대기 주문 수, 람다로 계산하는 힙 사용 비율입니다. 로그인과 로그아웃은 AtomicInteger만 바꿉니다.'],
+        code: ['gauge.java', 11, 48, [15, 18, 22, 28, 33, 34, 35, 39, 40, 47, 48]],
+        v: V({ u: 2 }), show: [...BASE, 'gauge'], tags: ['ga', 'gb', 'gc', 'pull'], spot: 'mid', flows: ['read'],
+        board: { h: '읽는 방법을 등록한다', l: 'Gauge.builder(\n  "user.active.count",\n  activeUsers,\n  <span class="hi">AtomicInteger::get</span>)' },
+        run: async (api) => {
+          await api.wait(900);
+          for (const u of [3, 4, 5, 4, 3, 4]) { if (!api.alive()) return; api.set({ u }, 150); await api.wait(1000); }
+        } },
+      { g: '주의', nm: 'Gauge 함정', title: '들고 있던 객체를 놓으면 값이 사라진다',
+        body: ['Gauge에는 <b>set()</b>이 없습니다. 값을 바꾸려면 activeUsers.set(5)처럼 등록해 둔 객체를 바꿉니다.', 'Micrometer는 그 객체를 <b>약한 참조</b>로 붙잡습니다. 지역 변수만 등록하면 GC가 거둬 가서 NaN이 되거나 줄이 사라집니다. 반드시 필드로 들고 있어야 합니다. ConcurrentLinkedQueue의 size()는 매번 끝까지 세므로 큐가 길면 따로 세는 편이 낫습니다.'],
+        code: ['gauge.java', 14, 57, [15, 18, 50, 51, 54, 55, 57]],
+        v: V({ u: 5 }), show: [...BASE, 'gauge'], tags: ['noset', 'on'], spot: 'mid', flows: ['read'],
+        board: { h: 'Gauge', l: '<span class="bad">gauge.set(5)</span>        없음\n<span class="ok">activeUsers.set(5)</span>  맞음\n이름: user_active_count_users\n평균: avg_over_time(…[5m])' },
+        run: async (api) => {
+          await api.wait(1400); if (!api.alive()) return;
+          api.show('weak'); await api.wait(900); if (!api.alive()) return;
+          api.set({ u: 0 }, 500); await api.wait(700); if (!api.alive()) return;
+          api.node('gGone', true); api.burst([280, -56, 40]);
+        } },
+      { g: '해법', nm: 'Timer', title: '걸린 시간을 재는 방법은 세 가지다',
+        body: ['<b>Timer</b>는 횟수와 시간을 함께 기록합니다. 가장 쉬운 방법은 record(() -&gt; …)로 코드를 감싸는 것이고, 결과값도 그대로 돌려받습니다.', '시작과 끝이 다른 곳이면 <b>Timer.start</b>로 받은 Sample을 나중에 stop합니다. 비동기 호출에 맞습니다. 이미 잰 시간이 있으면 Duration을 바로 넘깁니다.'],
+        code: ['timer.java', 15, 46, [17, 19, 20, 21, 26, 31, 32, 33, 38, 39]],
+        v: V({}), show: [...BASE, 'pat', 'lnT', 'hist'], tags: ['pa', 'pb', 'pc'], spot: 'mid', flows: ['rec', 'read'],
+        board: { h: '세 가지 기록법', l: 'timer.record(() -&gt; pay())\nSample s = Timer.start(reg)\n  … s.stop(timer)\ntimer.record(elapsed)' } },
+      { g: '원리', nm: '평균과 꼬리', title: '평균은 멀쩡한데 100명 중 1명은 느리다',
+        body: ['Timer 하나가 _count(횟수), _sum(합계 초), _max(최근 최댓값)를 냅니다. 합계를 횟수로 나누면 평균이지만, 평균은 <b>느린 꼬리</b>를 숨깁니다. p95와 p99를 함께 봐야 합니다.', 'publishPercentileHistogram을 켜면 버킷이 나오고 Prometheus가 백분위를 계산합니다. 서버가 여러 대여도 합칠 수 있습니다. publishPercentiles는 앱이 미리 계산한 값이라 서버끼리 합칠 수 없고, 히스토그램과 함께 켜면 <b>Prometheus에는 나오지 않습니다</b>.'],
+        code: ['timer.java', 48, 71, [52, 53, 54, 59, 60, 61, 62, 63, 64, 67, 68, 70, 71]],
+        v: V({}), show: [...BASE, 'pat', 'lnT', 'hist'], tags: ['b1', 'avg', 'tail'], spot: 'mid', flows: ['rec', 'read'],
+        board: { h: '예시 1523건', l: '평균  45.2 / 1523 = 0.03초\n최대  1.8초\np95   <span class="hi">histogram_quantile</span>(0.95,\n  sum by (le) (rate(…)))' } },
+      { g: '해법', nm: 'Tags', title: '이름은 하나, 태그로 갈래를 나눈다',
+        body: ['지역마다 메트릭 이름을 따로 만들지 않습니다. 이름은 그대로 두고 <b>태그</b>를 붙이면 (이름, 태그) 조합마다 시계열이 하나씩 생깁니다. 같은 조합을 다시 등록하면 있던 계기를 돌려받습니다.', '질의할 때는 필요한 축으로 접습니다. sum by (region)이면 지역별 합, status="fail"을 전체로 나누면 실패율입니다. 값이 정해진 태그는 builder로, 짧게 쓰려면 registry.counter로 적습니다.'],
+        code: ['tags.java', 19, 52, [21, 22, 23, 25, 31, 32, 33, 39, 40, 48, 50, 52]],
+        v: V({}), show: [...BASE, 'towers', 'sReg'], tags: ['ok1', 'bad1', 'six'], spot: 'mid', flows: ['read'],
+        board: { h: '실패율', l: 'sum(rate(…{<span class="hi">status="fail"</span>}[5m]))\n / sum(rate(…[5m]))\n지역별\n  sum by (<span class="hi">region</span>) (rate(…))' } },
+      { g: '주의', nm: '카디널리티', title: '태그를 더할 때마다 시계열이 곱해진다',
+        body: ['region 5가지에 status 3가지, plan 3가지를 붙이면 5 × 3 × 3 = <b>45개</b>입니다. 이 정도는 괜찮습니다. 하지만 userId나 requestId, 값이 계속 바뀌는 경로를 태그로 쓰면 시계열이 끝없이 늘어 Prometheus 메모리를 잡아먹습니다.', '태그에는 <b>값의 종류가 정해진 것</b>만 넣습니다. application과 env처럼 모든 메트릭에 붙일 것은 MeterRegistryCustomizer나 management.metrics.tags로 한 번에 답니다.'],
+        code: ['tags.java', 54, 79, [55, 58, 61, 62, 68, 69, 70, 71, 74, 75, 76, 78, 79]],
+        v: V({ k: 1 }), show: [...BASE, 'cube'], tags: ['card'], spot: 'mid', flows: ['read'],
+        board: { h: '곱셈으로 검산', l: 'region 5 × status 3 × plan 3\n  = <span class="hi">45</span>\n<span class="bad">× userId 10만</span>\n  = 450만 (예시)' },
+        run: async (api) => {
+          await api.wait(1300); if (!api.alive()) return;
+          api.set({ k: 6 }, 100); api.say('card', '× status 3 = 15', 'brand'); await api.wait(1500); if (!api.alive()) return;
+          api.set({ k: 45 }, 100); api.say('card', '× plan 3 = 45', 'brand'); await api.wait(1500); if (!api.alive()) return;
+          api.show('uid');
+        } },
+      { g: '해법', nm: '@Timed', title: '애너테이션 한 줄로 메서드를 잰다',
+        body: ['<b>@Timed</b>를 붙이면 프록시가 호출 앞뒤로 시간을 재서 Timer에 기록합니다. 비즈니스 코드에는 메트릭 코드가 한 줄도 없습니다. class, method, exception 태그도 저절로 붙습니다.', '그냥 붙이기만 해서는 안 됩니다. spring-boot-starter-aspectj를 넣고 <b>TimedAspect</b> 빈을 등록하거나 management.observations.annotations.enabled=true를 켭니다. 이름, 설명, 태그, 히스토그램을 속성으로 줄 수 있습니다.'],
+        code: ['timed-annotation.java', 11, 53, [15, 16, 19, 25, 31, 32, 34, 35, 36, 50, 51, 52, 53]],
+        v: V({}), show: PX, tags: ['call', 'asp', 'bean'], spot: 'proxy', flows: ['put', 'toBean'],
+        board: { h: '켜는 법 둘 중 하나', l: '@Bean TimedAspect\n또는\nmanagement.observations\n  .annotations.enabled=<span class="hi">true</span>' } },
+      { g: '주의', nm: '안 재지는 호출', title: '프록시를 지나지 않으면 재지 못한다',
+        body: ['같은 클래스 안에서 this.placeOrder()로 부르면 프록시를 건너뛰어 @Timed가 동작하지 않습니다(<b>self-invocation</b>). 메서드를 다른 빈으로 옮기거나 자기 자신의 빈을 주입받아 부릅니다. private과 final 메서드도 프록시가 가로채지 못합니다.', '오래 걸리는 배치에는 <b>longTask = true</b>를 씁니다. 끝난 뒤가 아니라 진행 중인 작업의 수와 지난 시간을 보여 줍니다. 한 이름을 쓰는 메서드끼리는 히스토그램 설정을 맞춥니다. Micrometer 1.18부터는 섞이면 나중 것을 버립니다.'],
+        code: ['timed-annotation.java', 42, 83, [43, 44, 68, 69, 70, 72, 73, 82, 83]],
+        v: V({}), show: [...PX, 'long'], tags: ['call', 'lt'], spot: 'bean', flows: ['put', 'toBean'],
+        board: { h: '재지는 조건', l: 'Spring이 만든 빈이고\n<span class="hi">밖에서</span> 부르고\nprivate · final 이 아니다' },
+        run: async (api) => {
+          await api.wait(1800); if (!api.alive()) return;
+          api.node('loop', true); api.show('self');
+          for (let i = 0; i < 2; i++) { await api.shoot({ path: LOOP, tone: 'bad', speed: 110 }); if (!api.alive()) return; await api.wait(300); }
+        } },
+      { g: '정리', nm: '고르는 법', title: '질문에 맞는 계기를 고른다',
+        body: ['<b>@Counted</b>는 @Timed의 형제로 메서드 호출 횟수를 셉니다. CountedAspect 빈이 있어야 합니다. 메서드 하나를 통째로 잴 때는 애너테이션이, 일부 구간이나 비즈니스 값을 잴 때는 코드로 직접 쓰는 쪽이 맞습니다.', '"몇 번"은 Counter, "지금 얼마"는 Gauge, "얼마나 걸렸나"는 Timer입니다. 갈래는 <b>태그</b>로 나누되 값의 종류를 곱해 보고 붙입니다.'],
+        call: ['정리', '계기 네 개와 태그 곱셈만 기억하면, 우리 서비스의 숫자도 Grafana 벽에 올라갑니다.'],
+        code: ['timed-annotation.java', 55, 83, [56, 60, 61, 62, 77, 80, 82, 83]],
+        v: V({}), show: [...BASE, 'sum'], tags: ['s1', 's2', 's3', 's4', 'prom'], spot: 'all', flows: ['put', 'read'],
+        board: { h: '한눈에', l: '몇 번   Counter  rate()\n지금    Gauge    그대로\n시간    Timer    p95 · p99\n갈래    Tags     sum by' } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
