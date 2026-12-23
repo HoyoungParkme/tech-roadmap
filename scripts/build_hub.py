@@ -21,7 +21,7 @@ PAGE = """<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>개발자 학습 노트</title>
-  <meta name="description" content="코드 뒤에서 일어나는 일을 움직이는 그림으로 한 단계씩 넘기며 배웁니다">
+  <meta name="description" content="개발 기술의 동작 원리를 움직이는 그림으로 한 단계씩 배우는 무료 학습 사이트">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='14' font-size='14'>📓</text></svg>" />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nanum+Pen+Script&display=swap">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
@@ -34,22 +34,22 @@ PAGE = """<!DOCTYPE html>
     <a class="pf-logo" href="./index.html"><span>개발자 학습 노트</span></a>
     <nav class="pf-links" id="links"></nav>
     <div class="hm-search" role="search">
-      <input id="q" type="search" placeholder="주제나 장 제목 찾기" aria-label="주제나 장 제목 찾기" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="res">
+      <input id="q" type="search" placeholder="주제, 레슨 제목 검색" aria-label="주제, 레슨 제목 검색" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="res">
       <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5L14 14"/></svg><kbd aria-hidden="true">/</kbd>
-      <div class="hm-res" id="res" role="listbox" aria-label="찾은 결과" hidden></div>
+      <div class="hm-res" id="res" role="listbox" aria-label="검색 결과" hidden></div>
     </div>
   </div></header>
   <main>
     <div class="hm-top" id="top"></div>
     <section class="hm-in hm-sec" id="paths">
-      <h2>하는 일에 맞춰 순서대로</h2><p class="hm-lead">무엇부터 볼지 고민된다면, 하고 싶은 일을 고르고 앞에서부터 따라가세요.</p>
-      <div class="hm-tabs" id="ptabs" role="tablist" aria-label="하는 일"></div><div id="path"></div>
+      <h2>직무별 학습 순서</h2><p class="hm-lead">직무를 선택하면 추천 주제를 학습 순서대로 보여 줍니다.</p>
+      <div class="hm-tabs" id="ptabs" role="tablist" aria-label="직무"></div><div id="path"></div>
     </section>
     <section class="hm-in hm-sec" id="topics">
-      <div class="hm-head"><h2>모든 주제</h2><div class="hm-filter" id="filters"></div></div><div id="cats"></div>
+      <div class="hm-head"><h2>전체 주제</h2><div class="hm-filter" id="filters"></div></div><div id="cats"></div>
     </section>
   </main>
-  <footer class="hm-foot"><div class="hm-in"><div><a class="pf-logo" href="./index.html"><span>개발자 학습 노트</span></a><p>진도는 이 브라우저에만 저장됩니다. <span id="upd"></span></p></div><nav id="foot" aria-label="바닥 메뉴"></nav></div></footer>
+  <footer class="hm-foot"><div class="hm-in"><div><a class="pf-logo" href="./index.html"><span>개발자 학습 노트</span></a><p>학습 진도는 현재 브라우저에 저장됩니다. <span id="upd"></span></p></div><nav id="foot" aria-label="바닥 메뉴"></nav></div></footer>
   <script>
     // 주제 목록: [폴더, 이름, 한 줄 설명, Part 수, 장 수]  (check_pages.js 가 이 형식을 읽는다)
     {cats}
