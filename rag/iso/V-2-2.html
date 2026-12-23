@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streaming & UX · RAG 파이프라인</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* RAG V-2-2. Streaming & UX — 주방(LLM)에서 나온 단어가 벨트를 타고 채팅창에 찍히는 순간을 시간 자와 함께 본다 */
+(() => {
+  const { el, box, panel, cyl, server, mover, pawn, link, faceText, label, reshape } = ISO;
+
+  // 원본 rag/part5/V-2-2.html 의 코드 (줄 번호 그대로, 틀린 줄만 고침)
+  const CODE = {
+    'batch.py': ['# Step 1. 일괄(batch) 응답 — LLM이 끝낼 때까지 대기','from fastapi import FastAPI','from langchain_openai import ChatOpenAI','','app = FastAPI()','llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="none")','','@app.post("/chat")','def chat(query: str):                         # 동기 호출만 있으니 def (스레드풀)','    docs = retriever.invoke(query)            # 0.2s','    prompt = build_prompt(docs, query)','','    # ⚠ invoke = 마지막 토큰까지 받아서 한 번에 반환','    answer = llm.invoke(prompt).content       # 4.6s','','    return {"answer": answer, "cites": docs}  # +0.0s','','# 프론트','const res = await fetch("/chat?query=" + encodeURIComponent(q), { method: "POST" });','const data = await res.json();   # 4.8초간 await 대기','setAnswer(data.answer);          # 한 번에 통째로 표시','','# ─── 사용자 체감 ───','#  TTFT (첫 토큰까지) = 4.8s   ← 사용자 인내 한계 초과','#  답이 길수록 대기시간 선형 증가','#  스피너만 돌고 있어 "끊긴 거 같다"는 클레임 발생','','# 다음: streaming 으로 첫 토큰을 0.3s에 보여주자'],
+    'stream.py': ['# Step 2. LangChain astream — 토큰 단위 yield','from fastapi import FastAPI','from fastapi.responses import StreamingResponse','from langchain_openai import ChatOpenAI','','app = FastAPI()','llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="none", streaming=True)','','@app.post("/chat")','async def chat(query: str):','    docs = await retriever.ainvoke(query)','    prompt = build_prompt(docs, query)','','    # ✓ astream = chunk(델타) 가 도착할 때마다 즉시 yield','    async def token_iter():','        async for chunk in llm.astream(prompt):','            if chunk.content:','                yield chunk.content      # 토큰 1개','','    return StreamingResponse(','        token_iter(),','        media_type="text/plain",        # 단순 청크 스트림','    )','','# 프론트 — ReadableStream 으로 한 chunk 씩 받기','const res = await fetch("/chat?query=" + encodeURIComponent(q), { method: "POST" });','const reader = res.body.getReader();','const decoder = new TextDecoder();','while (true) {','  const { done, value } = await reader.read();','  if (done) break;','  setAnswer(prev => prev + decoder.decode(value, { stream: true }));','}','','# ─── 사용자 체감 ───','#  TTFT = 0.3s   (검색 0.2s + 첫 토큰 0.1s)','#  전체 시간은 동일해도 "이미 답하고 있다" 인식'],
+    'sse-server.py': ['# Step 3. SSE 포맷 — event 이름 + data 페이로드','import json, asyncio','from fastapi import FastAPI','from fastapi.responses import StreamingResponse','','app = FastAPI()','','def sse(event: str, data) -> str:','    """SSE 한 메시지 = event: <name>\\ndata: <json>\\n\\n"""','    return f"event: {event}\\ndata: {json.dumps(data, ensure_ascii=False)}\\n\\n"','','@app.get("/chat/sse")   # EventSource 는 GET 만 보낸다','async def chat_sse(query: str):','','    async def event_stream():','        # 1) 메타 (trace_id 등)','        yield sse("meta", {"trace_id": "abc"})','','        # 2) 검색 완료 알림','        docs = await retriever.ainvoke(query)','        yield sse("retrieved", {"hits": len(docs)})','','        # 3) 토큰 스트림','        async for chunk in llm.astream(build_prompt(docs, query)):','            if chunk.content:','                yield sse("token", chunk.content)','','        # 4) 인용 메타 — 답 끝난 뒤 별도 이벤트','        yield sse("cite", [{"id": d.id} for d in docs])','','        # 5) 완료 신호 (프론트 종료 트리거)','        yield sse("done", {"latency_ms": 4800})','','    return StreamingResponse(','        event_stream(),','        media_type="text/event-stream",   # ← SSE MIME','        headers={"Cache-Control": "no-cache"},','    )','','# ─── 프론트: EventSource (자동 재연결) ───','# const es = new EventSource("/chat/sse?query=...");  // 끊기면 처음부터 다시 요청','# es.addEventListener("token", e => append(JSON.parse(e.data)));','# es.addEventListener("cite",  e => showCites(JSON.parse(e.data)));','# es.addEventListener("done",  () => es.close());','','# 양방향이 필요하면 WebSocket — fastapi 의 @app.websocket("/ws")'],
+    'cite-after.py': ['# Step 4. 본문 stream → 답 끝난 후 cite chunk 별도 발송','from typing import AsyncIterator','import json','','def sse(event, data):','    return f"event: {event}\\ndata: {json.dumps(data, ensure_ascii=False)}\\n\\n"','','async def rag_stream(query: str) -> AsyncIterator[str]:','    # 1) 검색 — chunk 메타를 따로 보관해 둔다','    docs = await retriever.ainvoke(query)','    cite_payload = [','        {','            "id":   f"C-{i+1}",','            "src":  d.metadata["source"],','            "score": round(d.metadata["score"], 2),  # 검색할 때 넣어 둔 값','            "score": round(d.metadata["score"], 2),','        }','        for i, d in enumerate(docs[:3])','    ]','','    # 2) 본문 — LLM 토큰만 흘린다 (인용 마크 없음)','    async for chunk in llm.astream(build_prompt(docs, query)):','        if chunk.content:','            yield sse("token", chunk.content)','','    # 3) 본문 끝난 뒤 — cite 이벤트 1회','    yield sse("cite", cite_payload)','    yield sse("done", {"ok": True})','','# ─── 프론트 (React) ───','# const [answer, setAnswer] = useState("");','# const [cites, setCites]   = useState([]);','#','# es.addEventListener("token", e =>','#   setAnswer(prev => prev + JSON.parse(e.data)));','#','# es.addEventListener("cite", e =>','#   setCites(JSON.parse(e.data)));   // 본문 아래 카드','','# 장점: 본문은 깔끔, 출처는 점수·링크 포함한 카드로 풍부 표시','# 주의: cite 도착 전에 사용자가 답을 다 읽을 수 있어','#       "출처 확인 중..." placeholder 를 미리 띄워두는 게 좋다'],
+    'ux.tsx': ['// Step 5. 4-상태 UX state machine + 자동 재시도','import { useState, useEffect, useRef } from \'react\';','','type UxState = \'idle\' | \'loading\' | \'streaming\' | \'error\';','','export function ChatBox({ query }: { query: string }) {','  const [state, setState] = useState<UxState>(\'idle\');','  const [answer, setAnswer] = useState(\'\');','  const [cites, setCites]   = useState<Cite[]>([]);','  const retryRef = useRef(0);','','  const start = () => {','    setState(\'loading\');','    setAnswer(\'\'); setCites([]);','','    const es = new EventSource(`/chat/sse?query=${encodeURIComponent(query)}`);','','    es.addEventListener(\'token\', (e) => {','      setState(\'streaming\');','      setAnswer((p) => p + JSON.parse(e.data));','    });','    es.addEventListener(\'cite\', (e) => setCites(JSON.parse(e.data)));','    es.addEventListener(\'done\', () => { es.close(); retryRef.current = 0; setState(\'idle\'); });','','    es.onerror = () => {','      es.close();','      setState(\'error\');','      // 자동 재시도 — 최대 2회','      if (retryRef.current < 2) {','        retryRef.current += 1;','        setTimeout(start, 800);','      }','    };','  };','','  return (','    <div className="space-y-3">','      {state === \'loading\'   && <Skeleton />}              {/* 검색 중 */}','      {answer && <Typing text={answer} />}                 {/* 토큰 흐름, 끝난 뒤에도 남는다 */}','      {state === \'error\'    && (','        <ErrorBox onRetry={start}>','          연결이 끊겼습니다. 다시 시도하시겠어요?','        <\/ErrorBox>','      )}','      {cites.length > 0 && <CiteCards items={cites} />}','    <\/div>','  );','}','','// 핵심: 스피너만 띄우지 말고 \'어느 단계인지\'를 명시적으로 보여준다'],
+  };
+
+  // 답 17토큰(어절)을 채팅창 네 줄로 나눈다
+  const LINES = [
+    ['연차 ', '휴가는 ', '1년 ', '이상 ', '근속 ', '시 '],
+    ['15일이 ', '부여됩니다. ', '추가로 '],
+    ['리프레시 ', '휴가 ', '3일과 ', '생일 ', '휴가 '],
+    ['1일이 ', '별도로 ', '제공됩니다.'],
+  ];
+  const RX = 60, SEC = 100;                        // 시간 자: x = RX + 초 × 100
+  const BELT = [[58, 0, 12], [424, 0, 12]];
+  const EV = [['meta', 'mute'], ['retrieved', 'db'], ['token', 'user'], ['cite', 'cache'], ['done', 'ok']];
+  const evX = (i) => 66 + 66 * (4 - i);             // 먼저 보낸 이벤트가 채팅창 쪽에 있다
+  const STATES = ['idle', 'loading', 'streaming', 'error'];
+
+  const BASE = ['db', 'srv', 'belt', 'wire', 'win', 'text', 'ruler'];
+  const EVS = EV.map((_, i) => 'ev' + i);
+  const BATCH = { ttft: 4800, total: 4800 }, STREAM = { ttft: 300, total: 4800 };
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'RAG 파이프라인', topicId: 'rag', part: 'Part Ⅴ. Generation & 프롬프트', id: 'V-2-2', kick: 'Part Ⅴ. Generation & 프롬프트 · 챕터 5 / 5',
+      title: 'Streaming & UX', sub: '전체 시간은 같아도, 첫 글자가 언제 보이느냐가 체감을 정한다.',
+      chips: ['중급'], back: '../index.html', old: '../part5/V-2-2.html', next: './VI-1-1.html',
+    },
+    hud: [
+      { k: 'ttft', label: '첫 글자까지 (TTFT, 예시)', fmt: 'ms', tone: (v) => (v > 2000 ? 'bad' : v < 1000 ? 'good' : '') },
+      { k: 'total', label: '전체 시간 (예시)', fmt: 'ms' },
+      { k: 'tok', label: '화면에 보인 토큰', fmt: (v) => Math.round(v) + '<small> / 17</small>' },
+    ],
+    init: { ...BATCH, tok: 0, t: 0, pile: 0 },
+    viewBox: [-250, -152, 1100, 556],
+    boardPos: 'tr',
+    legend: [['#fde0a8', '토큰'], ['#f8bdbd', '빈 화면으로 기다린 시간'], ['#c5e9b7', '글이 보이는 시간'], ['#a3e1d5', '인용(cite)'], ['#d9ccf4', '검색']],
+    code: CODE,
+    learn: [['TTFT가 체감 속도를 정하는 이유', 4], ['토큰을 만드는 즉시 흘려보내는 법', 3], ['SSE 이벤트로 토큰·인용·완료를 나누기', 8], ['로딩·흐름·오류를 화면에 드러내기', 11]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const grp = (id, par) => node(id, el('g', { class: 'n' }, par || L.node));
+
+      const wire = grp('wire', L.link);
+      link(wire, [[-118, 0], [-30, 0]]);
+      spot('srv', [10, 0], 62); spot('cards', [560, 40], 96); spot('side', [12, 90], 58);
+
+      // 시간 자 (0 ~ 4.8초)
+      const ruler = grp('ruler');
+      box(ruler, { x: RX, y: 138, w: 480, d: 26, h: 5, tone: 'mute' });
+      [0, 1, 2, 3, 4, 4.8].forEach((s) => {
+        link(ruler, [[RX + s * SEC, 138, 5], [RX + s * SEC, 164, 5]], 'soft');
+        label(ruler, { at: [RX + s * SEC, 164, 0], text: s + 's', dx: -8, dy: 17, size: 12, cls: 'mono' });
+      });
+      const waitBar = box(ruler, { x: RX, y: 143, w: 1, d: 16, h: 9, z: 5, tone: 'bad', noShadow: true });
+      const okBar = box(ruler, { x: RX, y: 143, w: 1, d: 16, h: 9, z: 5, tone: 'ok', noShadow: true });
+
+      // 주방: 문서 창고 → LLM
+      node('db', cyl(L.node, { x: -150, y: 0, r: 30, h: 46, tone: 'db', bands: [0.5] }));
+      const srv = grp('srv');
+      server(srv, { x: -30, y: -40, w: 80, d: 80, h: 78, tone: 'app' });
+      faceText(srv, { at: [-23, 41, 50], face: 'left', text: 'FastAPI', size: 13, fit: 70 });
+      faceText(srv, { at: [-23, 41, 28], face: 'left', text: '+ LLM', size: 13, fit: 70 });
+
+      // 벨트
+      const belt = grp('belt');
+      box(belt, { x: 56, y: -18, w: 368, d: 36, h: 8, tone: 'mute' });
+      EV.forEach(([name, tone], i) => {
+        const g = grp('ev' + (4 - i)), k = 4 - i, x = evX(k);
+        box(g, { x, y: -14, w: 62, d: 28, h: 24, z: 8, tone: EV[k][1], noShadow: true });
+        faceText(g, { at: [x + 4, 14.5, 16], face: 'left', text: EV[k][0], size: 11.5, fit: 56 });
+      });
+      const cut = grp('cut');
+      panel(cut, { x: 236, y: -30, w: 60, h: 50, z: 4, plane: 'yz', tone: 'bad' });
+
+      // 완성될 때까지 쌓이는 토큰 17개
+      const pileG = grp('pile'), pile = [];
+      box(pileG, { x: -34, y: 62, w: 98, d: 56, h: 4, tone: 'mute' });
+      for (let k = 0; k < 17; k++) pile.push([k, (k % 6) * 15, Math.floor(k / 6) * 16]);
+      const cubes = pile.map(([k, dx, dy]) => { const g = box(pileG, { x: -28 + dx, y: 67 + dy, w: 12, d: 12, h: 11, z: 4, tone: 'user', noShadow: true }); g.classList.add('off'); return { k, g }; });
+
+      // 옆에 보관해 둔 인용 정보
+      const pay = grp('payload');
+      box(pay, { x: -34, y: 62, w: 98, d: 56, h: 4, tone: 'mute' });
+      ['C-1', 'C-2', 'C-3'].forEach((c, i) => {
+        box(pay, { x: -30 + i * 31, y: 68, w: 27, d: 44, h: 12, z: 4, tone: 'cache', noShadow: true });
+        faceText(pay, { at: [-28 + i * 31, 92, 16.5], face: 'top', text: c, size: 11, fit: 25 });
+      });
+
+      // 채팅창
+      const win = grp('win');
+      panel(win, { x: 430, y: -20, w: 250, h: 188, z: 4, tone: ['#fff', '#fbfbf9', '#fff'] });
+      const bar = grp('bar');
+      panel(bar, { x: 430, y: -19.8, w: 250, h: 22, z: 170, tone: 'dark' });
+      faceText(bar, { at: [440, -19.5, 177], face: 'left', text: '연차 휴가는 며칠이야?', size: 11.5, cls: 'light' });
+      const lamps = {};
+      const lampG = grp('lamps');
+      STATES.forEach((s, i) => {
+        lamps[s] = panel(lampG, { x: 431 + i * 62, y: -19.6, w: 61, h: 22, z: 170, tone: 'mute' });
+        faceText(lampG, { at: [434 + i * 62, -19.3, 177], face: 'left', text: s, size: 11, fit: 56 });
+      });
+      const skel = grp('skel');
+      [200, 226, 150].forEach((w, i) => panel(skel, { x: 442, y: -19.4, w, h: 14, z: 134 - i * 26, tone: ['#e6e6e1', '#e6e6e1', '#e6e6e1'] }));
+      const text = grp('text');
+      const rows = LINES.map((_, i) => faceText(text, { at: [442, -19, 142 - i * 27], face: 'left', text: '가', size: 14.5 }));
+      const err = grp('err');
+      panel(err, { x: 440, y: -18.6, w: 230, h: 26, z: 14, tone: 'bad' });
+      faceText(err, { at: [448, -18.2, 22], face: 'left', text: '연결이 끊겼습니다 · 다시 시도', size: 13, fit: 214 });
+
+      // 인용 카드 (본문 아래)
+      const C = [['C-1', '0.94', '취업규칙'], ['C-2', '0.88', '복지제도'], ['C-3', '0.71', 'HR FAQ']];
+      const slots = grp('slots'), cards = grp('cards');
+      C.forEach(([id, sc, src], i) => {
+        const x = 436 + i * 84;
+        box(slots, { x, y: 8, w: 78, d: 64, h: 7, dash: true });
+        box(cards, { x, y: 8, w: 78, d: 64, h: 7, tone: 'cache' });
+        faceText(cards, { at: [x + 7, 30, 7.5], face: 'top', text: id + ' ' + sc, size: 11.5, fit: 68 });
+        faceText(cards, { at: [x + 7, 54, 7.5], face: 'top', text: src, size: 12, fit: 66 });
+      });
+
+      // 꼬리표
+      tag('blank', { at: [560, -19, 100], text: '4.8초 동안 빈 화면', dx: 0, dy: -10, tone: 'bad' });
+      tag('broken', { at: [650, -19, 170], text: '끊긴 거 아냐?', dx: 104, dy: -10, hand: true, tone: 'bad' });
+      tag('t48', { at: [RX + 480, 151, 14], text: 'TTFT 4.8s', dx: 66, dy: -20, tone: 'bad mono' });
+      tag('t03', { at: [RX + 30, 151, 14], text: 'TTFT 0.3s', dx: -60, dy: 60, tone: 'brand mono' });
+      tag('search', { at: [-128, 22, 4], text: '검색 0.2s', dx: -62, dy: 36, tone: 'mono' });
+      tag('gen', { at: [10, -40, 78], text: '생성 4.6s', dx: 40, dy: -26, tone: 'mono' });
+      tag('invoke', { at: [15, 118, 4], text: 'invoke: 쌓아 두기', dx: -86, dy: 52, tone: 'bad' });
+      tag('astream', { at: [200, 0, 14], text: 'astream: 나오는 즉시 보낸다', dx: 60, dy: -80, tone: 'brand' });
+      tag('plain', { at: [330, 0, 14], text: 'StreamingResponse', dx: 0, dy: -110, tone: 'mono' });
+      tag('reader', { at: [440, -19, 120], text: 'reader.read() 반복', dx: -30, dy: -140, tone: 'mono' });
+      tag('fmt', { at: [evX(2) + 31, 0, 32], text: 'event: 이름 + data: JSON', dx: 60, dy: -76, tone: 'brand mono' });
+      tag('es', { at: [430, -20, 120], text: 'EventSource', dx: -50, dy: -110, tone: 'brand mono' });
+      tag('mime', { at: [240, 18, 4], text: 'text/event-stream', dx: -96, dy: 26, tone: 'mono' });
+      tag('aside', { at: [15, 118, 4], text: 'cite_payload 보관', dx: -96, dy: 48, tone: 'brand' });
+      tag('cards', { at: [688, 60, 7], text: '본문이 끝난 뒤 한 번', dx: 108, dy: -22, tone: 'brand' });
+      tag('ph', { at: [688, 60, 7], text: '출처 확인 중…', dx: 88, dy: -22, tone: 'mute' });
+      tag('cut', { at: [236, 0, 54], text: '토큰 #6에서 끊김', dx: 40, dy: -66, tone: 'bad' });
+      tag('retry', { at: [10, -40, 78], text: '800ms 뒤 재시도 · 최대 2회', dx: 96, dy: -34, tone: 'brand' });
+
+      Object.assign(FLOW, {
+        find: { path: [[-118, 0], [-30, 0]], rate: 1, speed: 110, tone: 'db' },
+        tok: { path: BELT, rate: 2.6, speed: 230, tone: 'user', front: true },
+        chunk: { path: BELT, rate: 2.6, speed: 230, tone: 'user', front: true },
+      });
+
+      let shown = -1, stacked = -1;
+      return {
+        draw(v, dt, s) {
+          const n = Math.round(v.tok);
+          if (n !== shown) {
+            let left = n;
+            LINES.forEach((ws, i) => { rows[i]._say(ws.slice(0, Math.max(0, left)).join('')); left -= ws.length; });
+            shown = n;
+          }
+          const p = Math.round(v.pile);
+          if (p !== stacked) { cubes.forEach((c) => c.g.classList.toggle('off', c.k >= p)); stacked = p; }
+          const t = v.t / 1000, first = ((s.v && s.v.ttft) || 300) / 1000;
+          reshape(waitBar, { w: Math.max(0.5, Math.min(t, first) * SEC) });
+          reshape(okBar, { x: RX + first * SEC, w: Math.max(0.5, (t - first) * SEC) });
+          okBar.style.opacity = t > first ? 1 : 0;
+        },
+        state(name) { STATES.forEach((s) => ISO.paint(lamps[s], s === name ? { idle: 'app', loading: 'user', streaming: 'ok', error: 'bad' }[s] : 'mute')); },
+        enter(s) { this.state((s.my || {}).ux); },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '일괄 응답', title: '다 될 때까지 아무것도 내놓지 않는다',
+        body: ['코스 요리를 전부 완성한 뒤에야 한꺼번에 내오는 식당과 같습니다. 문서를 찾는 데 0.2초, LLM이 답을 쓰는 데 4.6초가 걸립니다.', '<b>invoke</b>는 마지막 토큰이 나올 때까지 기다렸다가 돌아옵니다. 그동안 만든 토큰은 서버에 쌓여 있고 화면은 비어 있습니다.'],
+        code: ['batch.py', 8, 16, [9, 10, 14, 16]],
+        v: { ...BATCH, tok: 17, t: 4800, pile: 0 }, show: [...BASE, 'bar', 'pile'], tags: ['search', 'gen', 'invoke'], spot: 'srv', flows: [],
+        board: { h: '시나리오 값 (예시)', rows: [['검색', '0.2s'], ['생성', '4.6s'], ['첫 글자', '<span class="bad">4.8s</span>']] },
+        run: async (api) => {
+          api.set({ t: 0, tok: 0, pile: 0 }, 0);
+          await api.wait(500); if (!api.alive()) return;
+          api.shoot({ path: [[-118, 0], [-30, 0]], tone: 'db', speed: 200 });
+          api.set({ t: 200 }, 500);
+          await api.wait(550); if (!api.alive()) return;
+          api.set({ t: 4800, pile: 17 }, 4600);
+          await api.wait(4700); if (!api.alive()) return;
+          api.set({ pile: 0 }, 300);
+          await api.shoot({ path: BELT, tone: 'user', speed: 420, size: 26, front: true }); if (!api.alive()) return;
+          api.set({ tok: 17 }, 0);
+        } },
+      { g: '문제', nm: '빈 화면 4.8초', title: '첫 글자까지 걸린 시간이 곧 전체 시간',
+        body: ['화면에 첫 글자가 보일 때까지 걸린 시간을 <b>TTFT</b>(Time To First Token)라고 합니다. 일괄 응답에서는 TTFT가 전체 시간과 같습니다.', '프론트도 res.json()이 끝날 때까지 기다렸다가 17토큰을 한 번에 꽂습니다. 답이 길수록 빈 화면도 길어지고, 사용자는 끊겼다고 의심합니다.'],
+        code: ['batch.py', 18, 28, [19, 20, 21, 24, 25]],
+        v: { ...BATCH, tok: 0, t: 4700, pile: 16 }, show: [...BASE, 'bar', 'pile'], tags: ['blank', 'broken', 't48'], spot: null, flows: [],
+        board: null },
+      { g: '해법', nm: '토큰 즉시 전송', title: '한 접시씩, 만드는 즉시 내보낸다',
+        body: ['<b>astream</b>은 LLM이 토큰을 만들 때마다 조각을 건네줍니다. 받자마자 yield하면 쌓아 둘 것이 없습니다.', '검색 0.2초 뒤 첫 토큰이 0.1초 만에 나오면 TTFT는 0.3초입니다. 검색이 느리거나 모델이 오래 추론하면 그만큼 첫 글자도 늦어집니다.'],
+        code: ['stream.py', 6, 18, [7, 11, 15, 16, 18]],
+        v: { ...STREAM, tok: 17, t: 4800, pile: 0 }, show: [...BASE, 'bar'], tags: ['astream', 't03'], spot: null, flows: [],
+        board: { h: '첫 글자까지 (예시)', rows: [['검색', '0.2s'], ['첫 토큰', '0.1s'], ['TTFT', '<span class="ok">0.3s</span>']] },
+        run: async (api) => {
+          api.set({ t: 0, tok: 0 }, 0);
+          await api.wait(500); if (!api.alive()) return;
+          api.shoot({ path: [[-118, 0], [-30, 0]], tone: 'db', speed: 260 });
+          api.set({ t: 300 }, 700);
+          await api.wait(700); if (!api.alive()) return;
+          api.flow('tok');
+          await api.wait(300); if (!api.alive()) return;
+          api.set({ t: 4800, tok: 17 }, 6000);
+          await api.wait(5200); if (!api.alive()) return;
+          api.flow('tok', false);
+        } },
+      { g: '해법', nm: '서버와 화면 잇기', title: '서버는 조각을 흘리고, 화면은 이어 붙인다',
+        body: ['StreamingResponse는 제너레이터가 내놓는 조각을 그대로 내보냅니다. 프론트는 reader.read()를 되풀이하며 받은 글자를 답 뒤에 붙입니다.', '한글은 UTF-8에서 3바이트라 조각 경계에서 잘릴 수 있습니다. <b>{ stream: true }</b>를 줘야 남은 바이트를 다음 조각과 합쳐 읽습니다.'],
+        call: ['주의', '{ stream: true }를 빼면 글자가 �로 깨질 때가 있습니다.'],
+        code: ['stream.py', 20, 33, [20, 21, 27, 28, 30, 32]],
+        v: { ...STREAM, tok: 12, t: 3300, pile: 0 }, show: [...BASE, 'bar'], tags: ['plain', 'reader'], spot: null, flows: ['chunk'],
+        board: null },
+      { g: '결과', nm: '체감 16배', title: '전체 시간은 같은데 기다린 느낌이 다르다',
+        body: ['두 방식 모두 답이 끝나는 시각은 4.8초입니다. 달라진 것은 첫 글자가 보이는 시각뿐입니다. 4.8초에서 0.3초로 16배 빨라졌습니다.', '글자가 흐르기 시작하면 사용자는 “이미 답하고 있다”고 느끼고, 끝까지 기다리는 대신 읽기 시작합니다.'],
+        call: ['핵심', '스트리밍은 답을 빨리 만드는 기술이 아니라 빨리 보여 주는 기술입니다.'],
+        code: ['stream.py', 35, 37, [36, 37]],
+        v: { ...STREAM, tok: 17, t: 4800, pile: 0 }, show: [...BASE, 'bar'], tags: ['t03'], spot: null, flows: [],
+        board: { h: '일괄 → 스트리밍 (예시)', cmp: [['첫 글자', 4800, 300, 'ms'], ['전체', 4800, 4800, 'ms']] } },
+      { g: '해법', nm: 'SSE 형식', title: '조각마다 이름표를 붙인다',
+        body: ['글자만 흘리면 이것이 답인지, 인용인지, 끝났다는 신호인지 구분할 수 없습니다. SSE(Server-Sent Events)는 메시지마다 <b>event</b> 이름과 <b>data</b>를 적습니다.', '빈 줄 하나가 메시지의 끝입니다. data를 JSON으로 감싸면 토큰 안의 줄바꿈도 \\n으로 바뀌어 형식이 깨지지 않습니다.'],
+        code: ['sse-server.py', 8, 10, [8, 9, 10]],
+        v: { ...STREAM, tok: 0, t: 0, pile: 0 }, show: [...BASE, 'bar', ...EVS], tags: ['fmt'], spot: null, flows: [],
+        board: { h: '메시지 하나', l: 'event: <span class="hi">token</span>\ndata: "연차 "\n(빈 줄)' } },
+      { g: '해법', nm: '이벤트 순서', title: '검색 완료, 토큰, 인용, 끝을 차례로 알린다',
+        body: ['meta와 retrieved가 먼저 나가면 화면은 답이 나오기 전부터 “문서 3건을 찾았다”고 알려 줄 수 있습니다. 그다음 token이 줄지어 나갑니다.', '본문이 끝나면 cite가 한 번, 마지막에 done이 나갑니다. 프론트는 done을 받고 연결을 닫습니다.'],
+        code: ['sse-server.py', 15, 32, [17, 21, 26, 29, 32]],
+        v: { ...STREAM, tok: 17, t: 4800, pile: 0 }, show: [...BASE, 'bar', 'cards', ...EVS], tags: [], spot: null, flows: [],
+        board: { h: '이벤트 로그 (예시)', rows: [['0 · 200ms', 'meta · retrieved'], ['320ms~', 'token …'], ['4,700ms', 'cite'], ['4,800ms', 'done']] },
+        run: async (api) => {
+          api.set({ t: 0, tok: 0 }, 0); api.node('cards', false);
+          EVS.forEach((e) => api.node(e, false));
+          await api.wait(600); if (!api.alive()) return;
+          api.node('ev0', true); await api.wait(500); if (!api.alive()) return;
+          api.set({ t: 200 }, 300); api.node('ev1', true); await api.wait(700); if (!api.alive()) return;
+          api.set({ t: 300 }, 200); api.node('ev2', true); await api.wait(300); if (!api.alive()) return;
+          api.set({ t: 4700, tok: 17 }, 4000); await api.wait(3700); if (!api.alive()) return;
+          api.node('ev3', true); await api.wait(500); if (!api.alive()) return;
+          api.node('cards', true); await api.wait(500); if (!api.alive()) return;
+          api.set({ t: 4800 }, 200); api.node('ev4', true);
+        } },
+      { g: '원리', nm: 'EventSource', title: '브라우저가 이벤트를 받아 준다',
+        body: ['응답의 Content-Type이 <b>text/event-stream</b>이어야 브라우저가 SSE로 읽습니다. 프론트는 이벤트 이름마다 리스너를 답니다.', 'EventSource는 GET만 보내고 끊기면 스스로 다시 연결합니다. 이때 요청을 처음부터 다시 하므로 답이 두 번 붙지 않게 다뤄야 합니다. 양방향이 필요하면 WebSocket을 씁니다.'],
+        code: ['sse-server.py', 34, 46, [36, 37, 41, 42, 43, 44, 46]],
+        v: { ...STREAM, tok: 17, t: 4800, pile: 0 }, show: [...BASE, 'bar', 'cards', ...EVS], tags: ['mime', 'es'], spot: null, flows: [],
+        board: { h: 'FastAPI 0.135부터', l: 'from fastapi.sse import\n  <span class="ok">EventSourceResponse</span>\n핑·no-cache 헤더까지 자동' } },
+      { g: '해법', nm: '인용은 나중에', title: '본문에는 글만, 출처는 끝난 뒤 카드로',
+        body: ['흐르는 답 속에 [C-1] 같은 표시를 섞으면 마크다운이 깨지기 쉽고 LLM이 번호를 틀리기도 합니다. 검색 직후 출처 정보를 <b>cite_payload</b>로 따로 보관해 둡니다.', '토큰만 흘리다가 본문이 끝나면 cite로 세 건을 한 번에 보냅니다. 그 전까지는 “출처 확인 중” 자리를 비워 둡니다.'],
+        call: ['주의', '카드는 “찾은 문서” 목록입니다. 답이 그 문서를 실제로 썼다는 증거는 아닙니다.'],
+        code: ['cite-after.py', 9, 28, [11, 13, 14, 15, 16, 22, 24, 27]],
+        v: { ...STREAM, tok: 17, t: 4800, pile: 0 }, show: [...BASE, 'bar', 'slots', 'cards', 'payload'], tags: ['aside', 'cards'], spot: null, flows: [],
+        board: null,
+        run: async (api) => {
+          api.set({ t: 200, tok: 0 }, 0); api.node('cards', false); api.hide('cards'); api.show('ph');
+          await api.wait(700); if (!api.alive()) return;
+          api.flow('tok'); api.set({ t: 4700, tok: 17 }, 4200);
+          await api.wait(4000); if (!api.alive()) return;
+          api.flow('tok', false); await api.wait(1000); if (!api.alive()) return;
+          await api.shoot({ path: [[15, 60, 8], [15, 0, 12], ...BELT], tone: 'cache', speed: 420, size: 20, front: true }); if (!api.alive()) return;
+          api.node('cards', true); api.set({ t: 4800 }, 300); api.hide('ph'); api.show('cards');
+        } },
+      { g: '해법', nm: '네 가지 상태', title: '화면이 지금 어느 단계인지 말해 준다',
+        body: ['상태를 idle, loading, streaming, error 넷으로 못 박습니다. 요청을 보내면 loading이고 회색 자리표시(스켈레톤)가 뜹니다. 첫 토큰이 오면 streaming입니다.', 'done이 오면 idle로 돌아갑니다. 이때 답은 상태가 아니라 <b>answer가 있는지</b>로 그려야 합니다. streaming일 때만 그리면 끝나는 순간 답이 사라집니다.'],
+        code: ['ux.tsx', 4, 23, [4, 13, 14, 19, 20, 23]],
+        v: { ...STREAM, tok: 17, t: 4800, pile: 0 }, show: [...BASE, 'lamps'], tags: [], spot: null, flows: [], my: { ux: 'idle' },
+        board: { h: '상태가 바뀌는 순간', rows: [['start()', 'loading'], ['첫 token', 'streaming'], ['done', 'idle'], ['onerror', '<span class="bad">error</span>']] },
+        run: async (api) => {
+          const S = api.scene;
+          api.set({ t: 0, tok: 0 }, 0); S.state('idle');
+          await api.wait(700); if (!api.alive()) return;
+          S.state('loading'); api.node('skel', true); api.set({ t: 300 }, 1500);
+          await api.wait(1600); if (!api.alive()) return;
+          api.node('skel', false); S.state('streaming'); api.flow('tok'); api.set({ t: 4800, tok: 17 }, 4500);
+          await api.wait(4300); if (!api.alive()) return;
+          api.flow('tok', false); await api.wait(1200); if (!api.alive()) return;
+          S.state('idle');
+        } },
+      { g: '주의', nm: '끊겼을 때', title: '끊기면 멈춘 자리를 숨기지 않는다',
+        body: ['여섯 번째 토큰에서 연결이 끊겼습니다. 코드는 연결을 직접 닫아 브라우저의 자동 재연결을 막고, error로 바꾼 뒤 800ms 뒤에 최대 두 번 다시 시도합니다.', '다시 시작할 때 답을 비우므로 글이 겹치지 않습니다. 성공하면 재시도 횟수도 0으로 되돌려야 다음 질문에서 또 두 번을 쓸 수 있습니다.'],
+        call: ['주의', '스트림이 시작되면 이미 200을 보낸 뒤라 5xx로 바꿀 수 없습니다. 실패도 이벤트로 알립니다.'],
+        code: ['ux.tsx', 25, 33, [26, 27, 29, 30, 31]],
+        v: { ...STREAM, tok: 6, t: 1900, pile: 0 }, hudOff: ['total'], show: [...BASE, 'lamps', 'cut', 'err'], tags: ['cut', 'retry'], spot: null, flows: [], my: { ux: 'error' },
+        board: null,
+        run: async (api) => {
+          const S = api.scene;
+          api.set({ t: 300, tok: 0 }, 0); S.state('streaming'); ['cut', 'err'].forEach((n) => api.node(n, false)); api.hide('cut'); api.hide('retry');
+          await api.wait(400); if (!api.alive()) return;
+          api.flow('tok'); api.set({ t: 1900, tok: 6 }, 2200);
+          await api.wait(2300); if (!api.alive()) return;
+          api.flow('tok', false); api.node('cut', true); api.show('cut');
+          await api.wait(700); if (!api.alive()) return;
+          S.state('error'); api.node('err', true); await api.wait(500); if (!api.alive()) return;
+          api.show('retry');
+        } },
+      { g: '정리', nm: '단계를 보여 주기', title: '스피너 하나로 뭉뚱그리지 않는다',
+        body: ['검색 중에는 스켈레톤, 답하는 중에는 흐르는 글, 끊기면 다시 시도 단추, 끝나면 인용 카드를 보여 줍니다. 상태마다 다른 화면이 있으면 사용자는 기다릴지 다시 물을지 판단할 수 있습니다.', '서버는 이벤트로 단계를 알리고, 화면은 그 단계를 그대로 그립니다.'],
+        call: ['정리', '첫 글자는 빨리, 인용은 본문 뒤에, 상태는 눈에 보이게.'],
+        code: ['ux.tsx', 36, 50, [38, 39, 40, 41, 45, 50]],
+        v: { ...STREAM, tok: 17, t: 4800, pile: 0 }, show: [...BASE, 'lamps', 'cards'], tags: ['t03'], spot: null, flows: [], my: { ux: 'idle' },
+        board: { h: '상태 → 화면', rows: [['loading', '스켈레톤'], ['streaming', '흐르는 글'], ['error', '다시 시도'], ['cite 도착', '인용 카드']] } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
