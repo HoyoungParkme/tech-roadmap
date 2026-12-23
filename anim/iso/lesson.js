@@ -11,10 +11,9 @@
      viewBox: [x, y, w, h],              // 세계 → 화면 틀 (고정)
      boardPos: 'bl' | 'tl' | 'tr' | 'br',// 설명 카드 자리: 장면이 비어 있는 구석
      legend: [['#fde0a8', '요청'], ...],
-     code:  { 'file.py': ['줄', ...] },   // 기존 챕터 코드 그대로
      learn: [['배울 내용', 이 단계 번호(0부터)부터 체크], ...],
      build(ctx) { ... return { draw(v) {} } },  // 장면을 세운다. ctx 는 아래
-     steps: [{ g, nm, title, body: ['<p> 내용'], call: ['핵심'|'주의'|'정리', '글'], code: [file, from, to, [강조 줄]],
+     steps: [{ g, nm, title, body: ['<p> 내용'], call: ['핵심'|'주의'|'정리', '글'],
                v: {수치}, show: [노드 id], tags: [꼬리표 id], spot: 고리 id | null, flows: [흐름 id],
                board: { h, l } | { h, cmp: [[이름, 전, 후, 단위]] } | { h, rows: [[칸...]], head } | null, run: async (api) => {} }],
    })
@@ -165,30 +164,19 @@
 
     /* 설명 패널 */
     const narr = document.getElementById('narr');
-    let codeOpen = false;
     function renderNarr(i) {
       const s = C.steps[i];
-      let codeHtml = '';
-      if (s.code) {
-        const [file, a, z, hl = []] = s.code;
-        const src = (C.code || {})[file] || [];
-        const lines = src.slice(a - 1, z).map((t, k) => `<div class="${hl.includes(a + k) ? 'h' : ''}"><i>${a + k}</i>${esc(t) || ' '}</div>`).join('');
-        codeHtml = `<details class="nr-code" ${codeOpen ? 'open' : ''}><summary><span>코드 보기</span><span class="f">${file} · ${a}–${z}</span></summary><pre>${lines}</pre></details>`;
-      }
       const next = C.steps[i + 1];
       narr.innerHTML = `
         <div class="nr-top"><span class="nr-count">${i + 1} / ${C.steps.length}</span><span class="nr-tag ${s.g}">${s.g}</span></div>
         <h2>${escT(s.title)}</h2>
         <div class="nr-body">${s.body.map((p) => `<p>${p}</p>`).join('')}</div>
         ${s.call ? `<div class="nr-call ${s.call[0]}"><b>${s.call[0]}</b>${s.call[1]}</div>` : ''}
-        ${codeHtml}
         <div class="nr-nav">
           <button class="pf-btn" id="prev" ${i === 0 ? 'disabled' : ''}>← 이전</button>
           <button class="pf-btn primary" id="next">${next ? `<span>다음: ${escT(next.nm)}</span><span>→</span>` : `<span>${M.next ? '다음 챕터' : '처음으로'}</span><span>→</span>`}</button>
         </div>
         <div class="nr-keys"><kbd>←</kbd> <kbd>→</kbd> 단계 · <kbd>R</kbd> 다시 보기 · <kbd>Space</kbd> 흐름 멈춤</div>`;
-      const d = narr.querySelector('details');
-      if (d) d.addEventListener('toggle', (e) => (codeOpen = e.target.open));
       narr.querySelector('#prev').onclick = () => go(cur - 1);
       narr.querySelector('#next').onclick = () => (next ? go(cur + 1) : M.next ? location.assign(M.next) : go(0));
     }
