@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>학습 안정화 — 배치 정규화·드롭아웃 · Deep Learning</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* Deep Learning V-1-1. 학습 안정화 — 배치 정규화·드롭아웃
+   장면: 왼쪽 위 입력 배치 → Linear 4층(뉴런 큐브) → FC head 로 흐르는 망. 층마다 뒤에 "활성값 std 기둥"(점선 = std 1 기준)이 서서
+   초기화·BN 에 따라 자라거나 줄고, BN 판·러닝 통계 통·정규화 축 텐서·Dropout 마스크·클리핑 기둥이 차례로 붙는다. */
+(() => {
+  const { P, el, box, server, link, label, faceText, reshape, paint, dashed, sortDepth } = ISO;
+
+  // 기존 챕터의 코드 (dl/part5/V-1-1.html 에서 그대로, 틀린 줄만 그 자리에서 고침)
+  const CODE = {
+    'v1_init.py': ["\"\"\"","stabilize.py — v1: 가중치 초기화부터 바로잡는다","증상: loss 2.30 고정 / 원인 1순위: 초기화","\"\"\"","import torch","import torch.nn as nn","","","class MLP(nn.Module):","    def __init__(self, dim: int = 512, depth: int = 4):","        super().__init__()","        self.layers = nn.ModuleList(","            [nn.Linear(dim, dim) for _ in range(depth)])","        self.act = nn.ReLU()","","    def forward(self, x):","        for layer in self.layers:","            x = self.act(layer(x))","        return x","","torch.manual_seed(0)","model = MLP()","","# ❌ 실패 1: 전부 0 — 모든 뉴런이 영원히 동일 (대칭 미붕괴)","# for p in model.parameters(): nn.init.zeros_(p)","","# ❌ 실패 2: 분산 과대 — 층마다 활성값 폭주/포화","# nn.init.normal_(layer.weight, std=1.2)","","# ✅ ReLU 계열은 He(kaiming): Var(W) = 2 / fan_in","for layer in model.layers:","    nn.init.kaiming_normal_(layer.weight,","                            mode=\"fan_in\",","                            nonlinearity=\"relu\")","    nn.init.zeros_(layer.bias)","","# tanh/sigmoid 계열은 Xavier: Var(W) = 2 / (fan_in + fan_out)","# nn.init.xavier_normal_(layer.weight)","","# 검증: 층별 활성값 std가 1 근처로 유지되는지 순전파로 확인","x = torch.randn(96, 512)","for i, layer in enumerate(model.layers):","    x = model.act(layer(x))","    print(f\"layer {i}: act std = {x.std():.3f}\")","# he → 0.828 / 0.840 / 0.794 / 0.768 (seed 0) / std=1.2 → 4층째 약 1e5"],
+    'v2_batchnorm.py': ["\"\"\"","stabilize.py — v2: Linear/Conv 뒤에 BatchNorm 배치","패턴: Linear → BN → ReLU (BN이 분포를 다림질)","\"\"\"","import torch","import torch.nn as nn","","","class ConvBlock(nn.Module):","    \"\"\"Conv → BN → ReLU — CNN 표준 블록.\"\"\"","","    def __init__(self, c_in: int, c_out: int):","        super().__init__()","        self.conv = nn.Conv2d(c_in, c_out, 3, padding=1,","                              bias=False)  # BN의 β가 bias 역할","        self.bn = nn.BatchNorm2d(c_out)","        self.act = nn.ReLU(inplace=True)","","    def forward(self, x):","        return self.act(self.bn(self.conv(x)))","","","# BN이 내부에서 하는 일 (train 모드):","#   mu    = x.mean(dim=(0, 2, 3))        # 미니배치 평균","#   var   = x.var(dim=(0, 2, 3), unbiased=False)  # 미니배치 분산","#   x_hat = (x - mu) / sqrt(var + eps)   # 정규화: N(0,1)","#   y     = gamma * x_hat + beta         # 학습되는 재조정","# gamma/beta 덕에 \"필요하면 정규화를 되돌릴\" 표현력 유지","","model = nn.Sequential(","    ConvBlock(3, 64), ConvBlock(64, 128),","    nn.AdaptiveAvgPool2d(1), nn.Flatten(),","    nn.Linear(128, 10),",")","","# 효과: 분포가 안정 → 큰 lr 허용 → 수렴 수 배 가속","optimizer = torch.optim.SGD(model.parameters(),","                            lr=0.1,  # BN 덕에 큰 lr 도 버틴다","                            momentum=0.9)"],
+    'v3_modes.py': ["\"\"\"","stabilize.py — v3: BN의 두 함정과 대안 정규화","함정 1: model.eval() 누락 / 함정 2: 작은 배치","\"\"\"","import torch","import torch.nn as nn","","# ── 함정 1: train/eval 모드 ───────────────────────","# train: 미니배치 통계로 정규화 + 러닝 통계 갱신","# eval : 러닝 통계(running_mean/var)로 정규화","","model.train()","for x, y in train_loader:","    loss = criterion(model(x), y)","    ...","","model.eval()                  # ← 이 한 줄을 빼먹으면","with torch.no_grad():         #    추론이 배치 구성에 따라 출렁","    preds = model(test_x)","# 주의: no_grad()는 그래디언트만 차단.","#       BN/Dropout 모드 전환은 오직 eval()이 한다.","","# ── 함정 2: 배치가 작으면 BN 통계가 노이즈 ────────","# batch 2~4 (대형 이미지 · 메모리 한계) → BN이 오히려 해악","","# 대안 1: LayerNorm — 샘플 내부 특징 차원으로 정규화","#          배치 크기 무관 → Transformer/NLP 표준","block = nn.Sequential(","    nn.Linear(512, 512),","    nn.LayerNorm(512),","    nn.GELU(),",")","","# 대안 2: GroupNorm — 채널을 그룹으로 묶어 정규화","#          batch=1 detection/segmentation에서 BN 대체","conv = nn.Sequential(","    nn.Conv2d(64, 128, 3, padding=1),","    nn.GroupNorm(num_groups=32, num_channels=128),","    nn.ReLU(),",")","","# 선택 기준:","#   CNN + batch ≥ 16       → BatchNorm","#   Transformer / 시퀀스   → LayerNorm","#   batch 1~4 비전 태스크  → GroupNorm"],
+    'v4_dropout.py': ["\"\"\"","stabilize.py — v4: 과적합 처방 — Dropout","증상: train 0.03 / val 1.38 역주행 (암기)","\"\"\"","import torch","import torch.nn as nn","","","class Classifier(nn.Module):","    def __init__(self, p_drop: float = 0.4):","        super().__init__()","        self.backbone = nn.Sequential(       # Conv층: BN만","            ConvBlock(3, 64), ConvBlock(64, 128),","            nn.AdaptiveAvgPool2d(1), nn.Flatten(),","        )","        self.head = nn.Sequential(           # FC층: Dropout","            nn.Linear(128, 256), nn.ReLU(),","            nn.Dropout(p=p_drop),","            nn.Linear(256, 10),","        )","","    def forward(self, x):","        return self.head(self.backbone(x))","","","# Dropout이 내부에서 하는 일 (inverted dropout):","#   train: mask = (rand(shape) > p)          # p 확률로 0","#          y = x * mask / (1 - p)            # 기대값 보정","#   eval : y = x                             # 전부 켜고 그대로","# → 학습 때 미리 나눠두므로 eval()만 부르면 스케일 끝","","# 매 스텝 다른 서브넷이 학습 = 앙상블 효과 + 공적응 방지","# (어떤 뉴런도 \"옆이 꺼질 수 있다\"는 전제로 학습된다)","","# ⚠ BN과 Dropout 동시 사용의 미묘함:","#   Dropout이 바꾸는 분산을 BN 러닝 통계가 잘못 흡수","#   → 관행: Conv 구간은 BN만, Dropout은 FC head에만","","model = Classifier(p_drop=0.4)","model.train()   # Dropout ON  (마스크 매 스텝 재추첨)","model.eval()    # Dropout OFF (전 뉴런 사용, 보정 불필요)"],
+    'final_recipe.py': ["\"\"\"","stabilize.py — 최종: 표준 레시피 + 학습 진단 체크","레시피: He 초기화 + BN(or LN) + AdamW + 클리핑","\"\"\"","import torch","import torch.nn as nn","","model = Classifier(p_drop=0.4)","","# 1) 초기화: ReLU 계열 전 층 He","for m in model.modules():","    if isinstance(m, (nn.Conv2d, nn.Linear)):","        nn.init.kaiming_normal_(m.weight,","                                nonlinearity=\"relu\")","        if m.bias is not None:","            nn.init.zeros_(m.bias)","","# 2) 옵티마이저: AdamW + weight decay (과적합 보험)","optimizer = torch.optim.AdamW(model.parameters(),","                              lr=3e-4,","                              weight_decay=0.01)","prev_val = float(\"inf\")","for epoch in range(40):","    model.train()                       # BN·Dropout ON","    for x, y in train_loader:","        optimizer.zero_grad()","        loss = criterion(model(x), y)","        loss.backward()","        # 3) NaN 보험: gradient clipping","        torch.nn.utils.clip_grad_norm_(","            model.parameters(), max_norm=1.0)","        optimizer.step()","","    model.eval()                        # 러닝 통계·전 뉴런","    with torch.no_grad():","        val_loss = evaluate(model, val_loader)","","    # 4) 진단 체크 — 증상별 처방","    if not torch.isfinite(loss):","        raise RuntimeError(\"NaN → lr 낮추고 클리핑 확인\")","    if epoch > 5 and loss.item() > 2.0:","        print(\"loss 정체 → 초기화/lr/데이터 파이프라인\")","    if val_loss > prev_val and loss.item() < 0.3:","        print(\"과적합 → Dropout/증강/weight decay 순서로\")","    prev_val = val_loss"],
+  };
+
+  // 세계 좌표의 주요 위치
+  const LX = [110, 210, 310, 410];          // Linear 4층
+  const HX = 520;                            // FC head
+  const NY = [-55, -33, -11, 11, 33, 55];    // 층의 뉴런 6개
+  const HY = [-77, -55, -33, -11, 11, 33, 55, 77]; // head 뉴런 8개
+  const PY = -118;                           // std 기둥 줄
+  const T0 = [240, -440];                    // 정규화 축 텐서 (N 4 × C 8)
+  const TK = [420, -262];                    // 러닝 통계 통
+  const GP = [430, -300];                    // 그래디언트 노름 기둥
+  const REF = 70;                            // std 1 높이
+  const hOf = (s) => (s <= 1.3 ? REF * s : Math.min(160, 91 + 14 * Math.log10(s / 1.3))); // 1.3 넘으면 로그 눈금
+  const fmtStd = (v) => (v < 0.0005 ? '0' : v >= 100 ? '약 ' + v.toExponential(0).replace('e+', 'e') : v.toFixed(3));
+
+  // 수치 묶음: s1~s4 = 층별 활성값 std(ReLU 뒤)
+  const S = (a, o) => ({ s1: a[0], s2: a[1], s3: a[2], s4: a[3], std4: a[3], tank: 0, g: 26, mode: 'train', ...o });
+  const DEF = S([0.34, 0.12, 0.05, 0.029], { init: 'PyTorch 기본', norm: '없음' }); // 4층 0.029 만 원본 실측, 앞 층은 그림용
+  const ZERO = S([0, 0, 0, 0], { init: '전부 0', norm: '없음' });
+  const BIG = S([16, 350, 7800, 1e5], { init: 'std=1.2', norm: '없음' }); // 4층 약 1e5 만 원본 실측, 앞 층은 그림용
+  const HE = S([0.828, 0.840, 0.794, 0.768], { init: 'He', norm: '없음' });
+  const XAV = { s1: 0.586, s2: 0.420, s3: 0.281, s4: 0.192, std4: 0.192, init: 'Xavier' };
+  const BN = S([0.584, 0.584, 0.584, 0.584], { init: 'std=1.2', norm: 'BatchNorm' }); // ReLU(N(0,1)) 의 std = 0.584 (원본: 0.58~0.60)
+  const LAYERS = ['L1', 'L2', 'L3', 'L4'], PIL = ['p1', 'p2', 'p3', 'p4'], BNS = ['bn1', 'bn2', 'bn3', 'bn4'];
+  const BASE = ['batch', ...LAYERS, ...PIL];
+  const NET = [...BASE, ...BNS];
+  const NETNP = ['batch', ...LAYERS, ...BNS]; // std 기둥 없이 (Dropout 단계)
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'Deep Learning', topicId: 'dl', part: 'Part Ⅴ. 현장 투입', id: 'V-1-1', kick: 'Part Ⅴ. 현장 투입 · 챕터 1 / 4',
+      title: '학습 안정화 — 배치 정규화·드롭아웃', sub: 'loss가 멈추거나 튀거나 val만 나빠질 때, 무엇부터 만질까.',
+      chips: ['실무'], back: '../index.html', old: '../part5/V-1-1.html', next: './V-1-2.html',
+    },
+    hud: [
+      { k: 'std4', label: '4층째 활성값 std', fmt: fmtStd, tone: (v) => (v < 0.25 || v > 3 ? 'bad' : 'good') },
+      { k: 'init', label: '초기화' },
+      { k: 'norm', label: '정규화' },
+      { k: 'mode', label: '모드' },
+    ],
+    init: DEF,
+    viewBox: [-345, -175, 1070, 512],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '입력 배치'], ['#c2d5f7', '뉴런'], ['#a3e1d5', 'BN·정규화'], ['#c5e9b7', 'std 정상'], ['#f8bdbd', '소멸·폭주']],
+    code: CODE,
+    learn: [['초기화가 층별 활성값 분포를 정하는 방식', 3], ['BatchNorm의 원리와 train/eval 함정', 6], ['배치가 작을 때 LayerNorm·GroupNorm', 7], ['Dropout과 증상별 처방 순서', 11]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const quiet = (f) => ISO.quiet(f);
+      link(L.link, [[0, 0], [HX + 24, 0]]);
+
+      // 입력 배치: 샘플 시트 4장
+      const gB = node('batch', el('g', { class: 'n' }, L.node)); gB._at = [-24, 0, 0];
+      for (let k = 0; k < 4; k++) box(gB, { x: -44, y: -50, w: 40, d: 100, h: 5, z: k * 7, tone: 'user', noShadow: k > 0 });
+
+      // Linear 4층: 바닥 판 + 뉴런 6개
+      const neurons = [];
+      LX.forEach((x, i) => {
+        const g = node(LAYERS[i], el('g', { class: 'n' }, L.node)); g._at = [x, 0, 0];
+        box(g, { x: x - 14, y: -70, w: 28, d: 140, h: 4, tone: 'mute' });
+        NY.forEach((y) => neurons.push(box(g, { x: x - 7, y: y - 7, w: 14, d: 14, h: 14, z: 4, tone: 'app', noShadow: true })));
+        label(g, { at: [x, 84, 0], text: 'L' + (i + 1), dy: 14, cls: 'mono' });
+      });
+      // BN 판: Linear 바로 뒤
+      LX.forEach((x, i) => { const g = node(BNS[i], el('g', { class: 'n' }, L.node)); g._at = [x + 30, 0, 0]; box(g, { x: x + 26, y: -70, w: 8, d: 140, h: 30, tone: 'cache' }); });
+      // std 기둥 + std 1 기준(점선) + 값 글자
+      const pillars = LX.map((x, i) => {
+        const g = node(PIL[i], el('g', { class: 'n' }, L.node)); g._at = [x, PY, 0];
+        const b = box(g, { x: x - 11, y: PY - 11, w: 22, d: 22, h: 40, tone: 'ok' });
+        box(g, { x: x - 11, y: PY - 11, w: 22, d: 22, h: REF, dash: true });
+        const t = label(g, { at: [x + 11, PY - 11, 0], text: '', cls: 'mono halo', anchor: 'start', dx: 8, size: 13 });
+        return { b, t, x, cat: null };
+      });
+
+      // FC head: 뉴런 8개 (Dropout 자리)
+      const gH = node('head', el('g', { class: 'n' }, L.node)); gH._at = [HX, 0, 0];
+      box(gH, { x: HX - 14, y: -90, w: 28, d: 180, h: 4, tone: 'mute' });
+      const hn = HY.map((y) => box(gH, { x: HX - 7, y: y - 7, w: 14, d: 14, h: 14, z: 4, tone: 'app', noShadow: true }));
+      label(gH, { at: [HX, 104, 0], text: 'FC head', dy: 14 });
+
+      // 러닝 통계 통 (BN 이 train 때 이동평균으로 채운다)
+      const gT = node('tank', el('g', { class: 'n' }, L.node)); gT._at = [TK[0], TK[1], 0];
+      link(gT, [[LX[3] + 30, -70], [LX[3] + 30, TK[1] + 40], [TK[0], TK[1] + 40]], 'dash');
+      const fill = box(gT, { x: TK[0], y: TK[1], w: 40, d: 40, h: 1, tone: 'cache' });
+      box(gT, { x: TK[0], y: TK[1], w: 40, d: 40, h: 70, dash: true });
+
+      // 정규화 축 텐서: x = N(샘플 4), y = C(채널 8), 높이 = H·W
+      const gX = node('tensor', el('g', { class: 'n' }, L.node)); gX._at = [T0[0] + 32, T0[1] + 64, 0];
+      const cubes = [];
+      for (let s = 0; s < 7 + 4; s++) for (let n = 0; n < 4; n++) { const c = s - n; if (c < 0 || c > 7) continue; cubes.push({ n, c, g: box(gX, { x: T0[0] + n * 16, y: T0[1] + c * 16, w: 13, d: 13, h: 26, tone: 'mute', noShadow: true }) }); }
+      label(gX, { at: [T0[0] + 32, T0[1] + 128, 0], text: 'N · 샘플', dy: 18 });
+      label(gX, { at: [T0[0] + 64, T0[1] + 64, 0], text: 'C · 채널', dx: 44, dy: 10 });
+
+      // 옵티마이저와 클리핑 기둥
+      const gO = node('opt', el('g', { class: 'n' }, L.node)); gO._at = [GP[0], GP[1], 0];
+      const gp = box(gO, { x: GP[0], y: GP[1], w: 24, d: 24, h: 26, tone: 'cache' });
+      box(gO, { x: GP[0] - 6, y: GP[1] - 6, w: 36, d: 36, h: 3, z: 60, tone: 'cache', noShadow: true });
+      const gA = node('adam', server(L.node, { x: 500, y: -240, w: 40, d: 40, h: 36, tone: 'app' })); gA._at = [520, -220, 0];
+      sortDepth(L.node);
+
+      // 바닥 강조 고리
+      spot('p4', [LX[3], PY], 36); spot('net', [260, 0], 170); spot('bn', [LX[0] + 30, 0], 70); spot('tank', [TK[0] + 20, TK[1] + 20], 50);
+      spot('tensor', [T0[0] + 32, T0[1] + 64], 84); spot('head', [HX, 0], 96); spot('opt', [GP[0] + 12, GP[1] + 12], 46);
+
+      // 꼬리표
+      tag('batch', { at: [-24, -50, 26], text: 'x = randn(96, 512)', dx: -80, dy: -40, tone: 'mono' });
+      tag('net', { at: [LX[0], 70, 4], text: 'Linear(512, 512) × 4 + ReLU', dx: -100, dy: 44, tone: 'mono' });
+      tag('loss', { at: [LX[3], 60, 18], text: 'loss 2.30 = ln 10', dx: 120, dy: 40, hand: true, tone: 'bad' });
+      tag('ref', { at: [LX[0] - 11, PY + 11, REF], text: '점선 = std 1', dx: -76, dy: -24, tone: 'mute' });
+      tag('sym', { at: [LX[1] - 7, 55, 18], text: '모든 뉴런이 같은 값 · 같은 기울기', dx: -40, dy: 64, tone: 'bad' });
+      tag('blow', { at: [LX[0], PY, 104], text: '층마다 배수로 폭주', dx: -150, dy: 0, hand: true, tone: 'bad' });
+      tag('he', { at: [LX[1] + 11, PY + 11, 58], text: 'He: Var(W) = 2 / fan_in', dx: 110, dy: -60, tone: 'brand mono' });
+      tag('bn', { at: [LX[0] + 30, 70, 30], text: 'BatchNorm', dx: -80, dy: 40, tone: 'brand' });
+      tag('bnv', { at: [LX[3] + 11, PY + 11, 41], text: 'ReLU 뒤 std 0.58~0.60', dx: 110, dy: -30, tone: 'brand mono' });
+      tag('bias', { at: [LX[1] + 30, 70, 30], text: 'Conv bias=False → β가 대신', dx: 10, dy: 60, tone: 'mono' });
+      tag('lr', { at: [LX[3], 70, 18], text: 'lr 0.1도 버틴다', dx: 40, dy: 60, hand: true, tone: 'brand' });
+      tag('tank', { at: [TK[0] + 40, TK[1] + 20, 70], text: 'running_mean · var', dx: -20, dy: -52, tone: 'mono' });
+      tag('mom', { at: [TK[0] + 40, TK[1] + 40, 20], text: '0.9·running + 0.1·배치', dx: 20, dy: 56, tone: 'mute mono' });
+      tag('nograd', { at: [LX[3], 70, 18], text: 'no_grad() ≠ eval()', dx: 40, dy: 60, hand: true, tone: 'bad' });
+      tag('normT', { at: [T0[0] + 32, T0[1] + 40, 26], text: 'BatchNorm: 채널 하나 × 배치 전체', dx: -150, dy: -40, tone: 'brand' });
+      tag('backbone', { at: [LX[1], -70, 18], text: 'backbone · BN만', dx: -20, dy: -70 });
+      tag('headT', { at: [HX, -90, 18], text: 'head · Dropout p=0.4', dx: 60, dy: -60 });
+      tag('fit', { at: [HX, -84, 18], text: 'val 1.38 ↑', dx: 120, dy: 10, hand: true, tone: 'bad' });
+      tag('scale', { at: [HX, -77, 18], text: '살아남은 값 × 1.67', dx: 110, dy: 0, tone: 'brand mono' });
+      tag('clip', { at: [GP[0], GP[1] + 24, 63], text: 'max_norm = 1.0', dx: -110, dy: -30, tone: 'brand mono' });
+      tag('adam', { at: [500, -200, 36], text: 'AdamW · lr 3e-4 · wd 0.01', dx: -60, dy: 64, tone: 'mono' });
+      tag('dxInit', { at: [LX[1], PY, 58], text: '정체 → 초기화 · lr · 데이터', dx: -90, dy: -70, tone: 'bad' });
+      tag('dxNaN', { at: [GP[0], GP[1] + 24, 60], text: 'NaN → lr ↓ · 클리핑', dx: -130, dy: -40, tone: 'bad' });
+      tag('dxFit', { at: [HX, -77, 18], text: '과적합 → Dropout', dx: 90, dy: -14, tone: 'bad' });
+      tag('dxEval', { at: [LX[3] + 30, 70, 30], text: '서빙만 엉망 → eval()', dx: 30, dy: 70, tone: 'bad' });
+
+      // 흐름: 배치가 층을 차례로 지난다
+      Object.assign(FLOW, {
+        fwd: { path: [[0, 0, 8], [LX[3] + 44, 0, 8]], rate: 1.4, speed: 210, tone: 'user' },
+        fast: { path: [[0, 0, 8], [LX[3] + 44, 0, 8]], rate: 3.2, speed: 360, tone: 'user' },
+        full: { path: [[0, 0, 8], [HX + 24, 0, 8]], rate: 1.6, speed: 230, tone: 'user' },
+      });
+
+      const sc = { norm: null, drop: false, lastNorm: undefined, acc: 0 };
+      const paintNorm = () => {
+        const on = (q) => (sc.norm === 'bn' ? q.c === 2 : sc.norm === 'ln' ? q.n === 1 : sc.norm === 'gn' ? q.n === 1 && q.c < 4 : false);
+        quiet(() => cubes.forEach((q) => paint(q.g, on(q) ? 'cache' : 'mute')));
+      };
+      const remask = () => quiet(() => hn.forEach((b) => { const off = sc.drop && Math.random() < 0.4; dashed(b, off, 'app'); }));
+      sc.enter = (s) => {
+        const neu = (s.my && s.my.neu) || 'app';
+        neurons.forEach((b) => paint(b, neu));
+        sc.norm = (s.my && s.my.norm) || null; sc.lastNorm = undefined;
+        sc.drop = !!(s.my && s.my.drop); sc.acc = 0; remask();
+      };
+      sc.draw = (v, dt, s) => {
+        const lab = (s && s.my && s.my.lab) || null;
+        pillars.forEach((p, k) => {
+          const val = v['s' + (k + 1)], h = Math.max(0.6, hOf(val));
+          reshape(p.b, { h });
+          const cat = val < 0.0005 ? 'mute' : val < 0.25 || val > 3 ? 'bad' : 'ok';
+          if (cat !== p.cat) { quiet(() => paint(p.b, cat)); p.cat = cat; }
+          const show = lab === 'all' || (lab === 'last' && k === 3);
+          const txt = show ? fmtStd(val) : '';
+          if (p.t.textContent !== txt) p.t._say(txt);
+          const [, sy] = P(p.x + 11, PY - 11, h); p.t.setAttribute('y', (sy + 4).toFixed(1)); // 기둥 윗면 오른쪽 옆
+        });
+        reshape(fill, { h: Math.max(1, 68 * v.tank) });
+        reshape(gp, { h: Math.max(4, v.g) });
+        const gc = v.g > 62 ? 'bad' : 'cache';
+        if (gc !== sc.gc) { quiet(() => paint(gp, gc)); sc.gc = gc; }
+        if (sc.norm !== sc.lastNorm) { paintNorm(); sc.lastNorm = sc.norm; }
+        if (sc.drop) { sc.acc += dt; if (sc.acc > 0.9) { sc.acc = 0; remask(); } }
+      };
+      sc.dropOff = () => { sc.drop = false; remask(); };
+      return sc;
+    },
+
+    steps: [
+      { g: '문제', nm: 'loss 2.30', title: 'loss가 2.30에서 꿈쩍하지 않는다',
+        body: ['10클래스 분류 모델을 돌렸는데 loss가 <b>2.30</b>에서 멈춰 있습니다. 2.30은 ln 10, 열 개 중 하나를 무작위로 찍을 때의 loss입니다. 모델이 아무것도 배우지 못했다는 뜻입니다.', '구조보다 가중치 초기값을 먼저 의심합니다. 512차원 Linear 4층에 ReLU를 붙인 MLP로 층마다 활성값 std를 재 봅니다. PyTorch 기본 초기화 그대로면 seed 0에서 4층째 std가 0.029까지 줄어듭니다.'],
+        code: ['v1_init.py', 1, 19, [3, 12, 13, 14, 18]],
+        v: DEF, show: BASE, tags: ['batch', 'net', 'loss', 'ref'], spot: 'p4', flows: ['fwd'], my: { lab: 'last' },
+        board: { h: '실험 장치', l: 'MLP: Linear(512, 512) × 4\n활성 함수 ReLU\nx = randn(96, 512)\nloss 2.30 = ln 10 → <span class="bad">무작위 추측</span>' } },
+      { g: '원리', nm: '전부 0', title: '전부 0이면 뉴런이 서로 구별되지 않는다',
+        body: ['가중치를 모두 0으로 두면 같은 층의 뉴런이 똑같은 값을 내고, 역전파에서도 똑같은 그래디언트를 받습니다. 몇 번을 업데이트해도 뉴런들은 계속 같은 뉴런으로 남습니다. 이것을 <b>대칭이 깨지지 않는다</b>고 합니다.', '이 코드처럼 bias까지 0이면 ReLU 뒤 활성값이 전 층에서 0입니다. 학습이 시작조차 되지 않습니다.'],
+        code: ['v1_init.py', 21, 25, [24, 25]],
+        v: ZERO, show: BASE, tags: ['sym', 'ref'], spot: 'net', flows: ['fwd'], my: { neu: 'mute', lab: 'all' },
+        board: { h: '전부 0으로 초기화', l: '같은 층 뉴런 = 같은 출력\n같은 그래디언트 → 같은 업데이트\n활성값 std  <span class="bad">0 / 0 / 0 / 0</span>' } },
+      { g: '원리', nm: '분산 과대', title: 'std=1.2면 층마다 활성값이 폭주한다',
+        body: ['반대로 가중치를 std=1.2처럼 크게 뽑으면, 입력 512개를 더하는 동안 값이 커지고 층을 지날 때마다 그 배수가 곱해집니다. 이 코드에서는 4층째 std가 <b>약 1e5</b>에 이릅니다.', 'ReLU라면 값이 폭주하고, sigmoid·tanh라면 끝단에 붙어 기울기가 0이 됩니다(포화). 어느 쪽이든 학습이 막힙니다.'],
+        call: ['핵심', '초기화의 효과는 층마다 곱해집니다. 한 층에서 조금 어긋나면 깊이만큼 커집니다.'],
+        code: ['v1_init.py', 27, 28, [27, 28]],
+        v: BIG, show: BASE, tags: ['blow'], spot: 'p4', flows: ['fwd'], my: { neu: 'bad', lab: 'last' },
+        board: { h: 'std=1.2 초기화', l: 'nn.init.normal_(w, std=1.2)\n층마다 활성값 × 수십 배\n4층째 std  <span class="bad">약 1e5</span>' } },
+      { g: '해법', nm: 'He · Xavier', title: 'ReLU에는 He, tanh에는 Xavier',
+        body: ['He(kaiming) 초기화는 fan_in이 n일 때 Var(W) = 2/n으로 뽑습니다. ReLU가 음수 절반을 0으로 자르니 분산을 2배로 잡아 두는 것입니다. seed 0에서 층별 std가 <b>0.828 → 0.840 → 0.794 → 0.768</b>로 유지됩니다.', 'tanh·sigmoid에는 Xavier(Var = 2/(fan_in+fan_out), 정사각 층이면 1/n)를 씁니다. ReLU에 Xavier를 쓰면 보정이 없어 층마다 std가 약 0.7배씩 줄어듭니다. 초기화는 활성 함수와 짝입니다.'],
+        code: ['v1_init.py', 30, 45, [30, 32, 33, 34, 37, 45]],
+        v: HE, show: BASE, tags: ['he', 'ref'], spot: null, flows: ['fwd'], my: { lab: 'all' },
+        board: { h: '층별 활성값 std (512차원, seed 0)', rows: [['', 'L1', 'L2', 'L3', 'L4'], ['He', '0.828', '0.840', '0.794', '<span class="ok">0.768</span>'], ['Xavier', '0.586', '0.420', '0.281', '<span class="bad">0.192</span>']], head: true },
+        run: async (api) => {
+          await api.wait(3200); if (!api.alive()) return;
+          api.set(XAV, 1200); api.say('he', 'Xavier: 층마다 약 0.7배', 'bad mono');
+          await api.wait(3600); if (!api.alive()) return;
+          api.set(HE, 1200); api.say('he', 'He: Var(W) = 2 / fan_in', 'brand mono');
+        } },
+      { g: '해법', nm: 'BatchNorm', title: 'BN이 층마다 분포를 다시 맞춘다',
+        body: ['초기화는 출발점만 잡아 줍니다. 학습하면서 가중치가 바뀌면 각 층이 받는 입력 분포도 매 스텝 흔들립니다. BatchNorm은 미니배치의 평균과 분산으로 <b>평균 0·분산 1</b>로 되돌린 뒤, 학습되는 γ(스케일)·β(이동)로 다시 조정합니다.', '일부러 std=1.2로 나쁘게 초기화해도 BN을 넣으면 ReLU 뒤 std가 전 층에서 0.58~0.60으로 일정합니다(γ=1·β=0 기준). γ·β가 있어 정규화가 손해인 층에서는 모델이 스스로 되돌릴 수 있습니다.'],
+        code: ['v2_batchnorm.py', 19, 28, [20, 24, 25, 26, 27]],
+        v: BN, show: NET, tags: ['bn', 'bnv'], spot: 'bn', flows: ['fwd'], my: { lab: null },
+        board: { h: 'BN이 하는 일 (train 모드)', l: 'μ  = 미니배치 평균\nσ² = 미니배치 분산\nx̂  = (x − μ) / √(σ² + ε)\ny  = <span class="hi">γ·x̂ + β</span>' },
+        run: async (api) => {
+          BNS.forEach((id) => api.node(id, false)); api.set({ ...BIG, init: 'std=1.2', norm: '없음' }, 500);
+          await api.wait(1500); if (!api.alive()) return;
+          BNS.forEach((id) => api.node(id, true)); api.set({ norm: 'BatchNorm' }, 10);
+          await api.wait(500); if (!api.alive()) return;
+          LX.forEach((x) => api.burst([x + 30, 0, 30], 'ok'));
+          api.set(BN, 1600);
+        } },
+      { g: '결과', nm: '큰 lr', title: '분포가 안정되면 큰 학습률도 버틴다',
+        body: ['CNN에서는 Conv → BN → ReLU를 한 블록으로 묶습니다. BN이 평균을 빼는 순간 conv의 bias는 지워지므로 <b>bias=False</b>로 두고, 그 역할은 BN의 β가 맡습니다.', '분포가 안정되면 큰 학습률에도 발산하지 않습니다. 이 코드는 SGD lr을 0.01이 아니라 0.1로 잡습니다. 초기화에 덜 민감해지고 수렴도 빨라집니다. 층이 깊을수록 이득이 커서, 100층급 ResNet을 학습할 수 있는 전제이기도 합니다.'],
+        code: ['v2_batchnorm.py', 9, 39, [14, 15, 16, 20, 37, 38]],
+        v: BN, show: NET, tags: ['bn', 'bias', 'lr'], spot: 'net', flows: ['fast'], my: { lab: null },
+        board: { h: 'ConvBlock', l: 'Conv2d(..., bias=<span class="hi">False</span>)\n→ BatchNorm2d\n→ ReLU\nSGD lr 0.01 → <span class="ok">0.1</span>' } },
+      { g: '주의', nm: 'train · eval', title: 'eval()을 빼면 서빙 결과가 흔들린다',
+        body: ['BN은 모드에 따라 다른 통계를 씁니다. train 모드에서는 지금 미니배치의 μ·σ²로 정규화하면서 이동평균으로 <b>running_mean·running_var</b>를 쌓습니다. eval 모드에서는 쌓아 둔 러닝 통계를 씁니다.', 'model.eval()을 빼먹으면 추론 때도 들어온 배치의 통계로 정규화합니다. 같은 이미지라도 함께 들어온 배치에 따라 예측이 달라지고, 학습은 잘됐는데 서빙만 엉망인 일이 생깁니다. torch.no_grad()는 그래디언트 계산만 끄고 모드는 바꾸지 않습니다.'],
+        call: ['주의', '추론 전에는 model.eval()과 torch.no_grad()를 둘 다 씁니다. 하나가 다른 하나를 대신하지 않습니다.'],
+        code: ['v3_modes.py', 8, 21, [12, 17, 18, 20, 21]],
+        v: { ...BN, init: null }, hudOff: ['init'], show: [...NET, 'tank'], tags: ['tank', 'mom', 'nograd'], spot: 'tank', flows: ['fwd'], my: { lab: null },
+        board: { h: '모드별 통계', l: 'train  미니배치 μ·σ²로 정규화\n       러닝 통계 갱신 (momentum 0.1)\neval   <span class="hi">running_mean·var</span>로 정규화\nno_grad  그래디언트만 끔' },
+        run: async (api) => {
+          api.set({ tank: 0 }, 10);
+          await api.wait(300); if (!api.alive()) return;
+          api.set({ tank: 1 }, 4200);
+          await api.wait(4600); if (!api.alive()) return;
+          api.set({ mode: 'eval' }, 10); api.flow('fwd', { rate: 0.6 });
+          api.say('tank', 'eval: 이 값으로 정규화', 'brand mono');
+          await api.shoot({ path: [[TK[0], TK[1] + 40, 30], [LX[3] + 30, TK[1] + 40, 30], [LX[3] + 30, -70, 30]], tone: 'cache', speed: 260 }); if (!api.alive()) return;
+          api.burst([LX[3] + 30, 0, 30], 'ok');
+        } },
+      { g: '주의', nm: 'LN · GN', title: '배치가 작으면 BN 대신 LN·GN',
+        body: ['배치가 2~4장뿐이면 미니배치 평균·분산 자체가 잡음입니다. 큰 이미지 때문에 메모리가 모자라는 detection·segmentation에서 자주 생기고, 이때 BN은 오히려 해가 됩니다.', '그래서 배치에 기대지 않는 정규화를 씁니다. <b>LayerNorm</b>은 샘플 하나 안의 특징 전체로 정규화해 Transformer의 표준이 됐고, GroupNorm은 샘플 하나 안에서 채널을 그룹(보통 32개)으로 묶어 정규화합니다. 그룹이 1개면 LayerNorm처럼, 채널 수만큼이면 InstanceNorm처럼 동작합니다.'],
+        code: ['v3_modes.py', 23, 45, [30, 38, 43, 44, 45]],
+        v: { ...BN, init: null }, hudOff: ['init'], show: [...NET, 'tensor'], tags: ['normT'], spot: 'tensor', flows: ['fwd'], my: { lab: null, norm: 'bn' },
+        board: { h: '선택 기준', rows: [['상황', '정규화'], ['CNN · batch ≥ 16', 'BatchNorm'], ['Transformer · 시퀀스', 'LayerNorm'], ['batch 1~4 비전', 'GroupNorm']], head: true },
+        run: async (api) => {
+          await api.wait(2800); if (!api.alive()) return;
+          api.scene.norm = 'ln'; api.set({ norm: 'LayerNorm' }, 10); api.say('normT', 'LayerNorm: 샘플 하나 × 채널 전체');
+          await api.wait(2800); if (!api.alive()) return;
+          api.scene.norm = 'gn'; api.set({ norm: 'GroupNorm' }, 10); api.say('normT', 'GroupNorm: 샘플 하나 × 채널 묶음');
+        } },
+      { g: '문제', nm: '과적합', title: 'train loss는 내려가는데 val loss가 오른다',
+        body: ['이번에는 다른 증상입니다. train loss는 0.03까지 내려갔는데 val loss는 1.38로 도로 올라갑니다(예시 수치). 모델이 훈련 데이터를 <b>암기</b>하기 시작했다는 신호입니다.', '모델을 둘로 나눠 처방합니다. Conv backbone에는 BN만 두고, 파라미터가 몰린 FC head에 Dropout을 겁니다. Dropout이 바꾼 분산을 BN 러닝 통계가 잘못 흡수하면 eval에서만 성능이 떨어질 수 있어서 두 장치를 한 구간에 겹치지 않습니다.'],
+        code: ['v4_dropout.py', 9, 23, [12, 16, 17, 18, 19]],
+        v: { ...BN, init: null }, hudOff: ['std4', 'init'], show: [...NETNP, 'head'], tags: ['backbone', 'headT', 'fit'], spot: 'head', flows: ['full'], my: { lab: null },
+        board: { h: '증상 (예시 수치)', l: 'train loss  <span class="ok">0.03</span> ↓\nval loss    <span class="bad">1.38</span> ↑\n→ 암기 · 처방은 FC head에' } },
+      { g: '해법', nm: 'Dropout', title: '스텝마다 뉴런 40%를 끈다',
+        body: ['nn.Dropout(p=0.4)는 학습 스텝마다 뉴런을 확률 0.4로 0으로 만듭니다. 스텝마다 다른 부분 네트워크가 학습되니 앙상블을 공짜로 얻는 셈이고, 어떤 뉴런도 옆 뉴런에 기대지 못합니다(공적응 차단).', 'PyTorch는 <b>inverted dropout</b>입니다. 학습 때 살아남은 값을 1/(1−p) = 1.67배로 미리 키워 두므로, eval()에서는 모든 뉴런을 켜고 보정 없이 그대로 씁니다.'],
+        code: ['v4_dropout.py', 26, 41, [27, 28, 29, 40, 41]],
+        v: { ...BN, init: null }, hudOff: ['std4', 'init'], show: [...NETNP, 'head'], tags: ['headT', 'scale'], spot: 'head', flows: ['full'], my: { lab: null, drop: true },
+        board: { h: 'inverted dropout', l: 'train  y = x · mask / (1 − p)\n       p = 0.4 → × <span class="hi">1.67</span>\neval   y = x  (보정 없음)' },
+        run: async (api) => {
+          await api.wait(6200); if (!api.alive()) return;
+          api.scene.dropOff(); api.set({ mode: 'eval' }, 10); api.say('scale', 'eval: 모든 뉴런 그대로', 'plain mono');
+        } },
+      { g: '해법', nm: '표준 레시피', title: '아프기 전에 쓰는 표준 레시피',
+        body: ['처음부터 기본값을 맞춰 두면 많은 증상을 피합니다. ReLU 계열 전 층에 He 초기화, CNN이면 BN(Transformer면 Pre-LN 방식의 LayerNorm), 옵티마이저는 <b>AdamW</b>(lr 3e-4, weight decay 0.01)입니다.', '여기에 gradient clipping을 보험으로 겁니다. optimizer.step() 직전에 전체 그래디언트 노름이 1.0을 넘으면 1.0으로 줄입니다. 한 번의 폭주가 학습 전체를 날리는 일을 막습니다.'],
+        code: ['final_recipe.py', 8, 32, [11, 12, 13, 19, 20, 21, 30, 31]],
+        v: { ...HE, norm: 'BatchNorm' }, hudOff: ['std4'], show: [...NET, 'head', 'opt', 'adam'], tags: ['adam', 'clip'], spot: 'opt', flows: ['full'], my: { lab: null },
+        board: { h: '표준 레시피', rows: [['항목', '기본값'], ['초기화', 'He (ReLU 계열)'], ['정규화', 'BN · LN'], ['옵티마이저', 'AdamW 3e-4'], ['보험', 'clip 1.0']], head: true },
+        run: async (api) => {
+          await api.wait(900); if (!api.alive()) return;
+          api.set({ g: 140 }, 1300); api.say('clip', 'grad norm 폭주', 'bad mono');
+          await api.wait(1900); if (!api.alive()) return;
+          api.burst([GP[0] + 12, GP[1] + 12, 62]); api.set({ g: 60 }, 500); api.say('clip', 'max_norm = 1.0', 'brand mono');
+        } },
+      { g: '정리', nm: '진단 순서', title: '증상을 보고 한 가지씩 고친다',
+        body: ['loss가 아예 안 내려가면 학습 전의 문제입니다. 초기화, lr, 데이터 파이프라인(라벨 섞임, 정규화 누락)을 먼저 봅니다. loss가 NaN으로 튀면 lr을 낮추고 클리핑을 확인합니다.', 'train만 좋고 val이 나쁘면 과적합입니다. Dropout, 데이터 증강, weight decay를 <b>한 번에 하나씩</b> 켭니다. 한꺼번에 바꾸면 무엇이 효과였는지 알 수 없습니다. 검증할 때는 늘 eval()과 no_grad()를 함께 씁니다.'],
+        call: ['정리', '표준 레시피로 시작하고, 증상이 보이면 진단표대로 한 가지씩 바꿉니다.'],
+        code: ['final_recipe.py', 34, 45, [34, 35, 39, 41, 43]],
+        v: { ...HE, norm: 'BatchNorm', mode: 'eval' }, hudOff: ['std4'], show: [...NET, 'head', 'opt', 'adam'], tags: ['dxInit', 'dxNaN', 'dxFit', 'dxEval'], spot: null, flows: ['full'], my: { lab: null },
+        board: { h: '증상 → 처방', rows: [['증상', '처방'], ['loss 정체', '초기화 · lr · 데이터'], ['NaN · inf', 'lr ↓ · 클리핑'], ['val만 나쁨', 'Dropout → 증강 → wd'], ['서빙만 엉망', 'eval() 확인']], head: true } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

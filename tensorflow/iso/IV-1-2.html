@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TFRecord·대용량 처리 · TensorFlow</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* TensorFlow IV-1-2. TFRecord·대용량 처리 — 흩어진 작은 파일을 큰 샤드로 묶고, 샤드를 번갈아 읽어 GPU에 넣는다 */
+(() => {
+  const { P, el, box, server, link, label, faceText, reshape, paint, TONES } = ISO;
+
+  // 기존 챕터의 코드 (tensorflow/part4/IV-1-2.html 에서. 고친 줄: small 15, read 31·32)
+  const CODE = {
+    'tfrecord_pipeline.py · 1 작은 파일': ["\"\"\"","tfrecord_pipeline.py — ① 왜 개별 파일이 병목인가","","데이터셋: images/000001.jpg ... images/1000000.jpg  (100만 장)","문제: 파일 \"개수\" 가 병목이다 — 크기가 아니라.","\"\"\"","import glob, time","import tensorflow as tf","","# ── 순진한 방식: 개별 파일을 그대로 읽는다 ──","paths = glob.glob(\"images/*.jpg\")   # 100만 개 경로","","def load(path):","    raw = tf.io.read_file(path)     # 파일마다 open + seek","    img = tf.image.resize(tf.io.decode_jpeg(raw, channels=3), [224, 224])","    return img","","ds = tf.data.Dataset.from_tensor_slices(paths)","ds = ds.shuffle(10000)              # 셔플 → 랜덤 IO 발생","ds = ds.map(load).batch(32)","","# 무엇이 느린가?","#  - open/stat 시스템 콜이 파일당 1번 (100만 번)","#  - shuffle 이 접근을 무작위로 흩어 디스크 seek 폭증","#  - S3/GCS 라면 파일 1개 = GET 요청 1개 → 왕복 지연·과금","#","# 핵심: 3KB 이미지를 읽는 데도 \"파일 열기\" 고정비는 동일하다.","#       해법의 방향 → 작은 파일 100만 개를 큰 파일 몇 개로 묶기."],
+    'tfrecord_pipeline.py · 2 Example': ["\"\"\"","tfrecord_pipeline.py — ② 한 장을 tf.train.Example 로","","Example = Features 딕셔너리, 값은 3타입: bytes / float / int64","\"\"\"","import tensorflow as tf","","# ── 타입별 헬퍼: 값을 Feature 로 감싼다 ──","def _bytes_feature(v):","    return tf.train.Feature(bytes_list=tf.train.BytesList(value=[v]))","","def _int64_feature(v):","    return tf.train.Feature(int64_list=tf.train.Int64List(value=[v]))","","# ── 이미지 1장 → 직렬화된 레코드 1개 ──","def serialize_example(image_path, label):","    # JPEG 바이트를 \"그대로\" 읽는다 — 디코딩하지 않는다","    img_bytes = tf.io.read_file(image_path).numpy()","    h, w = 224, 224","","    feature = {","        \"image\":  _bytes_feature(img_bytes),   # 압축 바이트","        \"label\":  _int64_feature(label),","        \"height\": _int64_feature(h),","        \"width\":  _int64_feature(w),","    }","    example = tf.train.Example(","        features=tf.train.Features(feature=feature))","    return example.SerializeToString()   # → bytes (레코드 1개)","","# 왜 JPEG 바이트 그대로?","#   224*224*3 float32 ≈ 600KB  vs  JPEG ≈ 30KB (약 20배 차이)","#   디코딩은 \"읽을 때\" 하면 되므로 저장은 압축본이 정답."],
+    'tfrecord_pipeline.py · 3 쓰기': ["\"\"\"","tfrecord_pipeline.py — ③ 여러 샤드로 나눠 쓰기","","샤드당 100~200MB 감각. 파일명: train-{i}-of-{N}.tfrecord","\"\"\"","import tensorflow as tf","","samples = [...]         # (image_path, label) 리스트","NUM_SHARDS = 256        # 30GB / 128MB ≈ 234 → 넉넉히 256","","def shard_path(i):","    return f\"gs://bucket/train-{i:05d}-of-{NUM_SHARDS:05d}.tfrecord\"","","# ── 샤드별로 나눠 쓰기 ──","per_shard = len(samples) // NUM_SHARDS + 1","for shard_id in range(NUM_SHARDS):","    chunk = samples[shard_id * per_shard:(shard_id + 1) * per_shard]","    with tf.io.TFRecordWriter(shard_path(shard_id)) as writer:","        for image_path, label in chunk:","            record = serialize_example(image_path, label)","            writer.write(record)     # 레코드를 이어 붙인다","","# 왜 샤드로 나누나?","#   - 여러 워커가 서로 다른 샤드를 동시에 읽어 병렬화","#   - 한 샤드가 깨져도 그 조각만 다시 만들면 됨","#   - 100~200MB 가 스윗스팟: 너무 작으면 작은 파일 문제 재발,","#     너무 크면 병렬성·재시도 비용에서 손해"],
+    'tfrecord_pipeline.py · 4 읽기': ["\"\"\"","tfrecord_pipeline.py — ④ 읽기 (parse → decode → 표준 레시피)","","TFRecord 는 구조를 저장하지 않는다 → 읽는 쪽이 스키마를 준다.","\"\"\"","import tensorflow as tf","AUTOTUNE = tf.data.AUTOTUNE","","# ── 스키마: 각 필드의 타입을 읽는 쪽이 선언 ──","feature_description = {","    \"image\":  tf.io.FixedLenFeature([], tf.string),","    \"label\":  tf.io.FixedLenFeature([], tf.int64),","    \"height\": tf.io.FixedLenFeature([], tf.int64),","    \"width\":  tf.io.FixedLenFeature([], tf.int64),","}","","def parse_fn(record):","    ex = tf.io.parse_single_example(record, feature_description)","    img = tf.io.decode_jpeg(ex[\"image\"], channels=3)  # 이제 디코딩","    img = tf.image.resize(img, [224, 224]) / 255.0    # 전처리","    return img, ex[\"label\"]","","# ── 샤드를 interleave 로 \"병렬\" 읽기 ──","shards = tf.data.Dataset.list_files(\"gs://bucket/train-*.tfrecord\")","ds = shards.interleave(","    tf.data.TFRecordDataset,","    cycle_length=16,               # 동시에 여는 샤드 수","    num_parallel_calls=AUTOTUNE,",")","# ── IV-1-1 표준 레시피에 그대로 접속 ──","ds = (ds.shuffle(10000)            # 레코드(압축 바이트)일 때 섞는다","        .map(parse_fn, num_parallel_calls=AUTOTUNE).batch(64).prefetch(AUTOTUNE))","","model.fit(ds, epochs=10)   # 소스만 TFRecord 로 바뀌었을 뿐"],
+    'tfrecord_pipeline.py · 5 판단': ["\"\"\"","tfrecord_pipeline.py — ⑤ 언제 쓰고, 언제 과한가","","핵심: TFRecord 는 공짜가 아니다 (변환·재생성 비용). 규모로 판단.","\"\"\"","","# ── 결정 가이드 ──","def should_use_tfrecord(num_images, on_cloud, epochs):","    if num_images >= 100_000:      return True   # 대규모","    if on_cloud:                   return True   # TPU/다중 GPU","    if epochs >= 50:               return True   # 반복 스캔","    return False                                 # 폴더로 충분","","# 수천 장 실험이면 → 변환 없이 폴더에서 바로:","# ds = tf.keras.utils.image_dataset_from_directory(","#          \"images/\", image_size=(224, 224), batch_size=32)","","# ── 생태계 대안 지도 ──","#   HDF5        : 과학·배열 데이터 (h5py)","#   WebDataset  : tar 기반 샤드 · PyTorch 진영에서 인기","#   HF datasets : Arrow 포맷 · NLP 사실상 표준","#   TFRecord    : TF/TPU 생태계 1급 시민 (오늘 배운 것)","","# ── 다음 장 예고: 분산 전략 ──","#   tf.distribute + 여러 GPU/TPU 에 데이터를 나눠 먹인다.","#   그때 \"샤드\" 가 곧 병렬 분배의 단위가 된다.","#   → 오늘 잘 묶어 둔 TFRecord 가 분산 학습의 발판이다."],
+  };
+  const F1 = 'tfrecord_pipeline.py · 1 작은 파일', F2 = 'tfrecord_pipeline.py · 2 Example', F3 = 'tfrecord_pipeline.py · 3 쓰기', F4 = 'tfrecord_pipeline.py · 4 읽기', F5 = 'tfrecord_pipeline.py · 5 판단';
+
+  // 세계 좌표: 왼쪽 위 폴더(작은 파일들) → Writer → 샤드 4줄 → 번갈아 읽기 → parse/decode → GPU
+  const TFO = ['#ffe8cc', '#fdd09a', '#f8b46a']; // TFRecord 샤드 색 (이 장에서 같은 뜻에 같은 색)
+  const FILES = { x0: -110, y0: -70, n: 5, pitch: 28, w: 20 };
+  const WR = { x: 84, y: -22, w: 46, d: 44, h: 38 };
+  const SH = { x: 160, w: 120, d: 26, h: 20, ys: [-120, -60, 0, 60] }; // 샤드 4줄 (00000, 00001, 00002, 00255)
+  const MERGE = 330;
+  const DEC = { x: 370, y: -26, w: 60, d: 52, h: 46 };
+  const BAT = { x: 450, y: -22, w: 40, d: 44, h: 30 };
+  const GPU = { x: 530, y: -40, w: 80, d: 80, h: 72 };
+  const EX = { y: -236, d: 36, h: 18, segs: [['image', 20, 100, 'user'], ['label', 128, 50, 'ok'], ['height', 186, 50, 'mute'], ['width', 244, 50, 'mute']] };
+  const SZ = { jx: 340, fx: 392, w: 30 }; // 한 장 크기 비교 상자 자리
+  const yc = (k) => SH.ys[k] + SH.d / 2;
+  const R = {
+    naive: [[40, 0], [GPU.x, 0]],
+    toWriter: [[40, 0], [WR.x, 0]],
+    toShard: (k) => [[WR.x + WR.w, 0], [145, 0], [145, yc(k)], [SH.x, yc(k)]],
+    read: (k) => [[SH.x + SH.w, yc(k)], [MERGE, yc(k)], [MERGE, 0], [DEC.x, 0]],
+    out: [[DEC.x + DEC.w, 0], [GPU.x, 0]],
+  };
+
+  const NAIVE = { files: 1000000, rec: '파일 그대로', shard: null, fill: 0, big: 0 };
+  const PACK = { ...NAIVE, files: 256, rec: '≈ 30KB (JPEG)', shard: '≈ 117MB' };
+  const BASE = ['files', 'gpu', 'dec'];
+  const WRITE = [...BASE, 'writer', 'shards', 'wlinks'];
+  const READ = [...BASE, 'shards', 'rlinks'];
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'TensorFlow', topicId: 'tensorflow', part: 'Part Ⅳ. 데이터와 규모', id: 'IV-1-2', kick: 'Part Ⅳ. 데이터와 규모 · 챕터 2 / 4',
+      title: 'TFRecord·대용량 처리', sub: '작은 파일 100만 개를 큰 샤드 몇 개로 묶으면 무엇이 달라질까.',
+      chips: ['중급'], back: '../index.html', old: '../part4/IV-1-2.html', next: './IV-2-1.html',
+    },
+    hud: [
+      { k: 'files', label: '열어야 할 파일 수', fmt: 'int', tone: (v) => (v >= 100000 ? 'bad' : v <= 256 ? 'good' : '') },
+      { k: 'rec', label: '이미지 한 장 저장' },
+      { k: 'shard', label: '샤드 하나' },
+    ],
+    init: NAIVE,
+    viewBox: [-330, -160, 1070, 512],
+    boardPos: 'bl',
+    legend: [['#fde0a8', '이미지 파일 · 바이트'], ['#fdd09a', 'TFRecord 샤드'], ['#c5e9b7', '디코딩한 배치'], ['#f8bdbd', '파일당 고정비']],
+    code: CODE,
+    learn: [['작은 파일이 느린 이유는 개수다', 1], ['tf.train.Example로 한 장을 직렬화', 3], ['샤드로 나눠 쓰고 interleave로 읽기', 8], ['규모로 판단하기와 대안 포맷', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+
+      // 바닥 길: 순진한 길(폴더 → GPU), 쓰기 갈래, 읽기 갈래
+      const naive = node('naive', el('g', { class: 'n' }, L.link));
+      link(naive, R.naive);
+      const wl = node('wlinks', el('g', { class: 'n' }, L.link));
+      link(wl, R.toWriter);
+      SH.ys.forEach((_, k) => link(wl, R.toShard(k)));
+      const rl = node('rlinks', el('g', { class: 'n' }, L.link));
+      SH.ys.forEach((_, k) => link(rl, R.read(k)));
+      link(rl, R.out);
+
+      spot('files', [-54, 0], 96); spot('writer', [107, 0], 42); spot('shards', [220, -17], 112); spot('ex', [157, -218], 110);
+      spot('merge', [MERGE, 0], 40); spot('dec', [400, 0], 50); spot('gpu', [570, 0], 66); spot('size', [381, -218], 56);
+
+      // 폴더: 작은 이미지 파일 5×5 (한 장 = 파일 하나)
+      const files = node('files', el('g', { class: 'n' }, L.node));
+      box(files, { x: FILES.x0 - 8, y: FILES.y0 - 8, w: FILES.n * FILES.pitch + 8, d: FILES.n * FILES.pitch + 8, h: 3, tone: 'mute', noShadow: true });
+      const cards = [];
+      for (let j = 0; j < FILES.n; j++) for (let i = 0; i < FILES.n; i++) {
+        const x = FILES.x0 + i * FILES.pitch, y = FILES.y0 + j * FILES.pitch;
+        cards.push({ x: x + FILES.w / 2, y: y + FILES.w / 2, g: box(files, { x, y, w: FILES.w, d: FILES.w, h: 9, z: 3, tone: 'user', noShadow: true }) });
+      }
+
+      // tf.train.Example 한 레코드: 필드 4칸
+      const ex = node('ex', el('g', { class: 'n' }, L.node));
+      EX.segs.forEach(([name, x, w, tone]) => {
+        box(ex, { x, y: EX.y, w, d: EX.d, h: EX.h, tone });
+        faceText(ex, { at: [x + 5, EX.y + EX.d / 2 + 4, EX.h], face: 'top', text: name, size: 12, fit: w - 10 });
+      });
+
+      // 한 장 크기 비교: JPEG 30KB 대 float 픽셀 600KB (높이 1 : 20)
+      const size = node('size', el('g', { class: 'n' }, L.node));
+      box(size, { x: SZ.jx, y: EX.y, w: SZ.w, d: EX.d, h: 6, tone: 'user' });
+      const big = box(size, { x: SZ.fx, y: EX.y, w: SZ.w, d: EX.d, h: 120, tone: 'bad' });
+
+      // Writer
+      const wr = node('writer', el('g', { class: 'n' }, L.node));
+      box(wr, { ...WR, tone: 'app' });
+      faceText(wr, { at: [WR.x + 5, WR.y + WR.d, 15], text: 'Writer', size: 12, fit: WR.w - 10 });
+
+      // 샤드 4줄: 점선 테두리 + 차오르는 레코드
+      const shards = node('shards', el('g', { class: 'n' }, L.node));
+      const fills = [];
+      const NAMES = ['00000-of-00256', '00001-of-00256', '00002-of-00256', '00255-of-00256'];
+      SH.ys.forEach((y, k) => {
+        box(shards, { x: SH.x, y, w: SH.w, d: SH.d, h: 3, tone: 'mute' });
+        fills.push(box(shards, { x: SH.x + 2, y: y + 2, w: SH.w - 4, d: SH.d - 4, h: 1, z: 3, tone: TFO, noShadow: true }));
+        box(shards, { x: SH.x, y, w: SH.w, d: SH.d, h: SH.h, dash: true });
+        faceText(shards, { at: [SH.x + 6, y + SH.d, 7], text: NAMES[k], size: 11, fit: SH.w - 12 });
+      });
+      label(shards, { at: [SH.x + SH.w / 2, yc(2) + 30, 0], text: '…', cls: 'mono', dy: 4, size: 18 });
+
+      // parse / decode 역, 배치 상자, GPU
+      const dec = node('dec', el('g', { class: 'n' }, L.node));
+      box(dec, { ...DEC, tone: 'app' });
+      const decT = faceText(dec, { at: [DEC.x + 5, DEC.y + DEC.d, 17], text: 'load', size: 12, fit: DEC.w - 10 });
+      const bat = node('bat', el('g', { class: 'n' }, L.node));
+      box(bat, { ...BAT, tone: 'ok' });
+      faceText(bat, { at: [BAT.x + 4, BAT.y + BAT.d, 10], text: 'batch', size: 11, fit: BAT.w - 8 });
+      const gpu = node('gpu', server(L.node, { ...GPU, tone: 'dark' }));
+      faceText(gpu, { at: [GPU.x + 8, GPU.y + GPU.d, 30], text: 'GPU', size: 18, cls: 'light' });
+
+      // 꼬리표
+      tag('files', { at: [-54, -70, 12], text: 'images/ · 100만 장', dx: -40, dy: -50 });
+      tag('count', { at: [-54, 70, 12], text: '크기가 아니라 개수', dx: -30, dy: 58, hand: true, tone: 'bad' });
+      tag('sys', { at: [-54, -70, 12], text: 'open · stat × 100만', dx: -40, dy: -50, tone: 'bad mono' });
+      tag('seek', { at: [24, 56, 12], text: 'shuffle → 랜덤 IO', dx: 60, dy: 50, tone: 'bad' });
+      tag('get', { at: [400, -26, 46], text: 'S3·GCS: 파일 1개 = GET 1회', dx: 20, dy: -60, tone: 'bad' });
+      tag('bundle', { at: [280, -120, 20], text: '큰 파일 몇 개로 묶기', dx: 90, dy: -40, hand: true, tone: 'brand' });
+      tag('ex', { at: [70, EX.y, 18], text: 'tf.train.Example', dx: -50, dy: -40, tone: 'mono' });
+      tag('types', { at: [269, EX.y + EX.d, 0], text: 'bytes · float · int64 세 가지', dx: 40, dy: 50 });
+      tag('ser', { at: [20, EX.y + EX.d, 0], text: 'SerializeToString() → bytes', dx: -70, dy: 50, tone: 'mono' });
+      tag('jpeg', { at: [SZ.jx + SZ.w / 2, EX.y + EX.d, 6], text: 'JPEG ≈ 30KB', dx: -150, dy: -6, tone: 'mono' });
+      tag('float', { at: [SZ.fx + SZ.w, EX.y, 120], text: '224×224×3 float32 ≈ 600KB', dx: 40, dy: -24, tone: 'bad mono' });
+      tag('writer', { at: [107, 22, 20], text: 'TFRecordWriter', dx: -60, dy: 56, tone: 'mono' });
+      tag('name', { at: [280, -120, 20], text: 'train-00000-of-00256', dx: 90, dy: -30, tone: 'mono' });
+      tag('size', { at: [280, 86, 20], text: '샤드 ≈ 117MB × 256', dx: 50, dy: 50, tone: 'brand' });
+      tag('tooSmall', { at: [280, -120, 20], text: '수 MB → 작은 파일 문제 재발', dx: 100, dy: -30, tone: 'bad' });
+      tag('tooBig', { at: [280, 86, 20], text: '수 GB 한 파일 → 병렬 못 함', dx: 50, dy: 50, tone: 'bad' });
+      tag('schema', { at: [400, -26, 46], text: 'feature_description 필수', dx: 30, dy: -60, tone: 'brand mono' });
+      tag('decode', { at: [400, 26, 20], text: 'parse → decode_jpeg', dx: -40, dy: 60, tone: 'mono' });
+      tag('seq', { at: [MERGE, -107, 0], text: '샤드 하나씩 차례로', dx: 110, dy: 0, tone: 'bad' });
+      tag('cycle', { at: [MERGE, -107, 0], text: 'interleave · cycle_length=16', dx: 140, dy: 0, tone: 'brand mono' });
+      tag('recipe', { at: [470, -22, 30], text: 'shuffle → map → batch → prefetch', dx: 60, dy: -60, tone: 'mono' });
+      tag('fit', { at: [610, 0, 36], text: 'model.fit(ds) 그대로', dx: 60, dy: -30, tone: 'mono' });
+      tag('folder', { at: [-54, 70, 12], text: '수천 장 → 폴더 그대로', dx: -30, dy: 58, tone: 'brand' });
+      tag('judge', { at: [280, -120, 20], text: '10만 장↑ · 클라우드 · 50 epoch↑', dx: 110, dy: -30, tone: 'brand' });
+      tag('unit', { at: [280, -120, 20], text: '샤드 = 분산 학습의 분배 단위', dx: 100, dy: -30, tone: 'brand' });
+
+      // 흐름
+      Object.assign(FLOW, {
+        naive: { path: R.naive, rate: 1.1, speed: 110, tone: 'user', size: 7 },
+        toWriter: { path: R.toWriter, rate: 4, speed: 140, tone: 'user', size: 7 },
+        out: { path: R.out, rate: 1, speed: 180, tone: 'ok', size: 14 },
+        outSlow: { path: R.out, rate: 0.35, speed: 150, tone: 'ok', size: 14 },
+      });
+      SH.ys.forEach((_, k) => {
+        FLOW['w' + k] = { path: R.toShard(k), rate: 1, speed: 150, tone: 'user', size: 7 };
+        FLOW['r' + k] = { path: R.read(k), rate: 1.4, speed: 200, tone: TFO, size: 8 };
+      });
+      FLOW.r0slow = { ...FLOW.r0, rate: 1.3 };
+
+      return {
+        enter(step) {
+          const my = step.my || {};
+          decT._say(my.dec || 'load');
+          ISO.quiet(() => cards.forEach((c) => paint(c.g, 'user')));
+        },
+        draw(v) {
+          fills.forEach((f, k) => {
+            const h = Math.max(1, v.fill * (SH.h - 5) * [1, 0.96, 0.92, 0.78][k]);
+            if (Math.abs(f._box.h - h) > 0.2) reshape(f, { h });
+          });
+          const bh = 6 + v.big * 114;
+          if (Math.abs(big._box.h - bh) > 0.2) reshape(big, { h: bh });
+        },
+        cards, big,
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '100만 파일', title: '이미지 100만 장이 폴더에 흩어져 있다',
+        body: ['images/ 폴더에 JPEG 100만 장이 그대로 있습니다. 총 용량은 30GB 남짓이라 크지 않습니다. 아픈 것은 파일이 <b>100만 개</b>라는 사실입니다.', '순진한 방식은 경로를 전부 나열해 하나씩 읽는 것입니다. glob이 디렉터리 엔트리 100만 건을 훑는 목록 조회부터 이미 느립니다. GPU는 놀고 디스크만 헐떡입니다.'],
+        code: [F1, 4, 11, [4, 5, 11]],
+        v: NAIVE, show: [...BASE, 'naive'], tags: ['files', 'count'], spot: 'files', flows: ['naive'],
+        board: { h: '데이터셋', l: 'images/000001.jpg\n…\nimages/1000000.jpg\n파일 <span class="bad">100만 개</span> · 약 30GB' } },
+      { g: '문제', nm: '파일당 고정비', title: '파일 하나마다 붙는 고정비',
+        body: ['read_file은 파일마다 open과 seek를 부릅니다. OS는 열 때마다 디렉터리에서 inode를 찾습니다. 이 비용은 3KB 파일이든 200KB 파일이든 <b>똑같이</b> 붙습니다.', '셔플까지 하면 매 스텝 무작위 위치를 읽어 순차 읽기의 이점이 사라집니다. S3·GCS라면 객체 하나가 GET 요청 하나라서 100만 번의 네트워크 왕복과 요청 과금이 됩니다.'],
+        call: ['핵심', '시스템 콜, 디스크 seek, GET 요청. 셋 다 파일 개수에 비례합니다.'],
+        code: [F1, 13, 25, [14, 19, 23, 24, 25]],
+        v: NAIVE, show: [...BASE, 'naive'], tags: ['sys', 'seek', 'get'], spot: null, flows: ['naive'],
+        my: { dec: 'load' },
+        board: { h: '파일 한 장 읽기', l: 'open / stat   <span class="bad">고정비</span>\nseek          <span class="bad">랜덤 IO</span>\nGET (클라우드) <span class="bad">왕복 + 과금</span>\nread 3KB      실제 일' },
+        run: async (api) => {
+          const cs = api.scene.cards, order = [12, 3, 21, 7, 18, 0, 14, 23, 9, 5];
+          for (const k of order) {
+            if (!api.alive()) return;
+            const c = cs[k];
+            ISO.paint(c.g, 'bad'); api.burst([c.x, c.y, 12]);
+            api.shoot({ path: [[c.x, c.y, 12], [40, 0], [GPU.x, 0]], tone: 'user', speed: 220, size: 7 });
+            await api.wait(650);
+            if (!api.alive()) return;
+            ISO.paint(c.g, 'user');
+          }
+        } },
+      { g: '원리', nm: '묶는다', title: '고정비를 없애려면 파일 수를 줄인다',
+        body: ['고정비는 파일 크기와 무관합니다. 그러니 작은 파일 100만 개를 <b>큰 파일 몇 개</b>로 묶으면 그 비용이 거의 사라집니다. 큰 파일 안에서는 순차로 읽고, 섞는 것도 그 안에서 합니다.', '이 큰 컨테이너가 TFRecord입니다. 열어야 할 파일이 100만 개에서 256개로 줄어듭니다.'],
+        code: [F1, 27, 28, [27, 28]],
+        v: { ...NAIVE, files: 256, fill: 1 }, show: [...BASE, 'shards', 'writer', 'wlinks'], tags: ['bundle', 'files'], spot: 'shards', flows: ['toWriter', 'w0', 'w1', 'w2', 'w3'],
+        board: { h: '방향', l: '작은 파일 <span class="bad">1,000,000</span>개\n→ 큰 파일 <span class="ok">256</span>개\n파일 열기 고정비 ÷ 약 4,000' } },
+      { g: '원리', nm: 'Example', title: '레코드 하나는 tf.train.Example',
+        body: ['TFRecord 파일은 직렬화된 레코드를 이어 붙인 바이너리 스트림입니다. 레코드 한 개의 표준 형식이 <b>tf.train.Example</b>입니다. 이름 → 값 딕셔너리(Features)이고, 값은 BytesList·FloatList·Int64List 세 타입 중 하나입니다.', '이미지 한 장이면 JPEG 바이트는 bytes로, 라벨·높이·너비는 int64로 담습니다. 예제는 높이·너비를 224로 적었지만 실제로는 원본 크기를 넣습니다. 키 이름은 읽을 때 스키마와 정확히 같아야 합니다.'],
+        code: [F2, 9, 29, [10, 13, 18, 22, 23, 27, 29]],
+        v: { ...PACK, shard: null }, show: [...BASE, 'ex'], tags: ['ex', 'types', 'ser'], spot: 'ex', flows: [],
+        board: { h: 'feature = {', l: '"image":  bytes  (압축 그대로)\n"label":  int64\n"height": int64\n"width":  int64' } },
+      { g: '원리', nm: '20배', title: '픽셀로 풀지 말고 JPEG 바이트 그대로',
+        body: ['저장 단계에서 디코딩하지 않는 것이 핵심입니다. 224×224×3 픽셀을 float32로 풀면 한 장이 <b>약 600KB</b>입니다. JPEG 압축본은 약 30KB라서 20배쯤 차이가 납니다.', '어차피 읽을 때 다시 풀어야 하니 저장은 압축본으로 하고, 디코딩은 읽는 쪽으로 미룹니다.'],
+        call: ['핵심', '224 × 224 × 3 × 4바이트 = 602,112바이트. 압축을 풀면 용량이 부풀 뿐입니다.'],
+        code: [F2, 31, 33, [32, 33]],
+        v: { ...PACK, shard: null, rec: '600KB → 30KB', big: 1 }, show: [...BASE, 'ex', 'size'], tags: ['jpeg', 'float'], spot: 'size', flows: [],
+        board: { h: '이미지 한 장', cmp: [['저장 크기', 600, 30, 'KB']] },
+        run: async (api) => { await api.wait(2200); if (!api.alive()) return; ISO.dashed(api.scene.big, true); api.say('float', '저장하지 않음 · 읽을 때 디코딩', 'mono'); } },
+      { g: '해법', nm: '샤드 쓰기', title: 'TFRecordWriter로 256개 샤드에 나눠 쓴다',
+        body: ['30GB를 샤드 하나 128MB 목표로 나누면 약 234개입니다. 넉넉히 <b>256개</b>로 잡으면 샤드 하나가 약 117MB가 됩니다. 파일명에는 train-00000-of-00256처럼 몇 번째인지와 전체 개수를 넣습니다.', '샘플을 샤드 수로 나눠 chunk를 만들고, 샤드마다 TFRecordWriter를 열어 직렬화한 레코드를 이어 씁니다. with 블록이 샤드를 확실히 닫아 줍니다.'],
+        code: [F3, 8, 21, [9, 12, 15, 18, 21]],
+        v: { ...PACK, fill: 0 }, show: WRITE, tags: ['writer', 'name', 'size'], spot: 'writer', flows: ['toWriter', 'w0', 'w1', 'w2', 'w3'],
+        board: { h: '샤드 수 정하기', l: '30GB ÷ 128MB ≈ 234\n→ 넉넉히 <span class="hi">256</span>\n30GB ÷ 256 ≈ 117MB' },
+        run: async (api) => { await api.wait(500); api.set({ fill: 1 }, 6000); } },
+      { g: '주의', nm: '샤드 크기', title: '샤드는 100~200MB가 알맞다',
+        body: ['한 파일에 다 넣으면 여러 워커가 나눠 읽기 어렵고, 깨졌을 때 전부 다시 만들어야 합니다. 샤드로 나누면 한 조각만 다시 만들면 됩니다.', '그렇다고 너무 잘게 나누면 다시 작은 파일 문제로 돌아갑니다. 실무 감각은 샤드 하나에 <b>100~200MB</b>입니다.'],
+        code: [F3, 23, 27, [24, 25, 26, 27]],
+        v: { ...PACK, fill: 1 }, show: WRITE, tags: ['tooSmall', 'tooBig'], spot: 'shards', flows: [],
+        board: { h: '샤드 크기', rows: [['크기', '결과'], ['수 MB', '<span class="bad">작은 파일 문제 재발</span>'], ['100~200MB', '<span class="ok">병렬 읽기 · 재시도 알맞음</span>'], ['수 GB 한 파일', '<span class="bad">병렬성 · 재시도 손해</span>']], head: true } },
+      { g: '해법', nm: '스키마 파싱', title: '읽는 쪽이 스키마를 알려 준다',
+        body: ['TFRecord는 자기 구조를 저장하지 않습니다. 그래서 읽는 쪽이 <b>feature_description</b>으로 어떤 필드가 bytes이고 어떤 필드가 int64인지 알려 줘야 parse_single_example이 딕셔너리로 되돌립니다.', '파싱까지는 아직 압축 바이트입니다. 그다음 decode_jpeg로 픽셀을 풀고 리사이즈합니다. 저장 때 미룬 디코딩을 여기서 합니다. 이 map도 num_parallel_calls로 병렬화합니다.'],
+        code: [F4, 9, 21, [11, 12, 18, 19, 20]],
+        v: { ...PACK, fill: 1, rec: '바이트 → 픽셀' }, show: [...READ, 'ex'], tags: ['schema', 'decode', 'seq'], spot: 'dec', flows: ['r0slow', 'outSlow'],
+        my: { dec: 'parse' },
+        board: { h: 'feature_description (FixedLenFeature([], …))', rows: [['키', '타입'], ['image', 'tf.string'], ['label', 'tf.int64'], ['height', 'tf.int64'], ['width', 'tf.int64']], head: true } },
+      { g: '해법', nm: 'interleave', title: 'interleave로 여러 샤드를 동시에 연다',
+        body: ['샤드를 하나씩 차례로 읽으면 나눠 둔 의미가 없습니다. <b>interleave</b>는 cycle_length개 샤드를 동시에 열고 레코드를 번갈아 뽑아 옵니다. 여기서는 16개입니다.', '샤드를 나눠 둔 보상이 여기서 나옵니다. 여러 샤드가 함께 흐르니 디스크와 네트워크를 꽉 채워 씁니다.'],
+        code: [F4, 23, 29, [24, 25, 26, 27, 28]],
+        v: { ...PACK, fill: 1 }, show: READ, tags: ['cycle', 'decode'], spot: 'merge', flows: ['r0', 'r1', 'r2', 'r3', 'out'],
+        my: { dec: 'parse' },
+        board: { h: '읽는 방식', rows: [['방식', '동시에 여는 샤드'], ['차례로', '1'], ['interleave', '<span class="ok">cycle_length=16</span>']], head: true } },
+      { g: '결과', nm: '표준 레시피', title: '소스만 바뀌고 나머지는 IV-1-1 그대로',
+        body: ['뒤에는 IV-1-1의 표준 레시피를 그대로 붙입니다. 원본 코드는 parse·decode 뒤에 shuffle을 두었는데, 그러면 버퍼 10,000칸에 풀린 이미지가 들어가 <b>약 6GB</b>를 잡습니다. 압축 레코드일 때 먼저 섞도록 고쳤습니다.', '학습 코드는 model.fit(ds) 그대로입니다. 입력이 폴더에서 TFRecord 샤드로 바뀌었을 뿐입니다.'],
+        call: ['핵심', 'TFRecord는 표준 레시피의 입력 소스만 바꿉니다.'],
+        code: [F4, 30, 34, [31, 32, 34]],
+        v: { ...PACK, fill: 1 }, show: [...READ, 'bat'], tags: ['recipe', 'fit'], spot: 'gpu', flows: ['r0', 'r1', 'r2', 'r3', 'out'],
+        my: { dec: 'parse' },
+        board: { h: '셔플 버퍼 10,000칸이 잡는 메모리', rows: [['담긴 것', '크기'], ['압축 레코드 (약 30KB)', '≈ 0.3GB'], ['풀린 이미지 (602,112B)', '<span class="bad">≈ 6GB</span>']], head: true } },
+      { g: '정리', nm: '규모로 판단', title: 'TFRecord는 공짜가 아니다',
+        body: ['원본을 미리 변환하는 파이프라인을 만들어야 하고, 데이터가 바뀔 때마다 다시 구워야 합니다. 그래서 규모로 판단합니다. <b>10만 장 이상</b>이거나, 클라우드(TPU·다중 GPU)에서 학습하거나, 50 epoch 이상 반복해서 읽을 때 TFRecord가 이깁니다.', '세 조건 어디에도 걸리지 않으면 변환하지 않는 편이 낫습니다. 수천 장짜리 실험은 폴더 그대로 두고 image_dataset_from_directory로 읽습니다.'],
+        code: [F5, 7, 16, [9, 10, 11, 12, 15]],
+        v: { ...PACK, fill: 1 }, show: [...READ, 'bat'], tags: ['judge', 'folder'], spot: null, flows: ['r0', 'r1', 'r2', 'r3', 'out'],
+        my: { dec: 'parse' },
+        board: { h: 'should_use_tfrecord', rows: [['조건', '결론'], ['10만 장 이상', 'TFRecord'], ['클라우드 학습', 'TFRecord'], ['50 epoch 이상', 'TFRecord'], ['그 밖', '<span class="ok">폴더로 충분</span>']], head: true } },
+      { g: '정리', nm: '대안과 다음', title: '같은 문제를 푸는 다른 포맷',
+        body: ['다른 진영도 같은 문제를 같은 방식으로 풉니다. HDF5는 과학·배열 데이터, WebDataset은 tar 기반 샤드로 PyTorch 쪽에서 인기이고, HF datasets는 Arrow 포맷으로 NLP의 사실상 표준입니다.', '다음 장은 분산 전략입니다. 여러 GPU·TPU에 데이터를 나눠 먹일 때 오늘 만든 <b>샤드</b>가 곧 분배 단위가 됩니다.'],
+        call: ['정리', '작은 파일은 묶고, 스키마로 풀고, 여러 샤드를 번갈아 읽습니다. 규모가 작으면 폴더로 충분합니다.'],
+        code: [F5, 18, 27, [19, 20, 21, 22, 26]],
+        v: { ...PACK, fill: 1 }, show: [...READ, 'bat'], tags: ['unit', 'fit'], spot: 'shards', flows: ['r0', 'r1', 'r2', 'r3', 'out'],
+        my: { dec: 'parse' },
+        board: { h: '포맷 지도', rows: [['포맷', '자리'], ['TFRecord', 'TF·TPU 생태계'], ['HDF5', '과학·배열 (h5py)'], ['WebDataset', 'tar 샤드 · PyTorch'], ['HF datasets', 'Arrow · NLP']], head: true } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
