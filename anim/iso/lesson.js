@@ -4,7 +4,7 @@
 
    build 가 돌려주는 객체: { draw(v, dt, step) 매 프레임, enter(step, i, instant) 단계에 들어올 때 한 번 }
    ISO.Lesson({
-     meta:  { topic, topicId, part, id, title, sub, kick, chips: ['입문', ...], back, old, next },
+     meta:  { topic, topicId, part, id, title, sub, kick, chips: ['입문', ...], back, next },
             // topicId 를 주면 마지막 단계에 닿을 때 주제 페이지 진도(localStorage trn-read-<topicId>)에 완료로 기록
      hud:   [{ k: 'rps', label: '초당 요청', fmt: 'int' | 'ms' | 'pct' | (v) => html, tone: (v, cur) => '' | 'bad' | 'good' }],
      init:  { rps: 1, ... },              // 트윈할 수치의 첫 값 (hud 의 k 와 장면용 수치)
@@ -68,7 +68,6 @@
   <a class="x" href="${M.back || '#'}" aria-label="주제로 돌아가기">✕</a>
   <div class="crumb"><span>${M.topic} · ${M.part} · </span><b>${M.id}</b></div>
   <div class="topbar-prog"><b id="prog" style="width:0"></b></div>
-  ${M.old ? `<a class="old" href="${M.old}">이전 형식 · 복습 문제 →</a>` : ''}
 </div></header>
 <main class="iso-main">
   <section class="iso-left">
