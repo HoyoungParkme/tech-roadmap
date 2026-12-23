@@ -203,9 +203,10 @@
     const g = el('g', { class: 'tag off ' + (o.tone || '') + (o.hand ? ' hand' : '') }, par);
     const [ax, ay] = P(o.at[0], o.at[1], o.at[2] || 0);
     const tx = ax + (o.dx || 0), ty = ay + (o.dy == null ? -36 : o.dy);
+    let ln = null, dot = null;
     if (o.dx || o.dy) {
-      el('line', { class: 'leader', x1: ax, y1: ay, x2: tx, y2: ty }, g);
-      el('circle', { class: 'dot', cx: ax, cy: ay, r: 2.6 }, g);
+      ln = el('line', { class: 'leader', x1: ax, y1: ay, x2: tx, y2: ty }, g);
+      dot = el('circle', { class: 'dot', cx: ax, cy: ay, r: 2.6 }, g);
     }
     const bg = o.hand ? null : el('rect', { class: 'pill', rx: 9, ry: 9 }, g);
     const lines = String(o.text).split('\n');
@@ -215,8 +216,16 @@
       sp.textContent = s;
     });
     g._fit = () => {
-      if (!bg) return;
       const b = txt.getBBox();
+      if (!bg) { // 손글씨는 바탕이 없으니 지시선을 글자 가장자리에서 멈춘다
+        if (!ln || !b.width) return;
+        const vx = ax - tx, vy = ay - ty, m = 3;
+        const k = Math.min(vx ? ((vx > 0 ? b.x + b.width : b.x) + Math.sign(vx) * m - tx) / vx : Infinity, vy ? ((vy > 0 ? b.y + b.height : b.y) + Math.sign(vy) * m - ty) / vy : Infinity, 1);
+        ln.setAttribute('x2', tx + vx * k); ln.setAttribute('y2', ty + vy * k);
+        const under = k === 1 ? 'hidden' : 'visible'; // 가리킬 곳이 글자 밑이면 점과 선을 감춘다
+        ln.style.visibility = under; dot.style.visibility = under;
+        return;
+      }
       bg.setAttribute('x', b.x - 9); bg.setAttribute('y', b.y - 4);
       bg.setAttribute('width', b.width + 18); bg.setAttribute('height', b.height + 8);
     };
