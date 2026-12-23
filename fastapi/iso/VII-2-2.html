@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Redis 세션 · FastAPI</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* FastAPI VII-2-2. Redis 세션 */
+(() => {
+  const CODE = {
+    "in-memory.py": ["\"\"\"","in-memory.py — 인메모리 세션 (안티 패턴)","","단일 서버에서만 동작한다. 재시작/스케일아웃 시 전부 깨진다.","\"\"\"","import uuid","from fastapi import FastAPI, Response, Cookie, HTTPException","","app = FastAPI()","","# 서버 프로세스 메모리에 저장 — 이 dict가 한계다","SESSIONS: dict[str, dict] = {}","","","@app.post(\"/login\")","def login(response: Response, user_id: int):","    \"\"\"로그인 시 세션 발급 — 같은 프로세스 메모리에만 저장된다.\"\"\"","    session_id = str(uuid.uuid4())","    SESSIONS[session_id] = {\"user_id\": user_id}","    response.set_cookie(\"session_id\", session_id, httponly=True)","    return {\"ok\": True}","","","@app.get(\"/me\")","def me(session_id: str | None = Cookie(default=None)):","    \"\"\"세션 조회 — 다른 인스턴스에서는 빈 dict라 401이 난다.\"\"\"","    if not session_id or session_id not in SESSIONS:","        raise HTTPException(401, \"세션 없음\")","    return SESSIONS[session_id]","","","# 문제점","#  1) 서버 재시작 → SESSIONS = {} 로 초기화","#  2) app-1 에 로그인한 사용자가 app-2 에 요청 → 401","#  3) 만료된 세션이 영원히 메모리에 남는다","#","# → 다음 단계: Redis 라는 외부 저장소로 옮긴다"],
+    "redis-connect.py": ["\"\"\"","redis-connect.py — Redis 비동기 클라이언트 연결","","lifespan 에서 단 한 번 만들고 앱 전역에서 재사용한다.","\"\"\"","from contextlib import asynccontextmanager","import redis.asyncio as aioredis","from fastapi import FastAPI","","","@asynccontextmanager","async def lifespan(app: FastAPI):","    \"\"\"앱 시작 시 Redis 풀 생성, 종료 시 정리.\"\"\"","    app.state.redis = aioredis.from_url(","        \"redis://localhost:6379\",","        encoding=\"utf-8\",","        decode_responses=True,","        max_connections=20,","    )","    try:","        await app.state.redis.ping()","    except Exception as e:","        raise RuntimeError(f\"Redis 연결 실패: {e}\") from e","","    yield","","    await app.state.redis.aclose()","","","app = FastAPI(lifespan=lifespan)","","","@app.get(\"/health/redis\")","async def health_redis():","    \"\"\"Redis 살아 있는지 확인 — 모니터링용.\"\"\"","    pong = await app.state.redis.ping()","    return {\"redis\": \"ok\" if pong else \"down\"}","","# 포인트","#  • from_url 한 번 호출 = 연결 풀 1개 (요청마다 만들지 않는다)","#  • decode_responses=True → 문자열로 바로 받기","#  • ping() 으로 부팅 시 연결 검증"],
+    "store.py": ["\"\"\"","store.py — 세션 저장 / 조회 서비스","","단순한 Repository 패턴: 키 포맷과 TTL을 한 곳에 모아둔다.","\"\"\"","import json","import uuid","from typing import Any","import redis.asyncio as aioredis","","SESSION_KEY = \"session:{sid}\"","SESSION_TTL_SECONDS = 60 * 60  # 1시간","","","async def create_session(","    redis: aioredis.Redis,","    user_id: int,","    extra: dict[str, Any] | None = None,",") -> str:","    \"\"\"세션을 발급하고 session_id 를 돌려준다.","","    Args:","        redis: 비동기 Redis 클라이언트","        user_id: 인증된 사용자 id","        extra: 추가로 담을 메타데이터 (role 등)","    Returns:","        새 session_id (uuid4 문자열)","    \"\"\"","    session_id = str(uuid.uuid4())","    payload = json.dumps({\"user_id\": user_id, **(extra or {})})","    await redis.set(","        SESSION_KEY.format(sid=session_id),","        payload,","        ex=SESSION_TTL_SECONDS,","    )","    return session_id","","","async def get_session(","    redis: aioredis.Redis,","    session_id: str,",") -> dict[str, Any] | None:","    \"\"\"session_id 로 세션을 조회한다. 없거나 만료면 None.\"\"\"","    raw = await redis.get(SESSION_KEY.format(sid=session_id))","    return json.loads(raw) if raw else None","","","async def delete_session(redis: aioredis.Redis, session_id: str) -> None:","    \"\"\"로그아웃 시 세션 삭제.\"\"\"","    await redis.delete(SESSION_KEY.format(sid=session_id))"],
+    "ttl.py": ["\"\"\"","ttl.py — 슬라이딩 만료 (활동 시 TTL 연장)","","활동 중인 사용자는 계속 로그인 유지, 가만히 있으면 1시간 뒤 자동 로그아웃.","\"\"\"","from fastapi import Depends, Cookie, HTTPException, Request","from .store import SESSION_KEY, SESSION_TTL_SECONDS, get_session","","","async def get_current_user(","    request: Request,","    session_id: str | None = Cookie(default=None),","):","    \"\"\"세션 검증 + TTL 슬라이딩 연장.","","    Returns:","        세션 dict (user_id, role 등)","    Raises:","        HTTPException(401): 세션 없음 또는 만료","    \"\"\"","    if not session_id:","        raise HTTPException(401, \"세션 없음\")","","    redis = request.app.state.redis","    session = await get_session(redis, session_id)","    if session is None:","        raise HTTPException(401, \"세션 만료\")","","    # 슬라이딩 만료 — 활동했으므로 TTL 다시 1시간","    await redis.expire(","        SESSION_KEY.format(sid=session_id),","        SESSION_TTL_SECONDS,","    )","    return session","","","# TTL 운영 팁","#  • 보안 민감 화면(결제 등)은 짧은 TTL (5~10분) 별도 키로","#  • EXPIRE 에 0 이하를 주면 키가 바로 지워진다 / EX 없는 SET 은 만료를 없앤다","#  • TTL <key> 명령으로 남은 시간 직접 확인 가능","#  • EXPIRE 하나는 원자적. GET 과 한 번에 하려면 GETEX (Redis 6.2+)"],
+    "distributed.md": ["# 분산 환경에서의 Redis 세션","","## 토폴로지","","```","          ┌─────────┐","          │   LB    │  ← 라운드로빈","          └────┬────┘","       ┌───────┼───────┐","       ▼       ▼       ▼","   ┌─────┐ ┌─────┐ ┌─────┐","   │app-1│ │app-2│ │app-3│  (stateless)","   └──┬──┘ └──┬──┘ └──┬──┘","      └───────┼───────┘","              ▼","         ┌────────┐","         │ Redis  │  ← 세션 단일 진실 소스","         └────────┘","```","","## 왜 동작하는가","","- 앱 인스턴스는 **무상태(stateless)** — 자체 메모리에 세션 없음","- 세션은 Redis 한 곳 — 어떤 인스턴스가 받아도 같은 결과","- 인스턴스 추가/제거/재시작에 영향 없음","","## 운영 체크리스트","","| 항목 | 권장 |","|:--|:--|","| 배포 방식 | Redis 는 별도 매니지드 서비스 (ElastiCache, Memorystore) |","| 고가용성 | Redis Sentinel 또는 Cluster 로 페일오버 |","| 백업 | RDB + AOF 동시 활성화 |","| 보안 | ACL 또는 requirepass + TLS + VPC 내부 통신 |","| 모니터링 | used_memory, connected_clients, evicted_keys |","| 키 정책 | maxmemory-policy = allkeys-lru (밀려난 세션은 로그아웃된다) |","","## 흔한 함정","","1. **Redis 1대 단일 장애점** — Sentinel/Cluster 로 페일오버 준비","2. **JSON 직렬화 비용** — 세션 페이로드는 작게 (수 KB 이하)","3. **TTL 누락** — 만료 없는 키는 메모리 누수","4. **키 충돌** — `session:` 같은 네임스페이스 prefix 강제","5. **세션 폭증** — 활성 사용자 × 평균 페이로드 모니터링","","## 마무리","","인메모리 dict → Redis 로 옮기는 한 번의 작업으로","앱 서버는 대수를 자유롭게 늘리고 줄이는 구조가 된다."],
+  };
+
+  const { P, el, box, server, cyl, pawn, link, faceText, label, reshape } = ISO;
+  const GOLD = ['#fff3bf', '#fcd96a', '#f0c23c'];      // 살아 있는 세션
+  const SEA = ['#edf9f6', '#cfeae4', '#bbded6'];
+  const YS = [-120, 0, 120];                            // app-1, app-2, app-3 의 줄
+  const UP = (y) => [[24, 0], [180, 0], [180, y], [228, y]];
+  const RD = (y) => (y ? [[294, y], [352, y], [352, 0], [430, 0]] : [[294, 0], [430, 0]]);
+  const rev = (p) => [...p].reverse();
+  const KEYS = [['session:abc123', -104], ['session:xyz789', -42], ['session:def456', 20]];
+  const B0 = ['user', 'app0'], B1 = [...B0, 'cookie'], RED = ['sea', 'redis', 'rl0'];
+  const TWO = [...B1, 'lb', 'app1', 'ul1'], THREE = [...TWO, 'app2', 'ul2', ...RED, 'rl1', 'rl2'];
+  const FULL = { b1: 3580, b2: 3599, b3: 1820 };
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'FastAPI', topicId: 'fastapi', part: 'Part Ⅶ. 배포와 운영', id: 'VII-2-2', kick: 'Part Ⅶ. 배포와 운영 · 챕터 6 / 7',
+      title: 'Redis 세션', sub: '서버가 두 대가 되면 로그인은 누가 기억할까.',
+      chips: ['실무'], back: '../index.html', old: '../part7/chapter-07-04-redis.html', next: './VII-2-3.html',
+    },
+    hud: [
+      { k: 'n', label: '앱 서버', fmt: (v) => Math.round(v) + '<small>대</small>' },
+      { k: 'where', label: '세션이 있는 곳', tone: (v) => (v === 'Redis' ? 'good' : '') },
+      { k: 'b1', label: 'session:abc123 남은 시간', fmt: (v) => Math.round(v).toLocaleString('en-US') + '<small>초</small>', tone: (v) => (v < 300 ? 'bad' : '') },
+    ],
+    init: { n: 1, where: '앱 메모리', b1: 3600, b2: 0, b3: 0 },
+    viewBox: [-285, -150, 1090, 566],
+    boardPos: 'bl',
+    legend: [['#fcd96a', '살아 있는 세션 · 남은 시간'], ['#e6e6e1', '만료된 세션'], ['#fde0a8', '요청'], ['#a3e1d5', 'Redis 응답'], ['#f8bdbd', '401']],
+    code: CODE,
+    learn: [['앱 메모리에 둔 세션이 깨지는 세 가지 이유', 3], ['Redis 연결을 한 번만 만들어 나눠 쓰는 법', 4], ['세션 저장·조회·삭제와 TTL', 7], ['슬라이딩 만료와 운영에서 지킬 것', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      const sea = node('sea', el('g', { class: 'n' }, L.floor));
+      box(sea, { x: 408, y: -134, w: 286, d: 244, h: 5, tone: SEA, noShadow: true });
+      label(sea, { at: [694, -70, 0], text: 'Redis · 6379', dx: 50, dy: 14, cls: 'halo' });
+      link(L.link, UP(YS[0]));
+      const grp = (id) => node(id, el('g', { class: 'n' }, L.link));
+      link(grp('ul1'), [[180, 0], [228, 0]]); link(grp('ul2'), [[180, 0], [180, 120], [228, 120]]);
+      YS.forEach((y, i) => link(grp('rl' + i), RD(y)));
+
+      spot('user', [10, 0], 40); spot('app0', [260, -120], 58); spot('app1', [260, 0], 58); spot('redis', [468, 0], 56); spot('key', [610, -86], 78); spot('keys', [610, -20], 116); spot('rep', [468, 74], 42);
+
+      const user = node('user', el('g', { class: 'n' }, L.node)); pawn(user, { x: 10, y: 0 });
+      const cookie = node('cookie', el('g', { class: 'n' }, L.node));
+      box(cookie, { x: -16, y: 22, w: 52, d: 22, h: 15, tone: GOLD }); faceText(cookie, { at: [-12, 44, 4], text: 'cookie', size: 11, fit: 45 });
+      const lb = node('lb', el('g', { class: 'n' }, L.node));
+      box(lb, { x: 92, y: -24, w: 44, d: 48, h: 42, tone: 'mute' }); faceText(lb, { at: [103, 24, 16], text: 'LB', size: 15 });
+
+      // 앱 서버 3대. 윗면의 작은 블록이 SESSIONS dict 에 든 세션
+      const mem = YS.map((y, i) => {
+        const g = node('app' + i, el('g', { class: 'n' }, L.node));
+        const s = server(g, { x: 228, y: y - 33, w: 66, d: 66, h: 66, tone: 'app' });
+        faceText(g, { at: [235, y + 33, 26], text: 'app-' + (i + 1), size: 14, fit: 54 });
+        const cubes = [];
+        for (let k = 0; k < 9; k++) cubes.push(box(g, { x: 234 + (k % 3) * 19, y: y - 27 + Math.floor(k / 3) * 19, z: 66, w: 15, d: 15, h: 10, tone: 'mute', noShadow: true }));
+        return { g, s, cubes };
+      });
+      // 연결 풀: 앱 옆에 줄 선 연결 20개
+      const pool = node('pool', el('g', { class: 'n' }, L.node));
+      for (let k = 0; k < 20; k++) box(pool, { x: 302 + (k % 2) * 12, y: -153 + Math.floor(k / 2) * 6.6, w: 9, d: 4.4, h: 9, tone: 'cache', noShadow: true });
+
+      node('redis', cyl(L.node, { x: 468, y: 0, r: 33, h: 66, tone: 'cache', bands: [0.34, 0.67] }));
+      node('rep', cyl(L.node, { x: 468, y: 74, r: 22, h: 42, tone: 'cache', bands: [0.5] }));
+      const bars = KEYS.map(([k, y], i) => {
+        const g = node('k' + i, el('g', { class: 'n' }, L.node));
+        box(g, { x: 545, y, w: 130, d: 38, h: 20, tone: 'cache' });
+        faceText(g, { at: [551, y + 38, 6], text: k, size: 12.5, fit: 119 });
+        return box(g, { x: 551, y: y + 8, z: 20, w: 118, d: 20, h: 10, tone: GOLD, noShadow: true });
+      });
+
+      tag('dict', { at: [241, -138, 76], text: 'SESSIONS = {…}', dx: -30, dy: -36, tone: 'mono' });
+      tag('one', { at: [294, -120, 40], text: '이 메모리는 나만 본다', dx: 98, dy: 32, hand: true, tone: 'bad' });
+      tag('cookie', { at: [-16, 34, 8], text: 'session_id 쿠키', dx: -64, dy: 34, tone: 'mono' });
+      tag('restart', { at: [260, -120, 66], text: '재시작 → {}', dx: 70, dy: -50, tone: 'bad mono' });
+      tag('401', { at: [10, 0, 28], text: '401 세션 없음', dx: -50, dy: -36, tone: 'bad' });
+      tag('has', { at: [260, -120, 76], text: '여기서 로그인', dx: 74, dy: -38, tone: 'brand' });
+      tag('empty', { at: [262, 33, 12], text: '여기에는 없다', dx: 2, dy: 50, tone: 'bad' });
+      tag('pile', { at: [260, -120, 76], text: '만료돼도 안 지워진다', dx: 84, dy: -40, tone: 'bad' });
+      tag('pool', { at: [320, -153, 9], text: '연결 풀 · 최대 20', dx: 70, dy: -44, tone: 'brand' });
+      tag('ping', { at: [380, 0, 0], text: 'PING → PONG', dx: 6, dy: 52, tone: 'mono' });
+      tag('redis', { at: [468, 0, 66], text: 'Redis', dx: 30, dy: -46, tone: 'brand' });
+      tag('set', { at: [610, -104, 30], text: 'SET … EX 3600', dx: 50, dy: -56, tone: 'brand mono' });
+      tag('get', { at: [352, 0, 0], text: 'GET session:abc123', dx: -4, dy: 56, tone: 'mono' });
+      tag('same', { at: [245, 33, 12], text: 'app-2도 같은 답', dx: -70, dy: 40, tone: 'brand' });
+      tag('ttl', { at: [660, -86, 30], text: 'TTL이 줄어든다', dx: 40, dy: -52 });
+      tag('gone', { at: [610, -86, 0], text: 'Redis가 지웠다', dx: 60, dy: -50, tone: 'bad' });
+      tag('exp', { at: [660, -86, 30], text: 'EXPIRE → 다시 3600', dx: 30, dy: -56, tone: 'brand mono' });
+      tag('down', { at: [294, 0, 50], text: 'app-2 재배포 중', dx: 72, dy: -34, tone: 'bad' });
+      tag('safe', { at: [640, -86, 30], text: '세션은 그대로', dx: 44, dy: -54, hand: true, tone: 'brand' });
+      tag('rep', { at: [468, 74, 0], text: 'replica · 장애 때 승격', dx: -46, dy: 72 });
+      tag('lru', { at: [610, 40, 30], text: '밀려나면 강제 로그아웃', dx: 118, dy: 58, tone: 'bad' });
+
+      Object.assign(FLOW, {
+        solo: { path: UP(YS[0]), rate: 0.7, speed: 210, tone: 'user', back: true, backTone: 'ok' },
+        a1: { path: UP(0), rate: 0.6, speed: 210, tone: 'user', back: true, backTone: 'bad' },
+        r0: { path: RD(YS[0]), rate: 0.5, speed: 210, tone: 'user', back: true, backTone: 'cache' },
+        ping: { path: RD(YS[0]), rate: 0.35, speed: 190, tone: 'app', back: true, backTone: 'cache' },
+      });
+      YS.forEach((y, i) => {
+        FLOW['u' + i] = { path: UP(y), rate: 0.45, speed: 230, tone: 'user', back: true, backTone: 'ok' };
+        FLOW['q' + i] = { path: RD(y), rate: 0.45, speed: 230, tone: 'user', back: true, backTone: 'cache' };
+      });
+
+      // mem = [[살아 있는 수, 만료된 수], ...]
+      const fill = (i, live, dead) => mem[i].cubes.forEach((c, k) => {
+        const on = k < live + dead; c.classList.toggle('off', !on);
+        if (on) ISO.quiet(() => ISO.paint(c, k < live ? GOLD : 'mute'));
+      });
+      return {
+        fill,
+        enter(s) { const m = s.my.mem || [[0, 0], [0, 0], [0, 0]]; m.forEach(([a, b], i) => fill(i, a, b)); },
+        draw(v) { [v.b1, v.b2, v.b3].forEach((t, i) => reshape(bars[i], { w: Math.max(0.5, 118 * Math.min(1, t / 3600)) })); },
+      };
+    },
+
+    steps: [
+      { g: '문제', nm: '전역 dict', title: '로그인을 서버 메모리에 적어 둔다',
+        body: ['로그인하면 uuid로 session_id를 만들고, 전역 dict <b>SESSIONS</b>에 사용자 번호를 적습니다. 브라우저에는 session_id만 쿠키로 내려 줍니다.', '서버가 한 대일 때는 잘 돌아갑니다. 다만 저장소의 수명이 <b>프로세스의 수명</b>과 같다는 조건이 붙어 있습니다.'],
+        code: ['in-memory.py', 11, 21, [12, 18, 19, 20]],
+        v: { n: 1, where: '앱 메모리', b1: 3600 }, hudOff: ['b1'], my: { mem: [[1, 0], [0, 0], [0, 0]] },
+        show: B1, tags: ['dict', 'cookie', 'one'], spot: 'app0', flows: ['solo'], view: [-170, -120, 700, 363.5],
+        board: { h: '나눠 가진 것', l: '브라우저  session_id = abc123\n서버      SESSIONS["abc123"]\n          = <span class="hi">{"user_id": 42}</span>' } },
+      { g: '문제', nm: '재시작', title: '배포 한 번에 모두 로그아웃된다',
+        body: ['프로세스를 다시 띄우면 SESSIONS는 <b>빈 dict</b>로 시작합니다. 브라우저는 쿠키를 그대로 들고 오지만 서버에는 짝이 없습니다.', '조회 코드는 찾지 못하면 401을 냅니다. 배포할 때마다 모든 사용자가 다시 로그인해야 합니다.'],
+        code: ['in-memory.py', 24, 33, [27, 28, 33]],
+        v: { n: 1, where: '사라짐', b1: 3600 }, hudOff: ['b1'], my: { mem: [[4, 0], [0, 0], [0, 0]] },
+        show: B1, tags: [], spot: 'app0', flows: [], view: [-170, -120, 700, 363.5],
+        board: { h: '재시작 뒤', l: '쿠키      session_id=abc123\nSESSIONS  <span class="bad">{}</span>\n→ <span class="bad">401</span> {"detail":"세션 없음"}' },
+        run: async (api) => {
+          await api.wait(900); if (!api.alive()) return;
+          api.paint('app0', 'mute'); api.scene.fill(0, 0, 0); api.show('restart');
+          await api.wait(900); if (!api.alive()) return;
+          api.paint('app0', 'app'); api.scene.fill(0, 0, 0);
+          await api.shoot({ path: UP(YS[0]), tone: 'user', speed: 260 }); if (!api.alive()) return;
+          await api.shoot({ path: rev(UP(YS[0])), tone: 'bad', speed: 260 }); if (!api.alive()) return;
+          api.show('401');
+        } },
+      { g: '문제', nm: '두 대로 늘리기', title: '옆 서버는 나를 모른다',
+        body: ['트래픽이 늘어 app-2를 붙이고 앞에 로드 밸런서(LB)를 둡니다. 로그인은 app-1에서 했는데 다음 요청이 <b>app-2로</b> 갑니다. app-2의 dict에는 이 세션이 없으니 401입니다.', '순서대로 나눠 주는 LB라면 새로고침할 때마다 로그인됐다 풀렸다 합니다. 같은 사용자를 한 서버에 묶는 방법(sticky session)도 있지만, 그 서버가 꺼지면 세션도 함께 사라집니다.'],
+        code: ['in-memory.py', 24, 35, [26, 27, 34]],
+        v: { n: 2, where: 'app-1 메모리', b1: 3600 }, hudOff: ['b1'], my: { mem: [[1, 0], [0, 0], [0, 0]] },
+        show: TWO, tags: ['has', 'empty'], spot: 'app1', flows: [], view: [-190, -125, 790, 410.2],
+        board: { h: '같은 쿠키, 다른 답', l: '1번째 → app-1  <span class="ok">200</span>\n2번째 → app-2  <span class="bad">401</span>\n3번째 → app-1  <span class="ok">200</span>' },
+        run: async (api) => {
+          await api.wait(700); if (!api.alive()) return;
+          await api.shoot({ path: UP(YS[0]), tone: 'user', speed: 290 }); if (!api.alive()) return;
+          await api.shoot({ path: rev(UP(YS[0])), tone: 'ok', speed: 290 }); if (!api.alive()) return;
+          await api.shoot({ path: UP(0), tone: 'user', speed: 290 }); if (!api.alive()) return;
+          api.burst([260, 0, 66]);
+          await api.shoot({ path: rev(UP(0)), tone: 'bad', speed: 290 }); if (!api.alive()) return;
+          api.show('401'); api.flow('a1');
+        } },
+      { g: '주의', nm: '쌓이는 세션', title: '만료된 세션을 치울 사람이 없다',
+        body: ['로그아웃하지 않고 떠난 사용자의 세션도 dict에 계속 남습니다. 언제 만료되는지 적어 두지 않았고, 지우는 코드도 없습니다.', '재시작하면 사라지고, 옆 서버와 나눌 수 없고, 치워지지도 않습니다. 세 문제 모두 버그가 아니라 <b>상태를 프로세스 안에 둔 구조</b>에서 나옵니다. 밖으로 꺼내야 합니다.'],
+        call: ['핵심', '앱 서버에는 상태를 두지 않습니다. 상태는 모두가 볼 수 있는 곳에 둡니다.'],
+        code: ['in-memory.py', 32, 37, [33, 34, 35, 37]],
+        v: { n: 2, where: '앱 메모리', b1: 3600 }, hudOff: ['b1'], my: { mem: [[2, 7], [1, 6], [0, 0]] },
+        show: TWO, tags: ['pile'], spot: 'app0', flows: [], view: [-190, -125, 790, 410.2],
+        board: { h: '세 가지 파탄', l: '1) 재시작하면 <span class="bad">전부 사라짐</span>\n2) 서버끼리 <span class="bad">나눌 수 없음</span>\n3) 만료돼도 <span class="bad">계속 쌓임</span>' } },
+      { g: '해법', nm: 'Redis 연결', title: '모두가 보는 메모리를 밖에 둔다',
+        body: ['Redis는 메모리에 키와 값을 두는 별도 프로세스입니다. 보통 6379 포트에서 기다리고, 어느 앱 서버든 네트워크로 붙습니다.', '연결은 lifespan에서 <b>한 번만</b> 만듭니다. from_url이 연결 풀 하나를 만들고, 시작할 때 ping으로 확인하고, 끝날 때 aclose로 닫습니다. 지금 FastAPI 문서는 같은 일을 <b>Depends(…, scope="lifespan")</b>으로 쓰는 방법을 먼저 권합니다. lifespan 함수도 계속 지원됩니다.'],
+        call: ['주의', 'max_connections=20을 다 쓰면 다음 요청은 기다리지 않고 오류가 납니다. 기다리게 하려면 BlockingConnectionPool을 씁니다.'],
+        code: ['redis-connect.py', 11, 37, [14, 18, 21, 25, 27, 30, 36]],
+        v: { n: 1, where: '옮기는 중', b1: 3600 }, hudOff: ['b1'], my: {},
+        show: [...B0, ...RED, 'pool'], tags: ['pool', 'ping', 'redis'], spot: 'redis', flows: ['ping'],
+        board: { h: '앱의 일생', l: '시작  from_url → ping\n      실패하면 <span class="bad">아예 안 뜬다</span>\n실행  /health/redis로 감시\n종료  <span class="hi">aclose()</span>' } },
+      { g: '해법', nm: '저장', title: '로그인하면 SET 한 번',
+        body: ['세션을 JSON으로 바꿔 <b>session:&lt;id&gt;</b> 키에 넣습니다. EX로 만료 시간을 함께 적으니 저장과 만료가 명령 하나에 끝납니다.', '키 모양과 TTL은 상수로 묶어 둡니다. 저장·조회·삭제가 같은 규칙을 써야 어긋나지 않습니다. 브라우저가 받는 것은 전처럼 session_id 쿠키뿐입니다.'],
+        code: ['store.py', 11, 35, [11, 12, 28, 29, 30, 33]],
+        v: { n: 1, where: 'Redis', b1: 3600, b2: 0, b3: 0 }, my: {},
+        show: [...B0, ...RED], tags: ['redis'], spot: 'key', flows: [],
+        board: { h: '보내는 명령', l: 'SET <span class="hi">session:abc123</span>\n    {"user_id": 42}\n    <span class="hi">EX 3600</span>' },
+        run: async (api) => {
+          await api.wait(600); if (!api.alive()) return;
+          await api.shoot({ path: UP(YS[0]), tone: 'user', speed: 290 }); if (!api.alive()) return;
+          await api.shoot({ path: RD(YS[0]), tone: GOLD, speed: 260 }); if (!api.alive()) return;
+          api.node('k0', true); api.show('set'); await api.wait(600); if (!api.alive()) return;
+          await api.shoot({ path: rev(RD(YS[0])), tone: 'cache', speed: 300 }); if (!api.alive()) return;
+          await api.shoot({ path: rev(UP(YS[0])), tone: 'ok', speed: 300 }); if (!api.alive()) return;
+          api.node('cookie', true); api.show('cookie');
+        } },
+      { g: '해법', nm: '조회와 삭제', title: '어느 서버가 받아도 같은 답',
+        body: ['app-2가 요청을 받아도 쿠키의 session_id로 Redis에 <b>GET</b> 하면 같은 세션이 나옵니다. 없거나 만료됐으면 None이 돌아오고, 부르는 쪽은 None을 보고 401을 냅니다. 없는 것은 예외가 아니라 정상 흐름입니다.', '로그아웃은 <b>DELETE</b> 한 번입니다. 서버가 바로 무효로 만들 수 있다는 점이 JWT만 쓸 때와 다릅니다. 브라우저의 쿠키도 함께 지웁니다.'],
+        code: ['store.py', 38, 50, [43, 44, 50]],
+        v: { n: 2, where: 'Redis', b1: 3590, b2: 0, b3: 0 }, my: {},
+        show: [...TWO, ...RED, 'rl1', 'k0'], tags: ['same', 'get'], spot: 'app1', flows: ['u1', 'q1'],
+        board: { h: '세 함수, 한 규칙', l: 'create → SET … EX\nget    → GET → dict | <span class="hi">None</span>\ndelete → DEL (로그아웃)' } },
+      { g: '원리', nm: 'TTL', title: '시간이 다 되면 Redis가 지운다',
+        body: ['EX로 적은 시간이 지나면 그 키는 <b>없는 것</b>이 됩니다. 만료된 키는 누가 읽으려 할 때 지워지고, 아무도 읽지 않는 키는 Redis가 주기적으로 골라 지웁니다. 청소 스크립트가 필요 없습니다.', '앱에서는 인증 검사를 의존성 하나로 모읍니다. 쿠키가 없으면 "세션 없음", Redis에 없으면 "세션 만료"로 401을 냅니다.'],
+        code: ['ttl.py', 10, 27, [12, 21, 22, 25, 26, 27]],
+        v: { n: 2, where: 'Redis', b1: 3600, b2: 0, b3: 0 }, my: {},
+        show: [...TWO, ...RED, 'rl1', 'k0'], tags: ['ttl'], spot: 'key', flows: [],
+        board: { h: '의존성 하나로', l: 'user = Depends(<span class="hi">get_current_user</span>)\n쿠키 없음  → 401 세션 없음\n키 없음    → 401 세션 만료' },
+        run: async (api) => {
+          await api.wait(700); if (!api.alive()) return;
+          api.set({ b1: 0 }, 3600); await api.wait(3700); if (!api.alive()) return;
+          api.hide('ttl'); api.node('k0', false); api.show('gone'); await api.wait(400); if (!api.alive()) return;
+          api.say('401', '401 세션 만료', 'bad');
+          await api.shoot({ path: UP(0), tone: 'user', speed: 300 }); if (!api.alive()) return;
+          await api.shoot({ path: rev(UP(0)), tone: 'bad', speed: 300 }); if (!api.alive()) return;
+          api.show('401');
+        } },
+      { g: '해법', nm: '슬라이딩 만료', title: '움직이는 동안은 끊지 않는다',
+        body: ['검증에 성공할 때마다 <b>EXPIRE</b>로 TTL을 다시 1시간으로 되돌립니다. 계속 쓰는 사람은 로그인이 이어지고, 손을 놓으면 1시간 뒤 풀립니다. Redis 6.2부터는 GETEX로 조회와 연장을 한 번에 합니다.', '연장만 하면 세션이 끝없이 살아남습니다. 그래서 로그인한 지 몇 시간이 지나면 무조건 끊는 <b>절대 만료</b>도 함께 둡니다. 결제 같은 민감한 화면은 짧은 TTL의 별도 키로 나눕니다.'],
+        call: ['주의', 'EXPIRE에 0 이하를 주면 키가 바로 지워집니다. 반대로 EX 없이 SET으로 덮어쓰면 만료가 사라져 영원히 남습니다.'],
+        code: ['ttl.py', 29, 41, [30, 32, 38, 39, 40, 41]],
+        v: { n: 2, where: 'Redis', b1: 3600, b2: 0, b3: 0 }, my: {},
+        show: [...TWO, ...RED, 'rl1', 'k0'], tags: ['redis'], spot: 'key', flows: [],
+        board: { h: 'TTL 명령으로 확인', l: 'TTL session:abc123 → 3580\n만료 없는 키       → <span class="bad">-1</span>\n없는 키            → -2' },
+        run: async (api) => {
+          for (let k = 0; k < 2; k++) {
+            api.set({ b1: 1500 }, 1500); await api.wait(1500); if (!api.alive()) return;
+            await api.shoot({ path: RD(k ? 0 : YS[0]), tone: 'user', speed: 330 }); if (!api.alive()) return;
+            api.show('exp'); api.set({ b1: 3600 }, 500); await api.wait(700); if (!api.alive()) return;
+          }
+        } },
+      { g: '결과', nm: '세 대로', title: '서버를 껐다 켜도 로그인은 그대로',
+        body: ['앱 서버를 세 대로 늘려도 모두 같은 Redis를 봅니다. LB가 어디로 보내든 결과가 같습니다.', '배포하느라 app-2를 내려도 나머지가 요청을 받고, 세션은 Redis에 그대로 있습니다. 앱 서버는 <b>언제든 바꿔 끼우는 부품</b>이 됐습니다. 앞에서 본 세 문제가 함께 풀렸습니다.'],
+        code: ['distributed.md', 5, 25, [7, 12, 17, 23, 24, 25]],
+        v: { n: 3, where: 'Redis', ...FULL }, my: {},
+        show: [...THREE, 'k0', 'k1', 'k2'], tags: ['redis'], spot: 'keys', flows: ['u0', 'q0', 'u1', 'q1', 'u2', 'q2'],
+        board: { h: '무상태 앱 + 밖에 둔 상태', l: '재시작   세션 <span class="ok">유지</span>\n증설     바로 같은 세션을 봄\n만료     Redis가 <span class="ok">정리</span>' },
+        run: async (api) => {
+          await api.wait(2200); if (!api.alive()) return;
+          api.flow('u1', false); api.flow('q1', false); api.paint('app1', 'mute'); api.dashed('app1', true); api.show('down'); api.show('safe');
+          await api.wait(2600); if (!api.alive()) return;
+          api.dashed('app1', false, 'app'); api.scene.fill(1, 0, 0); api.hide('down'); api.flow('u1'); api.flow('q1');
+        } },
+      { g: '주의', nm: '운영 점검', title: '이제 Redis가 멈추면 모두 멈춘다',
+        body: ['세션이 한곳에 모였으니 Redis 한 대가 <b>단일 장애점</b>이 됩니다. 복제본을 두고 Sentinel이나 Cluster로 장애 때 넘깁니다. ElastiCache, Memorystore 같은 매니지드 서비스에 맡기는 방법도 있습니다.', '메모리가 차면 maxmemory-policy대로 움직입니다. 기본값 noeviction은 새 로그인 저장이 오류가 나고, <b>allkeys-lru</b>는 오래 안 쓴 세션을 밀어내 그 사용자를 로그아웃시킵니다. 캐시와 세션은 Redis를 나누는 편이 안전합니다.'],
+        code: ['distributed.md', 27, 44, [31, 32, 33, 34, 35, 36, 40, 42]],
+        v: { n: 3, where: 'Redis', ...FULL }, my: {},
+        show: [...THREE, 'k0', 'k1', 'k2', 'rep'], tags: ['redis', 'rep', 'lru'], spot: 'rep', flows: ['q0', 'q1', 'q2'],
+        board: { h: '점검표', l: '백업   RDB + AOF\n보안   비밀번호 · TLS · 내부망\n감시   used_memory\n       evicted_keys\n크기   세션 하나 <span class="hi">수 KB 이하</span>' } },
+      { g: '정리', nm: '한 줄로', title: '기억은 Redis에, 서버는 가볍게',
+        body: ['전역 dict를 Redis로 옮긴 것 하나로 앱 서버는 대수를 자유롭게 바꾸는 구조가 됐습니다. 대신 Redis를 튼튼하게 지키는 일이 새로 생겼습니다.', '쿠키에는 HttpOnly와 함께 HTTPS에서만 보내는 <b>Secure</b>를 붙입니다. SameSite는 FastAPI가 lax로 넣어 줍니다. session_id는 로그인할 때마다 새로 발급합니다.'],
+        call: ['정리', '저장은 SET EX, 조회는 GET, 연장은 EXPIRE, 로그아웃은 DEL입니다.'],
+        code: ['distributed.md', 38, 49, [40, 42, 43, 48, 49]],
+        v: { n: 3, where: 'Redis', ...FULL }, my: {},
+        show: [...THREE, 'k0', 'k1', 'k2'], tags: ['cookie', 'redis'], spot: null, flows: ['u0', 'q0', 'u1', 'q1', 'u2', 'q2'],
+        board: { h: 'dict → Redis', rows: [['', 'dict', 'Redis'], ['재시작', '사라짐', '유지'], ['여러 서버', '못 나눔', '공유'], ['만료', '직접 청소', 'TTL']], head: true } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>

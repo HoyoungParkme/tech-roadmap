@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>비동기 DB + Lifespan · FastAPI</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="../../anim/platform.css">
+<link rel="stylesheet" href="../../anim/iso/lesson.css">
+</head>
+<body class="pf">
+<script src="../../anim/iso/iso.js"></script>
+<script src="../../anim/iso/lesson.js"></script>
+<script>
+/* FastAPI IV-4-10. 비동기 DB + Lifespan — 앱 건물의 문, 커넥션 풀의 칸과 배관, 바닥의 앱 일생 띠 */
+(() => {
+  const { el, box, cyl, pawn, mover, link, faceText, label, paint, reshape, quiet } = ISO;
+
+  const CODE = {
+    'engine.py': ['"""','engine.py — 비동기 SQLAlchemy Engine 정의','','목적: FastAPI 앱 전체에서 공유할 AsyncEngine 1개를 만든다.','주요 기능:','  - create_async_engine 으로 비동기 드라이버(asyncpg) 사용 (sqlalchemy[asyncio] 설치)','  - 커넥션 풀 크기/오버플로우 설정','  - DATABASE_URL 환경변수로부터 로드','"""','import os','from sqlalchemy.ext.asyncio import create_async_engine','','# 환경변수에서 DB URL 읽기 (없으면 로컬 PostgreSQL 주소를 쓴다)','DATABASE_URL = os.getenv(','    "DATABASE_URL",','    "postgresql+asyncpg://app:app@localhost:5432/app_db",',')','','# AsyncEngine 생성 — 모듈 import 시 1회만 실행된다','engine = create_async_engine(','    DATABASE_URL,','    echo=False,        # True 로 켜면 모든 SQL 로그 출력','    pool_size=10,      # 풀 기본 커넥션 수','    max_overflow=20,   # 풀이 꽉 찼을 때 잠깐 더 만들 수 있는 수','    pool_pre_ping=True,  # 빌려줄 때 살아 있는지 먼저 확인',')','','# 주의: engine 은 "공장" 이지 "커넥션" 이 아니다.','# 실제 커넥션은 session 이 필요할 때마다 풀에서 빌려간다.'],
+    'session.py': ['"""','session.py — AsyncSession 팩토리 + 의존성 주입 함수','','목적: 라우터가 한 요청 안에서 사용할 비동기 세션을 만든다.','주요 기능:','  - async_sessionmaker 로 세션 팩토리 1개 생성','  - get_session: FastAPI Depends 용 generator','"""','from typing import AsyncGenerator','from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker','','from .engine import engine','','# 팩토리 — engine 을 기반으로 세션을 찍어내는 도장','AsyncSessionLocal = async_sessionmaker(','    bind=engine,','    class_=AsyncSession,','    expire_on_commit=False,  # commit 후 객체 만료 방지','    autoflush=False,',')','','','async def get_session() -> AsyncGenerator[AsyncSession, None]:','    """라우터용 세션 의존성 (FastAPI Depends 로 주입).','','    한 HTTP 요청 = 한 세션이 원칙.','    yield 뒤의 코드는 기본으로 응답을 보낸 뒤에 돈다 (scope="function" 이면 응답 전).','    """','    async with AsyncSessionLocal() as session:','        try:','            yield session','            await session.commit()','        except Exception:','            await session.rollback()','            raise','        finally:','            await session.close()'],
+    'lifespan.py': ['"""','lifespan.py — FastAPI Lifespan 컨텍스트 매니저','','목적: 앱이 켜지고 꺼지는 시점에 DB 리소스를 안전하게 다룬다.','주요 기능:','  - @asynccontextmanager 로 startup/shutdown 흐름을 한 함수에 묶기','  - yield 이전: startup (테이블 생성, 풀 워밍업)','  - yield 이후: shutdown (engine.dispose)','"""','import logging','from contextlib import asynccontextmanager','','from fastapi import FastAPI','','from .engine import engine','from .models import Base','','log = logging.getLogger("app.lifespan")','','','@asynccontextmanager','async def lifespan(app: FastAPI):','    """FastAPI 앱의 라이프사이클을 관장한다.','','    Args:','        app: FastAPI 인스턴스 (필요 시 app.state 에 객체 저장)','    """','    # ── startup ─────────────────────────────','    log.info("startup: creating tables...")','    async with engine.begin() as conn:','        await conn.run_sync(Base.metadata.create_all)','    log.info("startup: ready")','','    yield  # <- 여기서 앱이 요청을 받는다 (runtime)','','    # ── shutdown ────────────────────────────','    log.info("shutdown: disposing engine...")','    await engine.dispose()','    log.info("shutdown: bye")'],
+    'startup.py': ['"""','startup.py — startup 단계에서 일어나는 일','','목적: lifespan 의 yield 이전 블록이 실제로 무엇을 하는지 분리하여 설명.','주요 기능:','  - engine.begin() 으로 트랜잭션 컨텍스트 진입','  - run_sync(Base.metadata.create_all) 로 동기 DDL 호출','  - 풀 워밍업(옵션): 첫 요청 지연을 줄임','"""','import logging','','# 커넥션을 여는 것만으로 충분해서 SELECT 1 은 보내지 않는다','','from .engine import engine','from .models import Base','','log = logging.getLogger("app.startup")','','','async def create_tables() -> None:','    """선언된 모든 모델의 테이블을 생성한다 (없으면 만든다).','','    Side Effects:','        테이블이 있는지 먼저 조회하고, 없는 것만 CREATE TABLE 을 보낸다.','    """','    async with engine.begin() as conn:','        # create_all 은 동기 함수 → run_sync 로 비동기 트랜잭션 안에서 실행','        await conn.run_sync(Base.metadata.create_all)','','','async def warmup_pool(n: int = 3) -> None:','    """풀에 미리 커넥션을 만들어 둔다 (첫 요청 지연 감소).','','    Args:','        n: 미리 열어둘 커넥션 수','    """','    conns = [await engine.connect() for _ in range(n)]  # 동시에 쥐어야 n개가 생긴다','    for conn in conns:','        await conn.close()  # 닫는 게 아니라 풀에 반납한다','    log.info("warmup_pool: %d connections ready", n)'],
+    'shutdown.py': ['"""','shutdown.py — shutdown 단계에서 일어나는 일','','목적: lifespan 의 yield 이후 블록이 무엇을 정리하는지 분리하여 설명.','주요 기능:','  - engine.dispose() 로 풀에 남은 커넥션을 닫는다','  - 외부 리소스(로그/큐/캐시) 가 있다면 같은 자리에서 정리','"""','import logging','','from .engine import engine','','log = logging.getLogger("app.shutdown")','','','async def dispose_engine() -> None:','    """엔진이 들고 있는 커넥션 풀을 모두 닫는다.','','    호출 시점:','        FastAPI 가 SIGTERM/SIGINT 를 받았을 때 (Uvicorn graceful shutdown).','','    Side Effects:','        풀의 모든 TCP 커넥션이 close 된다.','    """','    log.info("dispose_engine: closing pool connections...")','    await engine.dispose()','    log.info("dispose_engine: done")','','','# 잘못된 예 ─ dispose 를 빼먹으면:','#  • 커넥션이 작별 인사 없이 끊겨 DB 로그에 비정상 종료로 남는다','#  • 재배포 때 옛 프로세스가 늦게 끝나면 그동안 max_connections 를 함께 차지한다','#  • 테스트에서는 "RuntimeError: Event loop is closed" 가 뜰 수 있다'],
+  };
+
+  const DOOR = -66, RT = 4, PL = 176, PW = 132, DBX = 484;  // 문, 라우터, 풀, DB 의 x
+  const CY = (i) => -51 + (i % 5) * 21, CX = (i) => PL + 8 + Math.floor(i / 5) * 20; // 풀의 칸
+  const SEG = [-66, 68, 202], SEGW = 130;                    // 앱의 일생 띠 세 칸
+  const BASE = ['ground', 'door', 'router', 'pool', 'db'];
+  const ALL = [...BASE, 'life', 'mark'];
+  const REQ = [...ALL, 'people', 'session'];
+
+  ISO.Lesson({
+    resetRun: true,
+    meta: {
+      topic: 'FastAPI', topicId: 'fastapi', part: 'Part Ⅳ. FastAPI 코어', id: 'IV-4-10', kick: 'Part Ⅳ. FastAPI 코어 · 챕터 19 / 28',
+      title: '비동기 DB + Lifespan', sub: '앱이 켜질 때 DB를 준비하고, 요청마다 빌려 쓰고, 꺼질 때 닫는다.',
+      chips: ['실무'], back: '../index.html', old: '../part4/chapter-04-10-async-db.html', next: './IV-4-11.html',
+    },
+    hud: [
+      { k: 'stage', label: '앱 단계' },
+      { k: 'conns', label: '풀에 있는 커넥션', fmt: 'int' },
+      { k: 'busy', label: '빌려 간 커넥션', fmt: 'int' },
+    ],
+    init: { stage: '켜기 전', conns: 0, busy: 0, ph: 0 },
+    viewBox: [-300, -178, 850, 552],
+    boardPos: 'bl',
+    legend: [['#c2d5f7', '앱'], ['#a3e1d5', '쉬는 커넥션'], ['#fde0a8', '빌려 간 커넥션'], ['#d9ccf4', 'PostgreSQL']],
+    code: CODE,
+    learn: [['engine, 세션, 커넥션이 서로 다른 것이라는 점', 1], ['요청 하나가 세션 하나를 쓰고 돌려주는 과정', 3], ['yield를 경계로 나뉘는 앱의 시작과 끝', 6], ['꺼질 때 dispose를 부르는 이유', 10]],
+
+    build(ctx) {
+      const { L, node, tag, spot, FLOW } = ctx;
+      spot('pool', [PL + PW / 2, 0], 92); spot('router', [RT + 60, 0], 84); spot('door', [DOOR, 0], 62); spot('db', [DBX, 0], 76); spot('life', [132, 158], 130);
+
+      // 앱 건물 바닥
+      const gg = node('ground', el('g', { class: 'n' }, L.floor));
+      box(gg, { x: DOOR, y: -96, w: 396, d: 190, h: 6, tone: 'app' });
+      faceText(gg, { at: [DOOR + 10, 88, 6], face: 'top', text: 'uvicorn 프로세스 하나', size: 13, cls: 'brand' });
+
+      // 앱의 일생 띠
+      const gl = node('life', el('g', { class: 'n' }, L.floor));
+      const segs = ['startup', 'runtime', 'shutdown'].map((t, i) => {
+        const b = box(gl, { x: SEG[i], y: 136, w: SEGW, d: 34, h: 10, tone: 'mute' });
+        faceText(gl, { at: [SEG[i] + 10, 160, 10], face: 'top', text: t, size: 15 });
+        return b;
+      });
+
+      // 기다리는 요청들
+      const gp = node('people', el('g', { class: 'n' }, L.node));
+      [-214, -176, -138].forEach((x) => pawn(gp, { x, y: 0, r: 11, tone: 'user' }));
+
+      // 문: 위로 솟은 막이 내려가면 열린 것
+      const gd = node('door', el('g', { class: 'n' }, L.node));
+      box(gd, { x: DOOR, y: -46, w: 10, d: 12, h: 62, z: 6, tone: 'dark' });
+      const leaf = box(gd, { x: DOOR + 2, y: -34, w: 6, d: 68, h: 52, z: 6, tone: 'bad', noShadow: true });
+      box(gd, { x: DOOR, y: 34, w: 10, d: 12, h: 62, z: 6, tone: 'dark' });
+
+      // 라우터와 세션
+      const gr = node('router', el('g', { class: 'n' }, L.node));
+      box(gr, { x: RT, y: -38, w: 120, d: 76, h: 36, z: 6, tone: 'app' });
+      const rT = faceText(gr, { at: [RT + 8, 38, 17], text: '라우터', size: 14, fit: 106 });
+      const gs = node('session', el('g', { class: 'n' }, L.node));
+      const ses = box(gs, { x: RT + 14, y: -22, w: 92, d: 44, h: 26, z: 42, tone: 'cache', noShadow: true });
+      faceText(gs, { at: [RT + 20, 22, 50], text: 'AsyncSession', size: 12.5, fit: 82 });
+
+      // 커넥션 풀: 기본 10칸(커넥션이 있으면 칠한다) + 넘칠 때 20칸
+      const go = node('pool', el('g', { class: 'n' }, L.node));
+      box(go, { x: PL, y: -62, w: PW, d: 124, h: 22, z: 6, tone: 'mute' });
+      faceText(go, { at: [PL + 8, 62, 12], text: '풀 10 + 여유 20', size: 13.5, fit: PW - 14 });
+      const cells = [];
+      for (let i = 0; i < 10; i++) { const g = box(go, { x: CX(i), y: CY(i), w: 15, d: 16, h: 13, z: 28, tone: 'mute', noShadow: true }); g._k = 'mute'; cells.push(g); }
+      for (let i = 0; i < 20; i++) box(go, { x: PL + 56 + (i % 4) * 17, y: CY(Math.floor(i / 4)) + 2, w: 11, d: 11, h: 2, z: 28, tone: 'mute', noShadow: true });
+
+      // 커넥션 하나 = 배관 하나
+      const gw = node('pipes', el('g', { class: 'n' }, L.node));
+      const pipes = []; for (let i = 0; i < 10; i++) pipes.push(box(gw, { x: PL + PW, y: -48 + i * 10, w: DBX - 40 - PL - PW + Math.abs(i - 4.5) * 2, d: 4, h: 4, z: 6, tone: 'cache', noShadow: true }));
+
+      const gb = node('db', el('g', { class: 'n' }, L.node));
+      cyl(gb, { x: DBX, y: 0, r: 52, h: 78, tone: 'db', bands: [0.35, 0.68] });
+      label(gb, { at: [DBX + 36, 36, 0], text: 'PostgreSQL', dy: 34, size: 13 });
+      const tb = node('table', el('g', { class: 'n' }, L.node));
+      box(tb, { x: DBX - 22, y: -22, w: 44, d: 44, h: 16, z: 78, tone: 'ok', noShadow: true });
+      faceText(tb, { at: [DBX - 17, 22, 82], text: 'users', size: 12 });
+
+      const mk = mover(node('mark', el('g', { class: 'n' }, L.node)), 'n');
+      box(mk, { x: SEG[0] + SEGW - 34, y: 144, w: 16, d: 16, h: 24, z: 10, tone: 'dark' });
+
+      tag('factory', { at: [PL + 60, -50, 41], text: 'engine = 커넥션 공장', dx: -10, dy: -52, tone: 'brand' });
+      tag('zero', { at: [PL + PW + 50, 0, 6], text: '아직 연결 0개', dx: -44, dy: 84, hand: true, tone: 'bad' });
+      tag('stamp', { at: [RT + 60, -22, 68], text: 'AsyncSessionLocal() 한 번에 하나', dx: 92, dy: -46, tone: 'brand' });
+      tag('lend', { at: [PL + 16, -46, 41], text: '첫 SQL 때 하나 빌린다', dx: 20, dy: -62, tone: 'brand' });
+      tag('sent', { at: [-176, 0, 32], text: '응답은 이미 떠났다', dx: -10, dy: -34, tone: 'bad' });
+      tag('commit', { at: [RT + 60, -22, 68], text: '그다음에 commit', dx: 0, dy: -50, tone: 'brand' });
+      tag('roll', { at: [RT + 60, -22, 68], text: 'rollback → close → 반납', dx: -6, dy: -50, tone: 'bad' });
+      tag('shut', { at: [DOOR + 5, -30, 60], text: '문은 아직 닫혀 있다', dx: -40, dy: -44, tone: 'bad' });
+      tag('open', { at: [DOOR + 5, -40, 68], text: 'yield에 닿으면 문이 열린다', dx: 30, dy: -36, tone: 'brand' });
+      tag('ddl', { at: [DBX, 0, 94], text: '없는 테이블만 만든다', dx: -40, dy: -50, tone: 'brand' });
+      tag('warm', { at: [PL + 16, -46, 41], text: '동시에 쥐어야 3개가 생긴다', dx: 34, dy: -62, tone: 'brand' });
+      tag('sig', { at: [DOOR + 5, -40, 68], text: 'SIGTERM', dx: -10, dy: -44, tone: 'bad mono' });
+      tag('disp', { at: [PL + 60, -50, 41], text: 'engine.dispose()', dx: 0, dy: -56, tone: 'brand mono' });
+      tag('left', { at: [PL + PW + 60, 0, 10], text: '인사 없이 끊긴 연결', dx: -76, dy: 90, hand: true, tone: 'bad' });
+
+      FLOW.req = { path: [[-122, 0], [RT, 0]], rate: 0.8, speed: 80, tone: 'user', size: 13 };
+      FLOW.ask = { path: [[RT + 120, 0, 10], [PL, 0, 10]], rate: 0.9, speed: 70, tone: 'cache', size: 11, back: true, backTone: 'ok' };
+      FLOW.sql = { path: [[PL + PW, -46, 14], [DBX - 74, -46, 14]], rate: 0.9, speed: 110, tone: 'cache', size: 12, back: true, backTone: 'ok', front: true };
+
+      const setT = (g, t) => { if (g._k !== t) { quiet(() => paint(g, t)); g._k = t; } };
+      return {
+        ses(t) { paint(ses, t); },
+        door(open) { reshape(leaf, { h: open ? 4 : 52 }); paint(leaf, open ? 'ok' : 'bad'); },
+        pipe(t) { pipes.forEach((p) => { paint(p, t); }); },
+        enter(s) {
+          const m = s.my;
+          this.door(!!m.open); paint(ses, 'cache'); pipes.forEach((p) => paint(p, m.pipe || 'cache'));
+          segs.forEach((g, i) => paint(g, i === m.seg ? ['cache', 'ok', 'bad'][i] : 'mute'));
+          rT._say(m.r || '라우터');
+        },
+        draw(v) {
+          const n = Math.round(v.conns), b = Math.round(v.busy);
+          cells.forEach((c, i) => setT(c, i < b ? 'user' : i < n ? 'cache' : 'mute'));
+          pipes.forEach((p, i) => { p.style.display = i < n ? '' : 'none'; });
+          mk.to(v.ph * 134, 0, 0);
+        },
+      };
+    },
+
+    steps: [
+      { g: '원리', nm: 'engine', title: 'engine은 커넥션이 아니라 공장이다',
+        body: ['<code>create_async_engine</code>은 모듈을 불러올 때 한 번만 실행되고, 앱 전체가 engine 하나를 함께 씁니다. 이때 DB에 연결하지는 않습니다. 커넥션은 <b>처음 필요할 때</b> 만들어 풀에 넣어 둡니다.', '주소의 <code>+asyncpg</code>는 드라이버 이름입니다. await를 지원하는 드라이버여야 하고, <code>+psycopg2</code>를 적으면 엔진을 만들 때 오류가 납니다. <code>pool_pre_ping=True</code>는 커넥션을 빌려줄 때 아직 살아 있는지 먼저 확인합니다.'],
+        code: ['engine.py', 10, 29, [16, 20, 23, 24, 25, 28, 29]],
+        v: { stage: '켜기 전', conns: 0, busy: 0, ph: 0 }, my: {},
+        show: BASE, tags: ['factory', 'zero'], spot: 'pool', flows: [],
+        board: { h: '설치와 주소', l: 'pip install "sqlalchemy[asyncio]"\n            asyncpg\n\npostgresql<span class="hi">+asyncpg</span>://…' } },
+      { g: '원리', nm: '세션 팩토리', title: '세션은 도장으로 찍어 낸다',
+        body: ['<code>async_sessionmaker</code>는 세션을 찍는 도장입니다. 설정을 한 번 적어 두고, 필요할 때 <code>AsyncSessionLocal()</code>로 새 세션을 만듭니다. 세션은 작업 메모장에 가깝고, SQL을 보낼 때 풀에서 커넥션을 빌립니다.', '<code>expire_on_commit=False</code>를 꼭 켭니다. 기본값이면 commit 뒤에 객체의 값이 만료되고, 다시 읽으려 할 때 <b>await 없는 DB 조회</b>가 일어나 MissingGreenlet 오류가 납니다.'],
+        code: ['session.py', 9, 20, [15, 16, 17, 18, 19]],
+        v: { stage: '켜기 전', conns: 0, busy: 0, ph: 0 }, my: { r: 'AsyncSessionLocal' },
+        show: [...BASE, 'session'], tags: ['stamp'], spot: 'router', flows: [],
+        board: { h: '셋은 서로 다르다', rows: [['', '몇 개', '하는 일'], ['engine', '앱에 1개', '풀을 가진 공장'], ['커넥션', '많아야 30개', 'DB와 이어진 줄'], ['세션', '요청마다 1개', '작업 메모장']], head: true } },
+      { g: '원리', nm: '요청마다 하나', title: '요청 하나에 세션 하나',
+        body: ['라우터가 <code>Depends(get_session)</code>을 적으면, FastAPI가 요청마다 새 세션을 만들어 넣어 줍니다. 두 요청이 세션을 함께 쓰면 트랜잭션이 섞이므로 <b>나눠 쓰지 않습니다</b>.', '첫 SQL을 보낼 때 풀에서 커넥션 하나를 빌립니다. 풀이 비었으면 그때 새로 연결합니다. 기다리는 동안 이벤트 루프는 다른 요청을 돌봅니다.'],
+        code: ['session.py', 23, 32, [23, 26, 29, 31]],
+        v: { stage: 'runtime', conns: 1, busy: 1, ph: 1 }, my: { seg: 1, open: true },
+        show: [...REQ, 'pipes'], tags: ['lend'], spot: 'router', flows: ['req', 'ask', 'sql'],
+        board: { h: '라우터에서 받는 모양', l: 'SessionDep = Annotated[\n  AsyncSession,\n  <span class="hi">Depends(get_session)</span>]\n\nasync def f(db: SessionDep): …' } },
+      { g: '주의', nm: 'commit 시점', title: 'yield 뒤의 commit은 응답보다 늦다',
+        body: ['0.118.0부터 yield 뒤의 코드는 <b>응답을 보낸 뒤</b>에 돕니다. 이 코드처럼 commit을 yield 뒤에 두면, 손님은 성공 응답을 받았는데 commit이 실패하는 일이 생길 수 있습니다.', '0.121.0부터는 <code>Depends(get_session, scope="function")</code>을 쓰면 응답 전에 돕니다. 라우터 안에서 직접 <code>await db.commit()</code>을 불러도 됩니다. 저장이 중요한 요청은 둘 중 하나를 고릅니다.'],
+        call: ['주의', '성공 응답은 commit이 끝난 다음에 나가야 합니다.'],
+        code: ['session.py', 23, 32, [27, 31, 32]],
+        v: { stage: 'runtime', conns: 1, busy: 1, ph: 1 }, my: { seg: 1, open: true },
+        show: [...REQ, 'pipes'], tags: ['sent'], spot: null, flows: [],
+        board: { h: '언제 commit 하나', rows: [['적은 방법', 'commit'], ['Depends(get_session)', '<span class="bad">응답 뒤</span>'], ['scope="function"', '<span class="ok">응답 전</span>'], ['라우터에서 직접', '<span class="ok">응답 전</span>']], head: true },
+        run: async (api) => {
+          await api.shoot({ path: [[RT, 0, 16], [-122, 0, 10]], tone: 'ok', speed: 150, size: 14, front: true }); if (!api.alive()) return;
+          await api.wait(400); if (!api.alive()) return;
+          api.show('commit');
+          await api.shoot({ path: [[PL + PW, -46, 14], [DBX - 74, -46, 14]], tone: 'cache', speed: 150, size: 13, front: true });
+        } },
+      { g: '해법', nm: 'rollback', title: '오류가 나면 되돌리고 반납한다',
+        body: ['라우터에서 예외가 나면 yield 자리로 그 예외가 들어옵니다. <code>except</code>에서 rollback으로 되돌리고, <b>raise로 다시 던집니다</b>. 삼키면 FastAPI가 오류를 알지 못합니다.', '<code>finally</code>의 close는 커넥션을 끊는 것이 아니라 풀에 돌려줍니다. <code>async with</code>도 끝날 때 close를 부르므로 두 번 부르는 셈이지만 해는 없습니다.'],
+        code: ['session.py', 30, 37, [33, 34, 35, 36, 37]],
+        v: { stage: 'runtime', conns: 1, busy: 0, ph: 1 }, my: { seg: 1, open: true, r: '예외 발생' },
+        show: [...REQ, 'pipes'], tags: ['roll'], spot: 'router', flows: [],
+        board: { h: '예외가 지나는 길', l: 'raise in router\n→ except: <span class="bad">rollback()</span>\n→ raise     다시 던짐\n→ finally:  close() = 반납' },
+        run: async (api) => {
+          api.set({ busy: 1 }); api.scene.ses('bad'); await api.wait(1300); if (!api.alive()) return;
+          await api.shoot({ path: [[PL + PW, -46, 14], [DBX - 74, -46, 14]], tone: 'bad', speed: 160, size: 13, front: true }); if (!api.alive()) return;
+          await api.wait(300); if (!api.alive()) return;
+          api.set({ busy: 0 }); api.scene.ses('mute');
+        } },
+      { g: '원리', nm: 'lifespan', title: 'yield 하나가 앱의 일생을 나눈다',
+        body: ['DB 준비는 요청마다 할 일이 아닙니다. 앱이 켜질 때 한 번이면 됩니다. <code>lifespan</code> 함수는 <b>yield 앞을 켜질 때, 뒤를 꺼질 때</b> 실행합니다. <code>FastAPI(lifespan=lifespan)</code>으로 앱에 붙입니다.', '한 함수에 묶이니 연 것과 닫는 것이 눈에 보입니다. 예전에 쓰던 <code>@app.on_event("startup")</code>은 폐기 예정입니다. 워커를 여러 개 띄우면 프로세스마다 한 번씩 실행됩니다.'],
+        code: ['lifespan.py', 21, 39, [21, 22, 34]],
+        v: { stage: 'startup', conns: 0, busy: 0, ph: 0 }, my: { seg: 0 },
+        show: [...ALL, 'people'], tags: ['shut'], spot: 'life', flows: [],
+        board: { h: '한 함수, 세 구간', l: 'async def lifespan(app):\n    <span class="ok">준비</span>      ← startup\n    <span class="hi">yield</span>     ← runtime\n    <span class="bad">정리</span>      ← shutdown' } },
+      { g: '해법', nm: 'create_all', title: '테이블이 없으면 만들고 시작한다',
+        body: ['<code>create_all</code>은 동기 함수입니다. <code>conn.run_sync(…)</code>에 넘기면 비동기 커넥션 위에서 돌려 줍니다. 테이블이 있는지 먼저 조회하고 <b>없는 것만</b> 만듭니다.', '이미 있는 테이블에 열을 더하는 일은 하지 않습니다. 학습용이나 첫 시작에는 편하지만, 운영에서 구조를 바꿀 때는 Alembic 같은 마이그레이션 도구를 씁니다. 여기서 실패하면 앱은 뜨지 않고, yield 뒤의 정리 코드도 돌지 않습니다.'],
+        code: ['startup.py', 20, 28, [24, 26, 27, 28]],
+        v: { stage: 'startup', conns: 1, busy: 1, ph: 0 }, my: { seg: 0, r: 'create_tables()' },
+        show: [...ALL, 'people', 'pipes'], tags: ['ddl', 'shut'], spot: 'db', flows: ['sql'],
+        board: { h: 'DB로 가는 말', l: 'users 테이블이 있나?\n→ 있으면  <span class="ok">지나감</span>\n→ 없으면  CREATE TABLE users (…)' },
+        run: async (api) => { await api.wait(1800); if (!api.alive()) return; api.node('table', true); api.burst([DBX, 0, 94], 'ok'); } },
+      { g: '해법', nm: '풀 데우기', title: '첫 손님이 오기 전에 연결해 둔다',
+        body: ['새 연결은 TCP 연결과 인증을 거치므로 첫 요청이 조금 느립니다. 미리 열어 풀에 넣어 두면 그 시간을 아낍니다. 꼭 필요한 일은 아니라서 첫 요청이 느린 것이 문제일 때만 합니다.', '하나 열고 돌려주기를 세 번 되풀이하면 풀은 방금 돌려받은 <b>같은 커넥션</b>을 다시 줍니다. 결국 하나만 생깁니다. 세 개를 한꺼번에 쥐었다가 함께 돌려줘야 세 개가 남습니다.'],
+        code: ['startup.py', 31, 40, [37, 38, 39]],
+        v: { stage: 'startup', conns: 3, busy: 0, ph: 0 }, my: { seg: 0, r: 'warmup_pool(3)' },
+        show: [...ALL, 'people', 'pipes', 'table'], tags: ['warm'], spot: 'pool', flows: [],
+        board: { h: '세 번 여는 두 방법', rows: [['방법', '풀에 남는 수'], ['열고 닫기 × 3', '<span class="bad">1개</span>'], ['3개 쥐고 함께 반납', '<span class="ok">3개</span>']], head: true },
+        run: async (api) => {
+          api.set({ conns: 1, busy: 1 }); await api.wait(700); if (!api.alive()) return;
+          api.set({ conns: 2, busy: 2 }); await api.wait(700); if (!api.alive()) return;
+          api.set({ conns: 3, busy: 3 }); await api.wait(1200); if (!api.alive()) return;
+          api.set({ busy: 0 });
+        } },
+      { g: '결과', nm: '문이 열림', title: 'yield에 닿으면 요청을 받는다',
+        body: ['준비가 끝나 <b>yield</b>에 닿으면 앱이 요청을 받기 시작합니다. 함수는 이 줄에 멈춘 채로, 앱이 꺼질 때까지 기다립니다.', '그래서 첫 요청이 왔을 때 테이블도 커넥션도 이미 있습니다. 요청이 끝나면 커넥션은 풀로 돌아가 다음 요청이 다시 씁니다. 동시에 30개를 넘게 빌리려 하면 자리가 날 때까지 기다립니다.'],
+        code: ['lifespan.py', 29, 34, [32, 34]],
+        v: { stage: 'runtime', conns: 3, busy: 1, ph: 1 }, my: { seg: 1, open: true },
+        show: [...REQ, 'pipes', 'table'], tags: ['open'], spot: 'door', flows: ['req', 'ask', 'sql'],
+        board: { h: '첫 요청 앞에 이미 된 일', l: '<span class="ok">✓</span> 테이블 확인\n<span class="ok">✓</span> 커넥션 3개\n→ 요청 도착: 빌리고, 쓰고, 반납' } },
+      { g: '해법', nm: 'dispose', title: '꺼질 때는 풀을 비우고 나간다',
+        body: ['재배포를 하면 프로세스에 <b>SIGTERM</b>이 옵니다. Uvicorn은 새 요청을 그만 받고, 처리하던 요청을 마친 뒤 yield 다음 줄로 넘어갑니다.', '<code>await engine.dispose()</code>가 풀에서 쉬는 커넥션을 모두 닫습니다. 빌려 간 채 돌려주지 않은 커넥션은 닫지 못하니, 세션을 닫는 순서가 먼저입니다. Redis나 메시지 큐 같은 다른 연결도 여기서 함께 정리합니다.'],
+        code: ['shutdown.py', 16, 27, [20, 23, 25, 26, 27]],
+        v: { stage: 'shutdown', conns: 0, busy: 0, ph: 2 }, my: { seg: 2, r: 'dispose_engine()' },
+        show: [...ALL, 'pipes', 'table'], tags: ['sig', 'disp'], spot: 'pool', flows: [],
+        board: { h: '끝나는 순서', l: '1. SIGTERM 도착\n2. 새 요청 그만 받기\n3. 하던 요청 마치기\n4. yield 다음 줄 → <span class="hi">dispose()</span>\n5. 프로세스 종료' },
+        run: async (api) => {
+          api.set({ conns: 3 }); await api.wait(1500); if (!api.alive()) return;
+          for (let i = 2; i >= 0; i--) { api.set({ conns: i }); await api.wait(500); if (!api.alive()) return; }
+        } },
+      { g: '문제', nm: '빼먹으면', title: '인사 없이 끊기면 DB에 흔적이 남는다',
+        body: ['dispose를 빼먹어도 프로세스가 죽으면 운영체제가 소켓을 닫습니다. 다만 PostgreSQL은 <b>인사 없이 끊긴 연결</b>로 보고 로그에 남깁니다. 재배포 때 옛 프로세스가 늦게 죽으면 새 프로세스와 함께 max_connections를 나눠 쓰게 됩니다.', '테스트에서는 더 자주 보입니다. 이벤트 루프가 먼저 닫힌 뒤 커넥션을 치우려다 <code>RuntimeError: Event loop is closed</code>가 뜹니다.'],
+        code: ['shutdown.py', 30, 33, [30, 31, 32, 33]],
+        v: { stage: 'shutdown', conns: 3, busy: 0, ph: 2 }, my: { seg: 2, r: 'dispose 없음', pipe: 'bad' },
+        show: [...ALL, 'pipes', 'table'], tags: ['left'], spot: null, flows: [],
+        board: { h: 'max_connections 계산 (예시)', l: '풀 최대 30 × 워커 4\n= <span class="bad">120개</span>\n\nPostgreSQL 기본값은 <span class="hi">100개</span>' } },
+      { g: '정리', nm: '한눈에', title: '한 번 만들고, 요청마다 빌리고, 끝에 닫는다',
+        body: ['engine은 앱에 하나, 세션은 요청마다 하나입니다. lifespan은 yield 앞에서 준비하고 뒤에서 정리합니다. 이 틀은 HTTP 클라이언트나 ML 모델처럼 <b>한 번 만들어 오래 쓰는 것</b>에 그대로 맞습니다.', '0.166.0부터 공식 문서는 자원마다 <code>Depends(함수, scope="lifespan")</code>으로 나눠 적는 방법을 먼저 권합니다. 여기서 쓴 <code>FastAPI(lifespan=…)</code>도 계속 동작합니다.'],
+        call: ['정리', '연 곳과 닫는 곳을 한 함수에 둡니다. 그 사이가 yield입니다.'],
+        code: ['lifespan.py', 28, 39, [30, 31, 34, 38]],
+        v: { stage: 'runtime', conns: 3, busy: 1, ph: 1 }, my: { seg: 1, open: true },
+        show: [...REQ, 'pipes', 'table'], tags: [], spot: 'life', flows: ['req', 'ask', 'sql'],
+        board: { h: '언제 무엇을', rows: [['때', '하는 일'], ['import', 'engine 만들기'], ['startup', '테이블, 풀 준비'], ['요청마다', '세션 → commit → 반납'], ['shutdown', 'engine.dispose()']], head: true } },
+    ],
+  });
+})();
+</script>
+</body>
+</html>
