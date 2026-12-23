@@ -4,7 +4,7 @@
 #  - 장마다 anim: 그 장 파일이 레슨 화면(anim/lesson.jsx 또는 아이소 레슨 anim/iso/lesson.js)이면 true
 #  - 화면은 ../anim/topic.js, 색·부품은 ../anim/platform.css
 # 다시 돌려도 된다: 이미 바뀐 페이지는 그 안의 TOPIC 설정을 다시 읽어 새로 쓴다.
-import json, pathlib, re, sys
+import hashlib, json, pathlib, re, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -40,8 +40,8 @@ PAGE = """<!DOCTYPE html>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
   <link rel="stylesheet" href="../anim/platform.css">
 </head>
-<body class="pf pf-white">
-  <!-- 주제 페이지(학습 경로) — scripts/to_topic.py 가 만든다. 화면 코드는 ../anim/topic.js -->
+<body class="pf">
+  <!-- 주제 페이지 — scripts/to_topic.py 가 만든다. 화면 코드는 ../anim/topic.js -->
   <header class="pf-nav"><div class="in">
     <a class="pf-logo" href="../index.html"><span>개발자 학습 노트</span></a>
     <nav class="pf-links" id="links"></nav><span class="sp"></span>
@@ -60,6 +60,10 @@ PAGE = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+# 파일 주소에 내용 해시를 붙인다: 브라우저에 남은 옛 파일이 새 화면과 어긋나지 않게
+def ver(name): return hashlib.sha1((ROOT / "anim" / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:8]
+for f in ("platform.css", "icons.js", "topic.js"): PAGE = PAGE.replace(f'../anim/{f}"', f'../anim/{f}?v={ver(f)}"')
 
 C = cats()
 targets = sys.argv[1:] or sorted(d.name for d in ROOT.iterdir() if (d / "index.html").exists() and d.name not in ("anim", "mindmap") and (

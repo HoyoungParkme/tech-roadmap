@@ -11,23 +11,25 @@
   const h = location.hash.slice(1); const hit = flat.find((x) => x.id === h);
   if (hit) { location.replace(hit.file); return; }
   let read = {}; try { read = JSON.parse(localStorage.getItem('trn-read-' + T.id) || '{}'); } catch (e) { /* 저장 불가 */ }
-  const doneN = flat.filter((x) => read[x.id]).length, cur = flat.find((x) => !read[x.id]) || flat[0];
-  const pct = Math.round(doneN / flat.length * 100), k = KKEY[T.cat] || 'be';
-  const animN = flat.filter((x) => x.anim).length;
+  const doneN = flat.filter((x) => read[x.id]).length;
+  const pct = Math.round(doneN / flat.length * 100);
   document.title = T.name + ' — 개발자 학습 노트';
   $('links').innerHTML = `<a class="on" href="../index.html">${ICON.grid}주제</a><a href="../mindmap/index.html">${ICON.map}지도로 보기</a>`;
-  $('info').innerHTML = `<a class="crumb" href="../index.html">${ICON.back}모든 주제 · ${esc(T.catName)}</a>
-    <span class="pf-art">${ART[k](KCOL[k])}</span><h1>${esc(T.name)}</h1><p>${esc(T.desc)}</p>
-    <div class="meta"><span class="pf-meta">${ICON.parts}${T.sections.length} Part</span><span class="pf-meta">${ICON.pages}${flat.length}장</span>${animN ? `<span class="pf-meta">${ICON.play}애니메이션 ${animN}장</span>` : ''}</div>
-    <div class="pf-bar"><b style="width:${pct}%"></b></div><div class="row"><span>${doneN} / ${flat.length}장 완료</span><span>${pct}%</span></div>
-    <a class="pf-btn primary" href="${esc(cur.file)}">${doneN ? '계속하기' : '시작하기'} · ${esc(cur.title)}</a>
-    <a class="alt" href="../mindmap/index.html">${ICON.map}지도에서 보기</a>`;
-  let n = 0;
-  $('path').innerHTML = T.sections.map((p) => { const d = p.items.filter((x) => read[x.id]).length;
-    return `<div class="pf-card pf-part"><div class="k">PART ${esc(p.part)}</div><div class="n">${esc(p.label.replace(/^Part\s*[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ0-9]+\.?\s*/, ''))}</div><div class="c">${d} / ${p.items.length}장</div></div>` +
-      p.items.map((it, j) => { const st = read[it.id] ? 'done' : it === cur ? 'cur' : 'lock'; n++;
-        const node = `<a class="pf-node ${st} pf-l${j % 4}" href="${esc(it.file)}"><span class="pf-disc"><i>${st === 'done' ? '✓' : n}</i></span><span><span class="id">${esc(it.id)}</span><div class="tt">${esc(it.title)}</div></span></a>`;
-        return st === 'cur' ? node + `<div class="pf-card pf-curcard pf-l${j % 4}"><div class="k">${esc(it.id)} · ${doneN ? '지금 할 장' : '첫 장'}</div><div class="tt">${esc(it.title)}</div><a class="pf-btn primary" href="${esc(it.file)}">시작</a></div>` : node; }).join(''); }).join('');
+  // 이어 볼 곳: 이 주제에서 마지막으로 보던 장과 단계(trn-recent), 없으면 아직 끝내지 않은 첫 장
+  let rec = null; try { rec = (JSON.parse(localStorage.getItem('trn-recent') || '[]')).find((r) => r.topic === T.id); } catch (e) { /* 저장 불가 */ }
+  const mid = rec && rec.step < rec.steps - 1 && flat.find((x) => x.id === rec.id);
+  const cur = mid || flat.find((x) => !read[x.id]) || flat[0], go = cur.file + (mid && rec.step ? '#s=' + rec.step : '');
+  const word = doneN === flat.length ? '다시 보기' : doneN || mid ? '이어서 보기' : '학습 시작';
+  const name = (p) => p.label.replace(/^Part\s*[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫIVX0-9]+\.?\s*/, '');
+  const count = (p) => p.items.filter((x) => read[x.id]).length;
+  $('info').innerHTML = `<a class="crumb" href="../index.html">${ICON.back}전체 주제</a>
+    <img class="im" src="../anim/thumbs/${T.id}.webp" width="640" height="400" alt="">
+    <h1>${esc(T.name)}</h1><p>${esc(T.desc)}</p>
+    <div class="pf-bar"><b style="width:${pct}%"></b></div><div class="row"><span>${flat.length}장 중 ${doneN}장 완료</span><span>${pct}%</span></div>
+    <a class="pf-btn primary" href="${esc(go)}">${word}</a><div class="nx">${esc(cur.title)}</div>
+    ${T.sections.length > 1 ? `<nav class="toc" aria-label="Part 목록">${T.sections.map((p, i) => `<a href="#part-${i + 1}"><span>${i + 1}. ${esc(name(p))}</span><small>${count(p)}/${p.items.length}</small></a>`).join('')}</nav>` : ''}`;
+  $('path').innerHTML = T.sections.map((p, i) => `<section class="pf-card pf-part" id="part-${i + 1}"><div class="ph"><h2><small>Part ${i + 1}</small>${esc(name(p))}</h2><span>${count(p)} / ${p.items.length}장</span></div>
+    <ol style="--rows:${Math.ceil(p.items.length / 2)}">${p.items.map((it, j) => `<li><a class="pf-node ${read[it.id] ? 'done' : ''} ${it === cur ? 'cur' : ''}" href="${esc(it === cur ? go : it.file)}"><i>${read[it.id] ? '✓' : j + 1}</i><span>${esc(it.title)}</span>${it === cur ? `<small>${word === '학습 시작' ? '첫 장' : '이어서'}</small>` : ''}</a></li>`).join('')}</ol></section>`).join('');
 
   // 댓글 (giscus) — 처음 열 때만 불러온다
   const btn = $('cmBtn'), pane = $('cm'); let loaded = false;

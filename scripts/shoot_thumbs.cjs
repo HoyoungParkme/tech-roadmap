@@ -23,7 +23,7 @@ async function frame(step) {
   const st = document.createElement('style');
   st.textContent = `.tag,.board,.tools,.spot,.burst,.stage-t{display:none!important}
     #stage{position:fixed!important;inset:0;z-index:999;width:640px;height:400px;border:0!important;border-radius:0!important;background:#fbfbf9!important}
-    #svg{width:640px!important;height:400px!important;aspect-ratio:auto!important} .iso-top{display:none!important}`;
+    #svg{width:640px!important;height:400px!important;aspect-ratio:auto!important}`;
   document.head.appendChild(st);
   if (step == null) { let best = -1; X.steps.forEach((s, i) => { const n = (s.show || []).length, sc = -Math.abs(n - 6) + (s.flows || []).length * 0.5 - (s.view ? 1 : 0) + (i > 1 ? 0.3 : 0); if (best < 0 || sc > best) { best = sc; step = i; } if (best < sc) best = sc; }); }
   X.go(step, { instant: true, force: true });
