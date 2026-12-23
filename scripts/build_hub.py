@@ -71,7 +71,7 @@ groups = [[m.group(1), [[a, b, c, int(d), int(e)] for a, b, c, d, e in re.findal
 chap = {}
 for t in re.findall(r"\['([\w-]+)','[^']+','[^']*',\d+,\d+\]", cats):
     m = re.search(r"window\.TOPIC = (\{.*\});?[ \t]*\r?$", (ROOT / t / "index.html").read_text(encoding="utf-8"), re.M)
-    items = [i for sec in json.loads(m.group(1))["sections"] for i in sec["items"] if i["id"] != "CODE"]  # CODE: 코드 모음 화면이라 장이 아니다
+    items = [i for sec in json.loads(m.group(1))["sections"] for i in sec["items"]]
     chap[t] = [[i["id"], i["title"]] + ([] if i["file"] == f"./iso/{i['id']}.html" else [i["file"].removeprefix("./")]) for i in items]
 # 레슨이 마지막으로 바뀐 날 (바닥 글에 보인다)
 updated = subprocess.run(["git", "log", "-1", "--format=%cs", "--", ":(glob)*/iso/*.html"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
