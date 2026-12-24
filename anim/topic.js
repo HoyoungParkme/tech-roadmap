@@ -13,7 +13,7 @@
   let read = {}; try { read = JSON.parse(localStorage.getItem('trn-read-' + T.id) || '{}'); } catch (e) { /* 저장 불가 */ }
   const doneN = flat.filter((x) => read[x.id]).length;
   const pct = Math.round(doneN / flat.length * 100);
-  document.title = T.name + ' — 개발자 학습 노트';
+  document.title = T.name + ' | 개발자 학습 노트';
   $('links').innerHTML = `<a class="on" href="../index.html">${ICON.grid}주제</a><a href="../mindmap/index.html">${ICON.map}지도로 보기</a>`;
   // 이어 볼 곳: 이 주제에서 마지막으로 보던 장과 단계(trn-recent), 없으면 아직 끝내지 않은 첫 장
   let rec = null; try { rec = (JSON.parse(localStorage.getItem('trn-recent') || '[]')).find((r) => r.topic === T.id); } catch (e) { /* 저장 불가 */ }
