@@ -182,7 +182,7 @@
     const lines = (p) => whole(p.replace(/([)\]"'”’%_])((?:<\/\w+>)*)(?=[가-힣])/g, '$1$2\u2060').split(/(?<=[가-힣][)\]"'”’]*(?:<\/b>|<\/code>)?[)\]"'”’]*[.?!](?:<\/b>|<\/code>)?) +/)).map((t) => `<span class="ln">${clauses(t)}</span>`).join(' ');
     // 코드로 읽히는 토막(함수 호출, 대입·비교식, 밑줄 이름)을 고정폭 글자로 구분한다. 글자 마디만 건드리므로 태그가 깨지지 않는다
     const ATOM = String.raw`(?:[A-Za-z_$][\w$.]*(?:\((?:[^()가-힣\u2060]|\([^()가-힣]*\))*\)|\[[^\[\]가-힣]*\])+|"[^"가-힣]*"|\[[^\[\]가-힣]*\]|\{[^{}가-힣]*\}|[A-Za-z_$][\w$]*(?:\.[A-Za-z_][\w]*)*|\d+(?:\.\d+)?)`;
-    const CODE = new RegExp(`(?<![\\w가-힣.@/-])${ATOM}(?: (?:=|==|===|!=|!==|\\+=|-=|\\*\\*|=>) ${ATOM})*`, 'g');
+    const CODE = new RegExp(`(?<![\\w가-힣.@/-])${ATOM}(?: (?:=|==|===|!=|!==|\\+=|-=|\\*\\*|=>|[-+*/%]) ${ATOM})*`, 'g');
     const isCode = (t) => !/^\d|^[A-Z]\w*\((?:\d{4}|[A-Z][\w .+/-]*)\)$|^\w*\d\([A-Z]/.test(t) && ( / (?:=|={2,3}|!==?|\+=|-=|\*\*|=>) /.test(t) || /^[A-Za-z_$][\w$.]*[([]/.test(t) || /^_*[a-z]+_\w+$/.test(t)); // API(HTTPRoute), GPT(2018) 같은 괄호 풀이는 코드가 아니다
     function markCode(root) {
       const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), nodes = []; while (w.nextNode()) if (!w.currentNode.parentNode.closest('code')) nodes.push(w.currentNode);
