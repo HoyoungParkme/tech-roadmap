@@ -71,7 +71,7 @@
     if (EMBED) document.body.classList.add('iso-embed');
     const PAGE = (location.pathname.match(/([^/]+)\/iso\/([^/]+)\.html$/) || []); // [전체, 주제 폴더, 장 번호]
     // 브라우저에 옛 lesson.css 가 남아 있으면 새 배치와 어긋나므로 새로 받는다 (배치를 바꿀 때 두 숫자를 함께 올린다)
-    if (getComputedStyle(document.documentElement).getPropertyValue('--iso-css').trim() !== '3') { const k = document.createElement('link'); k.rel = 'stylesheet'; k.href = new URL('lesson.css?v=3', HERE).href; document.head.appendChild(k); }
+    if (getComputedStyle(document.documentElement).getPropertyValue('--iso-css').trim() !== '4') { const k = document.createElement('link'); k.rel = 'stylesheet'; k.href = new URL('lesson.css?v=4', HERE).href; document.head.appendChild(k); }
     const back = M.back || '../index.html';
     document.body.innerHTML = `<div class="iso-shell">${EMBED ? '' : `
 <nav class="iso-mini" aria-label="레슨 이동">
@@ -182,7 +182,7 @@
     const lines = (p) => whole(p.replace(/([)\]"'”’%_])((?:<\/\w+>)*)(?=[가-힣])/g, '$1$2\u2060').split(/(?<=[가-힣][)\]"'”’]*(?:<\/b>|<\/code>)?[)\]"'”’]*[.?!](?:<\/b>|<\/code>)?) +/)).map((t) => `<span class="ln">${clauses(t)}</span>`).join(' ');
     // 코드로 읽히는 토막(함수 호출, 대입·비교식, 밑줄 이름)을 고정폭 글자로 구분한다. 글자 마디만 건드리므로 태그가 깨지지 않는다
     const ATOM = String.raw`(?:[A-Za-z_$][\w$.]*(?:\((?:[^()가-힣\u2060]|\([^()가-힣]*\))*\)|\[[^\[\]가-힣]*\])+|"[^"가-힣]*"|\[[^\[\]가-힣]*\]|\{[^{}가-힣]*\}|[A-Za-z_$][\w$]*(?:\.[A-Za-z_][\w]*)*|\d+(?:\.\d+)?)`;
-    const CODE = new RegExp(`(?<![\\w가-힣.@/-])${ATOM}(?: (?:=|==|===|!=|!==|\\+=|-=|\\*\\*|=>) ${ATOM})*`, 'g');
+    const CODE = new RegExp(`(?<![\\w가-힣.@/-])${ATOM}(?: (?:=|==|===|!=|!==|\\+=|-=|\\*\\*|=>|[-+*/%]) ${ATOM})*`, 'g');
     const isCode = (t) => !/^\d|^[A-Z]\w*\((?:\d{4}|[A-Z][\w .+/-]*)\)$|^\w*\d\([A-Z]/.test(t) && ( / (?:=|={2,3}|!==?|\+=|-=|\*\*|=>) /.test(t) || /^[A-Za-z_$][\w$.]*[([]/.test(t) || /^_*[a-z]+_\w+$/.test(t)); // API(HTTPRoute), GPT(2018) 같은 괄호 풀이는 코드가 아니다
     function markCode(root) {
       const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), nodes = []; while (w.nextNode()) if (!w.currentNode.parentNode.closest('code')) nodes.push(w.currentNode);
@@ -214,6 +214,7 @@
         <div class="nr-top"><span class="nr-tag ${s.g}">${s.g}</span><span class="nr-count">${i + 1} / ${C.steps.length}</span></div>
         <div class="nr-scroll"><h2>${escT(s.title)}</h2>
         <div class="nr-body">${s.body.map((p) => `<p>${EMBED ? p : lines(p)}</p>`).join('')}</div>
+        ${s.ex && !EMBED ? `<div class="nr-ex"><b>예시</b>${lines(s.ex)}</div>` : ''}
         ${s.call ? `<div class="nr-call ${s.call[0]}"><b>${callIcon(s.call[0])}${s.call[0]}</b>${EMBED ? s.call[1] : lines(s.call[1])}</div>` : ''}</div>
         <div class="nr-nav">
           <button class="pf-btn" id="prev" ${i === 0 ? 'disabled' : ''}>← 이전</button>
