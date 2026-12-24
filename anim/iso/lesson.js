@@ -71,7 +71,7 @@
     if (EMBED) document.body.classList.add('iso-embed');
     const PAGE = (location.pathname.match(/([^/]+)\/iso\/([^/]+)\.html$/) || []); // [전체, 주제 폴더, 장 번호]
     // 브라우저에 옛 lesson.css 가 남아 있으면 새 배치와 어긋나므로 새로 받는다 (배치를 바꿀 때 두 숫자를 함께 올린다)
-    if (getComputedStyle(document.documentElement).getPropertyValue('--iso-css').trim() !== '3') { const k = document.createElement('link'); k.rel = 'stylesheet'; k.href = new URL('lesson.css?v=3', HERE).href; document.head.appendChild(k); }
+    if (getComputedStyle(document.documentElement).getPropertyValue('--iso-css').trim() !== '4') { const k = document.createElement('link'); k.rel = 'stylesheet'; k.href = new URL('lesson.css?v=4', HERE).href; document.head.appendChild(k); }
     const back = M.back || '../index.html';
     document.body.innerHTML = `<div class="iso-shell">${EMBED ? '' : `
 <nav class="iso-mini" aria-label="레슨 이동">
@@ -214,6 +214,7 @@
         <div class="nr-top"><span class="nr-tag ${s.g}">${s.g}</span><span class="nr-count">${i + 1} / ${C.steps.length}</span></div>
         <div class="nr-scroll"><h2>${escT(s.title)}</h2>
         <div class="nr-body">${s.body.map((p) => `<p>${EMBED ? p : lines(p)}</p>`).join('')}</div>
+        ${s.ex && !EMBED ? `<div class="nr-ex"><b>예시</b>${lines(s.ex)}</div>` : ''}
         ${s.call ? `<div class="nr-call ${s.call[0]}"><b>${callIcon(s.call[0])}${s.call[0]}</b>${EMBED ? s.call[1] : lines(s.call[1])}</div>` : ''}</div>
         <div class="nr-nav">
           <button class="pf-btn" id="prev" ${i === 0 ? 'disabled' : ''}>← 이전</button>
