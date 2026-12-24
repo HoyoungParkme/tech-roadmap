@@ -28,8 +28,8 @@
                         set(vals, ms), node(id, on), flow(id, on | {rate, ...덮어쓸 값}), slide(mover, [dx,dy,dz] | [[점], [점], ...], ms), paint(nodeId, tone), dashed(nodeId, on, tone) }
      - set 은 넘긴 수치만 바꾸고 나머지는 원래 가던 목표를 이어 간다.
      - flow(id, false) 로 끄고, flow(id) 또는 flow(id, { rate: 3 }) 로 켠다.
-   step.hudOff: ['k', ...] — 이 단계에서 계기판 값을 '—'로 끈다(근거 수치가 없는 단계). 값이 null 이어도 '—'.
-   v 의 값은 숫자(트윈), 글자(계기판에 그대로, 트윈 없음), null('—') 모두 된다.
+   step.hudOff: ['k', ...] — 이 단계에서 계기판 값을 '-'로 끈다(근거 수치가 없는 단계). 값이 null 이어도 '-'.
+   v 의 값은 숫자(트윈), 글자(계기판에 그대로, 트윈 없음), null('-') 모두 된다.
    step.view: [x, y, w, h] — 이 단계의 화면 틀(카메라 확대·이동). 기본 viewBox 안쪽을 잡는다. 꼬리표·카드가 그 틀 안에 들어오게.
      w:h 를 기본 viewBox 비율과 같게 잡는 것이 좋다(다르면 남는 쪽이 비어 보인다).
    step.boardPos: 'bl'|'tl'|'tr'|'br' — 이 단계만 설명 카드 자리를 바꾼다(카메라 확대로 장면을 가릴 때).
@@ -64,7 +64,7 @@
 
   ISO.Lesson = function (C) {
     const M = C.meta;
-    document.title = `${M.title} — ${M.topic} · 개발자 학습 노트`;
+    document.title = `${M.title} | ${M.topic} | 개발자 학습 노트`;
     document.body.classList.add('pf');
     // 주소 뒤에 ?embed 를 붙이면 첫 화면에 끼워 넣는 작은 모양이 된다: 무대와 짧은 설명만 남기고, 진도는 기록하지 않는다
     const EMBED = /[?&]embed\b/.test(location.search);
@@ -143,7 +143,7 @@
       for (const k in hudEl) {
         const h = hudDef[k];
         const off = hudOff.includes(k) || v[k] == null || Number.isNaN(v[k]);
-        const t = off ? '—' : typeof v[k] === 'string' && typeof h.fmt !== 'function' ? esc(v[k]) : String((typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v)); // 글자 값은 그대로
+        const t = off ? '-' : typeof v[k] === 'string' && typeof h.fmt !== 'function' ? esc(v[k]) : String((typeof h.fmt === 'function' ? h.fmt : FMT[h.fmt || 'int'])(v[k], v)); // 글자 값은 그대로
         const vEl = hudEl[k].querySelector('.v');
         if (vEl.innerHTML !== t) { vEl.innerHTML = t; vEl.classList.toggle('txt', /[가-힣]/.test(t.replace(/<[^>]+>/g, ''))); vEl.style.fontSize = ''; if (vEl.scrollWidth > vEl.clientWidth + 1) vEl.style.fontSize = Math.max(12, parseFloat(getComputedStyle(vEl).fontSize) * vEl.clientWidth / vEl.scrollWidth).toFixed(1) + 'px'; } // 긴 값은 칸에 맞게 글자를 줄인다(최소 12px)
         const tn = !off && h.tone ? h.tone(v[k], v) : ''; // 끈 칸은 색도 끈다
@@ -192,7 +192,7 @@
           <button class="pf-btn" id="prev" ${i === 0 ? 'disabled' : ''}>← 이전</button>
           <button class="pf-btn primary" id="next">${next ? `<span>다음: ${escT(next.nm)}</span><span>→</span>` : `<span>${M.next ? '다음 챕터' : '처음으로'}</span><span>→</span>`}</button>
         </div>
-        <div class="nr-keys"><kbd>←</kbd> <kbd>→</kbd> 단계 · <kbd>R</kbd> 다시 보기 · <kbd>Space</kbd> 흐름 멈춤</div>`;
+        <div class="nr-keys"><kbd>←</kbd> <kbd>→</kbd> 단계, <kbd>R</kbd> 다시 보기, <kbd>Space</kbd> 흐름 멈춤</div>`;
       if (!EMBED && learn.children.length) narr.querySelector('.nr-scroll').appendChild(learnBox);
       narr.querySelector('#prev').onclick = () => go(cur - 1);
       narr.querySelector('#next').onclick = () => (next ? go(cur + 1) : M.next ? (EMBED ? window.top : window).location.assign(new URL(M.next, location.href).href.replace(/[?#].*$/, '')) : go(0));
