@@ -39,7 +39,7 @@
     order: { x: 965, y: 350, ic: 'server', n: '주문 서비스', t: ['fastapi', 'springboot', 'nodejs', 'microservices'], x2: [], w: 210, d: '요청을 해석해 비즈니스 로직을 돌리는 API 서버. 서비스마다 자기 DB를 가진다.' },
     pay: { x: 965, y: 600, ic: 'server', n: '결제 서비스', t: ['go', 'java', 'grpc', 'graphql'], x2: [], w: 210, d: '다른 서비스가 gRPC·GraphQL로 부르거나, 메시지를 구독해 일한다.' },
     cache: { x: 1195, y: 300, ic: 'cache', n: '캐시', t: ['redis'], x2: [], d: '같은 질문의 답을 메모리에서 바로 꺼낸다.' },
-    db: { x: 1195, y: 462, ic: 'db', n: '데이터베이스', t: ['postgres', 'mongodb', 'sqlite'], x2: [], w: 200, d: '데이터를 디스크에 안전하게 저장하고 찾는다.' },
+    db: { x: 1195, y: 462, ic: 'db', n: '데이터베이스', t: ['postgres', 'db-compare', 'mongodb', 'sqlite'], x2: [], w: 200, d: '데이터를 디스크에 안전하게 저장하고 찾는다.' },
     broker: { x: 1195, y: 640, ic: 'queue', n: '메시지 브로커', t: ['kafka', 'rabbitmq'], x2: [], d: '이벤트를 맡아 두었다가 구독한 서비스에 나눠 준다.' },
     otel: { x: 1425, y: 300, ic: 'funnel', n: '수집기', t: ['opentelemetry'], x2: [], w: 130, d: '서비스들이 내는 지표·트레이스·로그를 모아 보낸다.' },
     store: { x: 1565, y: 300, ic: 'tsdb', n: '지표 · 트레이스', t: ['prometheus', 'jaeger'], x2: [], w: 140, d: '신호를 시간순으로 저장한다.' },
