@@ -71,7 +71,7 @@
     if (EMBED) document.body.classList.add('iso-embed');
     const PAGE = (location.pathname.match(/([^/]+)\/iso\/([^/]+)\.html$/) || []); // [전체, 주제 폴더, 장 번호]
     // 브라우저에 옛 lesson.css 가 남아 있으면 새 배치와 어긋나므로 새로 받는다 (배치를 바꿀 때 두 숫자를 함께 올린다)
-    if (getComputedStyle(document.documentElement).getPropertyValue('--iso-css').trim() !== '2') { const k = document.createElement('link'); k.rel = 'stylesheet'; k.href = new URL('lesson.css?v=2', HERE).href; document.head.appendChild(k); }
+    if (getComputedStyle(document.documentElement).getPropertyValue('--iso-css').trim() !== '3') { const k = document.createElement('link'); k.rel = 'stylesheet'; k.href = new URL('lesson.css?v=3', HERE).href; document.head.appendChild(k); }
     const back = M.back || '../index.html';
     document.body.innerHTML = `<div class="iso-shell">${EMBED ? '' : `
 <nav class="iso-mini" aria-label="레슨 이동">
@@ -179,21 +179,53 @@
     const whole = (a) => a.reduce((o, x) => { const p = o[o.length - 1]; if (p != null && ((p.match(/<\w/g) || []).length !== (p.match(/<\//g) || []).length || (p.match(/\(/g) || []).length > (p.match(/\)/g) || []).length)) o[o.length - 1] = p + ' ' + x; else o.push(x); return o; }, []);
     const len = (t) => t.replace(/<[^>]+>/g, '').length;
     const clauses = (t) => { const a = whole(t.split(/(?<=,(?:<\/b>|<\/code>)?) +/)); return len(t) < 24 || a.length < 2 || a.length > 3 || a.some((x) => len(x) < 6) ? t : a.map((x) => `<span class="cl">${x}</span>`).join(' '); };
-    const lines = (p) => whole(p.replace(/([)\]"'”’%])((?:<\/\w+>)*)(?=[가-힣])/g, '$1$2\u2060').split(/(?<=[가-힣][)\]"'”’]*(?:<\/b>|<\/code>)?[)\]"'”’]*[.?!](?:<\/b>|<\/code>)?) +/)).map((t) => `<span class="ln">${clauses(t)}</span>`).join(' ');
+    const lines = (p) => whole(p.replace(/([)\]"'”’%_])((?:<\/\w+>)*)(?=[가-힣])/g, '$1$2\u2060').split(/(?<=[가-힣][)\]"'”’]*(?:<\/b>|<\/code>)?[)\]"'”’]*[.?!](?:<\/b>|<\/code>)?) +/)).map((t) => `<span class="ln">${clauses(t)}</span>`).join(' ');
+    // 코드로 읽히는 토막(함수 호출, 대입·비교식, 밑줄 이름)을 고정폭 글자로 구분한다. 글자 마디만 건드리므로 태그가 깨지지 않는다
+    const ATOM = String.raw`(?:[A-Za-z_$][\w$.]*(?:\((?:[^()가-힣\u2060]|\([^()가-힣]*\))*\)|\[[^\[\]가-힣]*\])+|"[^"가-힣]*"|\[[^\[\]가-힣]*\]|\{[^{}가-힣]*\}|[A-Za-z_$][\w$]*(?:\.[A-Za-z_][\w]*)*|\d+(?:\.\d+)?)`;
+    const CODE = new RegExp(`(?<![\\w가-힣.@/-])${ATOM}(?: (?:=|==|===|!=|!==|\\+=|-=|\\*\\*|=>) ${ATOM})*`, 'g');
+    const isCode = (t) => !/^\d|^[A-Z]\w*\((?:\d{4}|[A-Z][\w .+/-]*)\)$|^\w*\d\([A-Z]/.test(t) && ( / (?:=|={2,3}|!==?|\+=|-=|\*\*|=>) /.test(t) || /^[A-Za-z_$][\w$.]*[([]/.test(t) || /^_*[a-z]+_\w+$/.test(t)); // API(HTTPRoute), GPT(2018) 같은 괄호 풀이는 코드가 아니다
+    function markCode(root) {
+      const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), nodes = []; while (w.nextNode()) if (!w.currentNode.parentNode.closest('code')) nodes.push(w.currentNode);
+      for (const n of nodes) {
+        const t = n.nodeValue, f = document.createDocumentFragment(); let at = 0;
+        for (const m of t.matchAll(CODE)) { if (!isCode(m[0])) continue; f.append(t.slice(at, m.index), Object.assign(document.createElement('code'), { textContent: m[0] })); at = m.index + m[0].length; }
+        if (at) { f.append(t.slice(at)); n.replaceWith(f); }
+      }
+    }
+    // 굵은 낱말이 지금 그림의 꼬리표와 같은 말이면 이어 준다: 가리키거나 누르면 그림의 그 꼬리표가 반짝인다
+    const flat = (t) => t.replace(/[\s\u2060"'`]/g, '').toLowerCase();
+    function linkTags(root, s) {
+      const on = (s.tags || []).filter((id) => T[id]).map((id) => [id, flat([...T[id].querySelectorAll('tspan')].map((x) => x.textContent).join(''))]);
+      for (const b of root.querySelectorAll('b')) {
+        const x = flat(b.textContent); if (x.length < 2) continue;
+        const hit = on.find(([, t]) => t === x) || on.find(([, t]) => t.includes(x) || (t.length > 2 && x.includes(t))); if (!hit) continue;
+        const g = T[hit[0]], see = (v) => g.classList.toggle('see', v);
+        b.classList.add('lk'); b.title = '그림에서 보기'; b.onmouseenter = () => see(true); b.onmouseleave = () => see(false);
+        b.onclick = () => { see(true); setTimeout(() => see(false), 1600); if (innerWidth <= 1100) document.getElementById('stage').scrollIntoView({ behavior: 'smooth', block: 'center' }); };
+      }
+    }
+    const CI = { 핵심: '<path d="M12 3l2.6 5.6 6 .7-4.5 4.1 1.2 6L12 16.4 6.700 19.400l1.200-6L3.400 9.300l6-.7z"/>', 주의: '<path d="M12 4 2.500 20h19z"/><path d="M12 10v4.500M12 17.300v.1"/>', 정리: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.1M4 12h.1M4 18h.1"/>' };
+    const callIcon = (k) => `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${CI[k] || '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.1"/>'}</svg>`;
+    const nextName = () => { const id = M.next ? M.next.replace(/^.*\/|\.html.*$/g, '') : '', c = !/\.\.\//.test(M.next || '') && ((window.CHAPTERS || {})[PAGE[1]] || []).find((x) => x[0] === id); return c ? c[1].split(': ')[0] : ''; };
     function renderNarr(i) {
       const s = C.steps[i];
       const next = C.steps[i + 1];
       narr.innerHTML = `
-        <div class="nr-top"><span class="nr-count">${i + 1} / ${C.steps.length}</span><span class="nr-tag ${s.g}">${s.g}</span></div>
+        <div class="nr-top"><span class="nr-tag ${s.g}">${s.g}</span><span class="nr-count">${i + 1} / ${C.steps.length}</span></div>
         <div class="nr-scroll"><h2>${escT(s.title)}</h2>
         <div class="nr-body">${s.body.map((p) => `<p>${EMBED ? p : lines(p)}</p>`).join('')}</div>
-        ${s.call ? `<div class="nr-call ${s.call[0]}"><b>${s.call[0]}</b>${EMBED ? s.call[1] : lines(s.call[1])}</div>` : ''}</div>
+        ${s.call ? `<div class="nr-call ${s.call[0]}"><b>${callIcon(s.call[0])}${s.call[0]}</b>${EMBED ? s.call[1] : lines(s.call[1])}</div>` : ''}</div>
         <div class="nr-nav">
           <button class="pf-btn" id="prev" ${i === 0 ? 'disabled' : ''}>← 이전</button>
-          <button class="pf-btn primary" id="next">${next ? `<span>다음: ${escT(next.nm)}</span><span>→</span>` : `<span>${M.next ? '다음 챕터' : '처음으로'}</span><span>→</span>`}</button>
+          <button class="pf-btn primary" id="next">${next ? `<span>다음: ${escT(next.nm)}</span><span>→</span>` : `<span class="nx">${M.next ? '다음 장' + (EMBED || !nextName() ? '' : ': ' + escT(nextName())) : '처음으로'}</span><span>→</span>`}</button>
         </div>
         <div class="nr-keys"><kbd>←</kbd> <kbd>→</kbd> 단계, <kbd>R</kbd> 다시 보기, <kbd>Space</kbd> 흐름 멈춤</div>`;
-      if (!EMBED && learn.children.length) narr.querySelector('.nr-scroll').appendChild(learnBox);
+      if (!EMBED) {
+        const sc = narr.querySelector('.nr-scroll');
+        markCode(sc); linkTags(sc.querySelector('.nr-body'), s);
+        const sum = next ? [] : C.steps.map((x, k) => [x, k]).filter(([x, k]) => x.call && k !== i);
+        if (sum.length) sc.append(sumBox(sum)); else if (learn.children.length) sc.appendChild(learnBox);
+      }
       narr.querySelector('#prev').onclick = () => go(cur - 1);
       narr.querySelector('#next').onclick = () => (next ? go(cur + 1) : M.next ? (EMBED ? window.top : window).location.assign(new URL(M.next, location.href).href.replace(/[?#].*$/, '')) : go(0));
     }
@@ -202,9 +234,17 @@
     const rail = Object.assign(document.createElement('ol'), { id: 'rail' });
     rail.innerHTML = C.steps.map((s, i) => `<li><button aria-label="${i + 1}단계 ${escT(s.nm)}"><i>${i + 1}</i><span class="nm">${escT(s.nm)}</span></button></li>`).join('');
     [...rail.querySelectorAll('button')].forEach((b, i) => (b.onclick = () => go(i)));
-    const learnBox = Object.assign(document.createElement('div'), { className: 'learn', innerHTML: '<h3>배울 내용</h3><ul id="learn"></ul>' });
+    const learnBox = Object.assign(document.createElement('div'), { className: 'learn', innerHTML: '<h3>이 장의 흐름</h3><ul id="learn"></ul>' });
     const learn = learnBox.querySelector('ul');
-    learn.innerHTML = (C.learn || []).map(([t]) => `<li><span class="c">${ICON.check}</span>${t}</li>`).join('');
+    // 배울 내용마다 맡은 단계 구간 [처음, 끝]: 앞 항목이 끝난 다음 단계부터 이 항목이 체크되는 단계까지
+    const span = []; (C.learn || []).reduce((p, [, e], k) => { const z = Math.min(e, C.steps.length - 1); span[k] = [Math.min(p, z), z]; return Math.max(p, z + 1); }, 0);
+    learn.innerHTML = (C.learn || []).map(([t], k) => { const [a, z] = span[k]; return `<li><button title="${a + 1}${z > a ? '~' + (z + 1) : ''}단계로 가기"><span class="c">${ICON.check}</span><span class="t">${t}</span><span class="sg">${Array.from({ length: z - a + 1 }, (_, j) => `<i data-s="${a + j}"></i>`).join('')}</span></button></li>`; }).join('');
+    [...learn.querySelectorAll('button')].forEach((b, k) => (b.onclick = () => go(span[k][0])));
+    // 마지막 단계: 이 장에서 나온 핵심·주의를 모아 보여 준다
+    function sumBox(list) {
+      const d = Object.assign(document.createElement('div'), { className: 'learn sum', innerHTML: '<h3>이 장에서 나온 핵심</h3><ul>' + list.map(([x, k]) => `<li><button class="${x.call[0]}" title="${k + 1}단계로 가기">${callIcon(x.call[0])}<span class="t">${x.call[1]}</span><small>${k + 1}</small></button></li>`).join('') + '</ul>' });
+      [...d.querySelectorAll('button')].forEach((b, j) => (b.onclick = () => go(list[j][1]))); markCode(d); return d;
+    }
 
     /* 사이드바: 주제의 장 목록(anim/catalog.js) + 지금 장의 단계. 넓은 화면(1680px~)은 펴 두고, 그보다 좁으면 단추로 연다 */
     const side = document.getElementById('side'), list = document.getElementById('sideList');
@@ -238,8 +278,18 @@
       document.addEventListener('keydown', (e) => { if (e.key === 'Escape') pop(false); });
       rail.addEventListener('click', () => { if (innerWidth <= 1100) pop(false); });
       buildSide(); // 목록 파일이 오기 전에는 지금 장만
-      const k = document.createElement('script'); k.src = new URL('../catalog.js', HERE).href; k.onload = buildSide; document.head.appendChild(k);
+      const k = document.createElement('script'); k.src = new URL('../catalog.js', HERE).href; k.onload = () => { buildSide(); const nx = narr.querySelector('#next .nx'); if (nx && M.next && nextName()) nx.textContent = '다음 장: ' + nextName(); }; document.head.appendChild(k);
     }
+
+    // 설명이 길어 칸을 넘치면 '이 장의 흐름'은 지금 항목만 남기고, 그래도 넘치면 아래를 흐려 더 있음을 알린다
+    function fitNarr() {
+      const sc = narr.querySelector('.nr-scroll'); if (EMBED || !sc) return;
+      const over = () => innerWidth > 1100 && sc.scrollHeight > sc.clientHeight + 1;
+      learnBox.classList.remove('tight'); sc.classList.remove('more');
+      if (over()) learnBox.classList.add('tight');
+      if (over()) sc.classList.add('more');
+    }
+    addEventListener('resize', fitNarr);
 
     /* 단계 적용 */
     let cur = 0, token = 0, paused = false, hudOff = [];
@@ -360,7 +410,8 @@
       renderNarr(i);
       [...rail.children].forEach((li, k) => { li.classList.toggle('on', k === i); li.classList.toggle('done', k < i); if (k === i) li.firstChild.setAttribute('aria-current', 'step'); else li.firstChild.removeAttribute('aria-current'); });
       keepInView();
-      [...learn.children].forEach((li, k) => li.classList.toggle('ok', i >= C.learn[k][1]));
+      [...learn.children].forEach((li, k) => { li.classList.toggle('ok', i >= C.learn[k][1]); li.classList.toggle('now', k === span.findIndex(([a, z]) => i >= a && i <= z)); li.querySelectorAll('.sg i').forEach((x) => x.classList.toggle('on', +x.dataset.s <= i)); });
+      fitNarr();
       history.replaceState(null, '', '#s=' + i);
       if (EMBED) { const my = token; setTimeout(() => { if (my !== token) return; camTo(viewSeen(), 500); setTimeout(() => { if (my === token) declutter(); }, 560); }, opts.instant ? 350 : 950); if (s.run) s.run(api(my)); return; } // 물건이 다 내려앉은 뒤 틀을 한 번 더 맞춘다
       if (PAGE[1]) remember(i);
@@ -446,7 +497,7 @@
     });
 
     const start = Math.max(0, Math.min(C.steps.length - 1, +(location.hash.match(/s=(\d+)/) || [])[1] || 0));
-    const fit = () => Object.values(T).forEach((t) => t._fit());
+    const fit = () => { Object.values(T).forEach((t) => t._fit()); fitNarr(); };
     document.fonts.ready.then(fit);
     window.__iso = { go, steps: C.steps, V, N, T, get cur() { return cur; } };
     go(start, { instant: true, force: true });
