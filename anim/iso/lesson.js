@@ -14,7 +14,7 @@
      learn: [['배울 내용', 이 단계 번호(0부터)부터 체크], ...],
      build(ctx) { ... return { draw(v) {} } },  // 장면을 세운다. ctx 는 아래
      steps: [{ g, nm, title, body: ['<p> 내용'], call: ['핵심'|'주의'|'정리', '글'],
-               v: {수치}, show: [노드 id], tags: [꼬리표 id], spot: 고리 id | null, flows: [흐름 id],
+               v: {수치}, show: [노드 id], tags: [꼬리표 id], spot: 고리 id | null, key: [반짝일 물체 id] (고리 없이 물체만 짚을 때), flows: [흐름 id],
                board: { h, l } | { h, cmp: [[이름, 전, 후, 단위]] } | { h, rows: [[칸...]], head } | null, run: async (api) => {} }],
    })
 
@@ -356,28 +356,49 @@
     }
     /* 이 단계의 핵심 물체: 고리(spot)와 이름이 같은 물체, 없으면 고리 안에 놓인 물체를 노란 빛으로 두른다. 들어올 때 세 번 반짝이고 그 뒤로는 은은하게 남는다 */
     const stars = el('g', { class: 'stars' }, L.fx);
+    // 물체에서 지금 화면에 나와 있는 면들. 장면 도중에 나타나는 물체는 나온 다음에 반짝인다
+    const faces = (id) => { const f = [...N[id].querySelectorAll('.face')]; return (f.length ? f : [...N[id].querySelectorAll('path, polygon, rect, ellipse, circle')]).filter((x) => (!x.checkVisibility || x.checkVisibility({ opacityProperty: true, visibilityProperty: true })) && x.getBoundingClientRect().width > 2); };
+    let keyWait = 0;
     function keyOf(s, instant) {
+      clearTimeout(keyWait);
       for (const id in N) N[id].classList.remove('key');
       stars.replaceChildren(); svg.classList.toggle('still', !!instant);
-      const g = s.spot && S[s.spot]; if (!g && !N[s.spot]) return;
+      const g = s.spot && S[s.spot]; if (!g && !N[s.spot] && !s.key) return;
       const e = g && g.querySelector('ellipse'), [cx, cy, rx, ry] = ['cx', 'cy', 'rx', 'ry'].map((k) => (e ? +e.getAttribute(k) : 0));
       const on = (s.show || []).filter((id) => N[id] && !(s.dim || []).includes(id));
       const bb = (id) => { const b = N[id].getBBox(), m = N[id].transform.baseVal.consolidate(); return { x: b.x + (m ? m.matrix.e : 0), y: b.y + (m ? m.matrix.f : 0), w: b.width, h: b.height }; };
-      let ids = on.includes(s.spot) ? [s.spot] : !e ? [] : on.filter((id) => {
+      let ids = s.key ? on.filter((id) => s.key.includes(id)) : on.includes(s.spot) && (!e || N[s.spot].querySelector('.face')) ? [s.spot] : !e ? [] : on.filter((id) => {
         if (!N[id].querySelector('.face')) return false; // 선이나 글자는 뺀다
         const b = bb(id); if (!b.w || b.w > rx * 2.6 || b.h < 6) return false; // 고리보다 훨씬 넓은 것은 바닥이나 선이다
         const dx = (b.x + b.w / 2 - cx) / rx, dy = (b.y + b.h - Math.min(b.h, b.w * 0.58) / 2 - cy) / ry; // 물체가 바닥에 닿는 자리의 가운데
         return dx * dx + dy * dy < 0.8;
       });
       if (ids.length > 12) ids = []; // 너무 많으면 핵심이 묻히니 고리만 반짝인다
-      ids.forEach((id) => N[id].classList.add('key'));
       if (g) g.classList.toggle('lit', !ids.length); // 물체를 못 찾으면 고리 자체를 반짝인다
-      if (instant || !ids.length) return;
-      const B = ids.map(bb), x0 = Math.min(...B.map((b) => b.x)), x1 = Math.max(...B.map((b) => b.x + b.w)), y0 = Math.min(...B.map((b) => b.y)), h = Math.max(...B.map((b) => b.y + b.h)) - y0;
+      if (!ids.length) return;
+      let wait = ids;
+      const light = () => {
+        const on1 = instant ? wait : wait.filter((id) => faces(id).length);
+        on1.forEach((id) => N[id].classList.add('key'));
+        if (!instant && on1.length && wait === ids) twinkle(s, on1.flatMap(faces)); // 별은 처음 나온 물체에 한 번만
+        if (on1.length) wait = wait.filter((id) => !on1.includes(id));
+        if (wait.length) keyWait = setTimeout(light, 250);
+      };
+      if (instant) light(); else keyWait = setTimeout(light, 400); // 장면이 시작되며 숨는 물체가 있어 조금 기다린다
+    }
+    // 별 셋을 물체의 맨 오른쪽, 맨 위, 맨 왼쪽 꼭짓점에 붙인다
+    function twinkle(s, F0) {
+      const inv = svg.getScreenCTM().inverse(), P = [];
+      F0.slice(0, 80).forEach((f) => {
+        const m = inv.multiply(f.getScreenCTM()), len = f.getTotalLength();
+        for (let i = 0; i < 16; i++) { const p = f.getPointAtLength(len * i / 16).matrixTransform(m); P.push([p.x, p.y]); }
+      });
+      if (!P.length) return;
+      const end = (k) => P.reduce((a, b) => (k(b) > k(a) ? b : a));
       const vb = viewOf(s.view), inside = (v, a, len) => Math.max(a + 24, Math.min(a + len - 24, v)); // 별이 화면 밖으로 나가지 않게
-      [[x1 - 4, y0 + h * 0.16, 15, 0], [x0 + 2, y0 + h * 0.3, 10, 0.25], [x1 + 8, y0 + h * 0.42, 8, 0.45]].forEach(([x, y, r, d]) => {
-        const q = r * 0.2, w = el('g', { transform: `translate(${inside(x, vb[0], vb[2]).toFixed(1)} ${inside(y, vb[1], vb[3]).toFixed(1)})` }, stars);
-        el('path', { d: `M0 ${-r}L${q} ${-q}L${r} 0L${q} ${q}L0 ${r}L${-q} ${q}L${-r} 0L${-q} ${-q}Z`, style: `animation-delay:${0.9 + d}s` }, w);
+      [[end((p) => p[0]), 3, 15, 0], [end((p) => -p[1]), 0, 10, 0.25], [end((p) => -p[0]), -3, 8, 0.45]].forEach(([[x, y], dx, r, d]) => {
+        const q = r * 0.2, w = el('g', { transform: `translate(${inside(x + dx, vb[0], vb[2]).toFixed(1)} ${inside(y - 4, vb[1], vb[3]).toFixed(1)})` }, stars);
+        el('path', { d: `M0 ${-r}L${q} ${-q}L${r} 0L${q} ${q}L0 ${r}L${-q} ${q}L${-r} 0L${-q} ${-q}Z`, style: `animation-delay:${0.5 + d}s` }, w);
       });
     }
     function setScene(s, instant) {

@@ -119,7 +119,8 @@
 - `api.say(id, 글, 'bad mono')` 처럼 tone 에 여러 단어를 줘도 된다(다음 단계에서 모두 원래대로).
 - `step.show` 에 없는 노드는 그 단계에서 자동으로 숨는다. 계속 보일 노드는 모든 단계의 show 에 넣는다(공용 배열 BASE 를 펼쳐 쓰면 편하다).
 - run 안에서 `api.hide(id)`·`api.show(id)` 는 꼬리표 전용이다. 노드를 켜고 끄려면 `api.node(id, true|false)`.
-- **step 예약 키**(장마다 쓰는 자기 필드 이름으로 쓰지 않는다): g nm title body board boardPos call v hudOff show dim tags spot say flows view run enter instant force. 자기 데이터는 `my: {...}` 처럼 따로 묶는다.
+- **핵심 물체**: 장면마다 핵심 물체가 노란빛으로 세 번 반짝인다. `spot`이 있으면 고리 안의 물체를 알아서 고른다. 고리가 없는 장면은 `key: ['물체 id']`로 1~3개를 적는다. 여럿을 똑같이 견주거나 전체를 훑는 장면, 마지막 정리 장면은 적지 않는다.
+- **step 예약 키**(장마다 쓰는 자기 필드 이름으로 쓰지 않는다): g nm title body board boardPos call v hudOff show dim tags spot key say flows view run enter instant force. 자기 데이터는 `my: {...}` 처럼 따로 묶는다.
 - 면 글자 크기 기준: 무대 배율이 대략 0.9px/단위라 `size ≥ 11` 로 쓰고, fit 폭은 글자 수 × 6.6 이상 잡아야 8px 아래로 줄지 않는다.
 - `learn`·`title`·`body`·board 는 HTML 로 들어간다. `Box<T>` 처럼 꺾쇠는 `Box&lt;T&gt;` 로 쓴다(안 그러면 <T> 가 사라진다).
 - (12-18 고침) `label({size})` 는 이제 실제로 먹는다(전에는 .stage-t CSS 가 덮어 12.5px 고정). 우회로 넣은 el.style.fontSize 는 그대로 둬도 된다.
