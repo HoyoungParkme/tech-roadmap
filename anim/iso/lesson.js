@@ -354,6 +354,32 @@
       };
       if (ms) requestAnimationFrame(f); else f(t0);
     }
+    /* 이 단계의 핵심 물체: 고리(spot)와 이름이 같은 물체, 없으면 고리 안에 놓인 물체를 노란 빛으로 두른다. 들어올 때 세 번 반짝이고 그 뒤로는 은은하게 남는다 */
+    const stars = el('g', { class: 'stars' }, L.fx);
+    function keyOf(s, instant) {
+      for (const id in N) N[id].classList.remove('key');
+      stars.replaceChildren(); svg.classList.toggle('still', !!instant);
+      const g = s.spot && S[s.spot]; if (!g && !N[s.spot]) return;
+      const e = g && g.querySelector('ellipse'), [cx, cy, rx, ry] = ['cx', 'cy', 'rx', 'ry'].map((k) => (e ? +e.getAttribute(k) : 0));
+      const on = (s.show || []).filter((id) => N[id] && !(s.dim || []).includes(id));
+      const bb = (id) => { const b = N[id].getBBox(), m = N[id].transform.baseVal.consolidate(); return { x: b.x + (m ? m.matrix.e : 0), y: b.y + (m ? m.matrix.f : 0), w: b.width, h: b.height }; };
+      let ids = on.includes(s.spot) ? [s.spot] : !e ? [] : on.filter((id) => {
+        if (!N[id].querySelector('.face')) return false; // 선이나 글자는 뺀다
+        const b = bb(id); if (!b.w || b.w > rx * 2.6 || b.h < 6) return false; // 고리보다 훨씬 넓은 것은 바닥이나 선이다
+        const dx = (b.x + b.w / 2 - cx) / rx, dy = (b.y + b.h - Math.min(b.h, b.w * 0.58) / 2 - cy) / ry; // 물체가 바닥에 닿는 자리의 가운데
+        return dx * dx + dy * dy < 0.8;
+      });
+      if (ids.length > 12) ids = []; // 너무 많으면 핵심이 묻히니 고리만 반짝인다
+      ids.forEach((id) => N[id].classList.add('key'));
+      if (g) g.classList.toggle('lit', !ids.length); // 물체를 못 찾으면 고리 자체를 반짝인다
+      if (instant || !ids.length) return;
+      const B = ids.map(bb), x0 = Math.min(...B.map((b) => b.x)), x1 = Math.max(...B.map((b) => b.x + b.w)), y0 = Math.min(...B.map((b) => b.y)), h = Math.max(...B.map((b) => b.y + b.h)) - y0;
+      const vb = viewOf(s.view), inside = (v, a, len) => Math.max(a + 24, Math.min(a + len - 24, v)); // 별이 화면 밖으로 나가지 않게
+      [[x1 - 4, y0 + h * 0.16, 15, 0], [x0 + 2, y0 + h * 0.3, 10, 0.25], [x1 + 8, y0 + h * 0.42, 8, 0.45]].forEach(([x, y, r, d]) => {
+        const q = r * 0.2, w = el('g', { transform: `translate(${inside(x, vb[0], vb[2]).toFixed(1)} ${inside(y, vb[1], vb[3]).toFixed(1)})` }, stars);
+        el('path', { d: `M0 ${-r}L${q} ${-q}L${r} 0L${q} ${q}L0 ${r}L${-q} ${q}L${-r} 0L${-q} ${-q}Z`, style: `animation-delay:${0.9 + d}s` }, w);
+      });
+    }
     function setScene(s, instant) {
       svg.classList.toggle('instant', !!instant);
       hudOff = s.hudOff || [];
@@ -373,6 +399,7 @@
         T[id].classList.toggle('off', !on);
       }
       for (const id in S) S[id].classList.toggle('off', s.spot !== id);
+      keyOf(s, instant);
       camTo(EMBED ? viewSeen() : viewOf(s.view), instant ? 0 : 900); // 끼워 넣은 작은 화면에서는 보이는 물건에 맞춰 당긴다
       // step.view: 이 단계의 화면 틀(카메라). 없으면 기본 viewBox
       F.clearAll();
